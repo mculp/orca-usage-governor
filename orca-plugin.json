@@ -9,8 +9,8 @@
     "name": "mculp",
     "url": "https://github.com/mculp"
   },
-  "repository": "https://github.com/mculp/orca-governor",
-  "homepage": "https://github.com/mculp/orca-governor",
+  "repository": "https://github.com/mculp/orca-usage-governor",
+  "homepage": "https://github.com/mculp/orca-usage-governor",
   "engines": {
     "orca": ">=1.4.276"
   },

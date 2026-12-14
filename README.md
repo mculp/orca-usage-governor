@@ -7,7 +7,7 @@ Usage Governor is an Orca v2 plugin, CLI and MCP server for routing work across 
 Use Orca 1.4.276 or newer with the `orca` CLI and Node.js 20 or newer on your path. There are no npm runtime dependencies. Savings reports use the system `sqlite3` executable.
 
 ```sh
-orca plugin install mculp/orca-governor --json
+orca plugin install mculp/orca-usage-governor --json
 ```
 
 For a local checkout, use `orca plugin install . --json`. Review the source and grants in Orca's approval response. If you trust the plugin, rerun the exact command Orca prints with `--approve <fingerprint>`.

@@ -1,8 +1,8 @@
 {
-  "name": "orca-governor",
+  "name": "orca-usage-governor",
   "version": "0.1.0",
   "license": "MIT",
-  "repository": "https://github.com/mculp/orca-governor",
+  "repository": "https://github.com/mculp/orca-usage-governor",
   "type": "module",
   "bin": {
     "orca-governor": "./bin/orca-governor.mjs"
