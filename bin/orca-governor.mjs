@@ -1,0 +1,99 @@
+#!/usr/bin/env node
+import { parseArgs } from 'node:util';
+import { runAgentLauncher, runLauncher } from '../src/core/launcher.mjs';
+import { runAutomationGovernor } from '../src/core/automation.mjs';
+import { runSavingsReport } from '../src/core/savings.mjs';
+import { readConfig } from '../src/core/config.mjs';
+import { status } from '../src/core/status.mjs';
+import { select, startMcp } from '../src/mcp/server.mjs';
+
+const help = `Usage: orca-governor COMMAND [options]
+
+  select   --summary TEXT [--count N]   Recommend models without launching
+  worker   --spec TEXT | --spec-file PATH | --task ID [--worktree SELECTOR]
+  retry    --retry-of DISPATCH --task ID [--worktree SELECTOR]
+  agent    --worktree SELECTOR | --new-worktree --name NAME [--no-parent]
+           [--prompt TEXT | --prompt-file PATH] [--surface chat|terminal]
+  job      --job NAME [--automation-id ID] [--precheck | --manual --launch]
+  savings  [--repo ID] [--host HOST] [--since ISO] [--until ISO] [--json]
+  status   Show live quotas, fleet slots, policy and recent decisions
+  config   Show validated configuration, including allowed override efforts
+  mcp      Serve JSON-RPC on stdin and stdout
+
+Worker, retry, agent and job preview by default. Use --launch to start once.
+--dry-run takes precedence and never opens a remote quota probe.
+Use job --precheck in place of a scheduled launch. See job --help for exits.
+
+Routing: --summary TEXT [--file-count N] [--needs-browser] [--needs-3d]
+  [--is-coordination] [--is-scriptable] [--override AGENT/MODEL[:EFFORT]]
+  [--repo SELECTOR] [--on HOST] [--prefer-remote] [--no-auto-offload]
+Workers: --worktree current|new-child|new-top-level|SELECTOR [--name NAME]
+  [--keep-open] [--retry-of DISPATCH] [--from HANDLE] [--ticket ID]
+Launch: --origin manual|cli|mcp|automation|worker|retry|agent|builder|qa
+  [--dedup-key KEY] [--lease-ttl-ms N] [--state-file FILE] [--log-file FILE]
+Global: --config FILE --state-dir DIR. Use a short summary separate from the spec.`;
+
+async function main([command, ...args]) {
+  const env = { ...process.env };
+  const argv = [];
+  for (let index = 0; index < args.length; index++) {
+    const flag = /^(--config|--state-dir)(?:=(.*))?$/.exec(args[index]);
+    if (!flag) {
+      argv.push(args[index]);
+      continue;
+    }
+    const value = flag[2] ?? args[++index];
+    if (!value || value.startsWith('--')) throw new Error();
+    env[flag[1] === '--config' ? 'ORCA_GOVERNOR_CONFIG' : 'ORCA_GOVERNOR_STATE_DIR'] = value;
+  }
+  const deps = { env };
+  const print = (data) => console.log(JSON.stringify(data, null, 2));
+  if (
+    !command ||
+    ['--help', '-h', 'help'].includes(command) ||
+    (argv.includes('--help') && !['job', 'savings'].includes(command))
+  ) {
+    console.log(help);
+    return 0;
+  }
+  if (command === 'mcp') {
+    if (argv.length) throw new Error();
+    await startMcp(deps);
+    return 0;
+  }
+  if (['config', 'status'].includes(command)) {
+    const { values } = parseArgs({
+      args: argv,
+      options: { json: { type: 'boolean' }, 'dry-run': { type: 'boolean' } }
+    });
+    print(command === 'config' ? readConfig(env) : await status({ env, dryRun: values['dry-run'] }));
+    return 0;
+  }
+  if (command === 'select') {
+    const decision = await select(argv, deps);
+    print(decision);
+    return decision.launchAllowed || decision.action === 'script' ? 0 : 1;
+  }
+  const handlers = {
+    worker: runLauncher,
+    retry: runLauncher,
+    agent: runAgentLauncher,
+    job: runAutomationGovernor,
+    savings: runSavingsReport
+  };
+  if (!Object.hasOwn(handlers, command)) throw new Error();
+  if (command === 'retry' && !argv.some((arg) => /^--retry-of(?:=|$)/.test(arg))) throw new Error();
+  const { line, result, exitCode } = await handlers[command](argv, deps);
+  if (line && !(result && command === 'job' && argv.includes('--json'))) console.log(line);
+  else print(result);
+  return exitCode;
+}
+
+try {
+  process.exitCode = await main(process.argv.slice(2));
+} catch {
+  console.error(
+    'Usage Governor could not complete the request. Check arguments, configuration and file permissions. See --help.'
+  );
+  process.exitCode = 1;
+}

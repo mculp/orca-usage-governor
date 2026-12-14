@@ -1,0 +1,236 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { statSync, readFileSync } from 'node:fs';
+import { defaultConfig, normalizeConfig, readConfig, saveConfig } from '../src/core/config.mjs';
+import { FABLE, OPUS, SOL, LUNA, MODEL_POLICY } from '../src/core/catalog.mjs';
+import { governWorkers, resolveOverride, evaluateQuotas, activeHostCount, modelCounts } from '../src/core/governor.mjs';
+import { evaluateLaunchHook } from '../src/core/launch-hook.mjs';
+import { fixture, session, peer, rates } from './fixtures.mjs';
+
+const redirect = { [FABLE]: { target: OPUS } };
+const command = "'claude' '--model' 'claude-fable-5-2' '--permission-mode' 'plan'";
+function hook(policy = {}, other = {}) {
+  return evaluateLaunchHook({
+    policy: { hookMode: 'enforce', modelRedirects: redirect, ...policy },
+    event: { command, agent: 'claude' },
+    workspaceHost: 'local',
+    ...other
+  });
+}
+
+test('private config round trip and generic defaults', (t) => {
+  const { configFile, env, config } = fixture(t);
+  assert.deepEqual(readConfig(env), defaultConfig());
+  assert.deepEqual(defaultConfig().policy.modelConcurrencyCaps, { [FABLE]: 1 });
+  saveConfig(config, env);
+  assert.equal(readConfig(env).policy.defaultPairedHost, peer);
+  assert.equal(statSync(configFile).mode & 0o777, 0o600);
+  assert(!readFileSync(configFile, 'utf8').includes('openrouterApiKey'));
+});
+
+for (const [name, config] of Object.entries({
+  loop: { policy: { modelRedirects: { ...redirect, [OPUS]: { target: FABLE } } } },
+  effort: { policy: { modelRedirects: { [FABLE]: { target: OPUS, effort: 'persistent' } } } },
+  allowlist: { policy: { allowlistedOverrides: { [LUNA]: ['ultra'] } } },
+  host: { hosts: { [peer]: { maxConcurrent: -1 } } },
+  name: { hosts: { 'bad;alias': { maxConcurrent: 1 } } },
+  cap: { policy: { modelConcurrencyCaps: { [LUNA]: 1.2 } } },
+  pause: { policy: { pausedModels: ['other/model'] } },
+  mode: { policy: { hookMode: 'active' } },
+  period: { policy: { pollIntervalSec: 0 } },
+  key: { openrouterApiKey: 'never-persist' }
+}))
+  test('rejects invalid configuration for ' + name, () => assert.throws(() => normalizeConfig(config)));
+
+test('all catalog entries validate exactly their own efforts', () => {
+  for (const [id, spec] of Object.entries(MODEL_POLICY)) {
+    for (const effort of spec.efforts) assert.equal(resolveOverride(id + (effort ? ':' + effort : '')).effort, effort);
+    assert.equal(resolveOverride(id + ':invented'), null);
+  }
+  assert.equal(resolveOverride(SOL + ':persistent'), null);
+  assert.equal(resolveOverride('cursor/default:high'), null);
+  assert.equal(resolveOverride('untrusted/model'), null);
+});
+
+test('disabled Jev and a narrowed override allowlist apply to core selections', async (t) => {
+  const { deps, config, env } = fixture(t);
+  config.policy.jevEnabled = false;
+  config.policy.allowlistedOverrides = { [SOL]: ['medium'] };
+  env.OPENROUTER_API_KEY = 'synthetic-only';
+  deps.fetch = assert.fail;
+  const decide = async (request) => (await governWorkers(request, deps)).decision;
+  assert.equal((await decide({ task: { summary: 'Coordinate reviews' } })).fallbackReason, 'jev_disabled');
+  assert.equal((await decide({ override: SOL + ':high' })).action, 'invalid_override');
+  assert.equal((await decide({ override: SOL + ':medium' })).selected.id, SOL);
+});
+
+test('default complex lanes use one Fable slot, defer overflow and never substitute', async (t) => {
+  const { deps } = fixture(t);
+  const { decision } = await governWorkers({ task: { needs3d: true }, count: 3 }, deps);
+  assert.equal(decision.selected.id, FABLE);
+  assert.equal(decision.deferredCount, 2);
+  assert.equal(decision.deferral.substituteAllowed, false);
+  assert.equal(decision.deferral.autoRetry, false);
+});
+
+for (const [name, policy] of Object.entries({
+  paused: { pausedModels: [FABLE] },
+  capped: { modelConcurrencyCaps: { [FABLE]: 0 } },
+  redirected: { modelRedirects: redirect, pausedModels: [OPUS] },
+  cappedTarget: { modelRedirects: redirect, modelConcurrencyCaps: { [OPUS]: 0 } }
+}))
+  test('strict complex deferral for ' + name, async (t) => {
+    const { deps } = fixture(t);
+    deps.config = { policy };
+    const { decision } = await governWorkers({ task: { needs3d: true } }, deps);
+    assert.equal(decision.action, 'deferred');
+    assert.equal(decision.selected, null);
+    assert.equal(decision.deferral.requiredModel, policy.modelRedirects ? OPUS : FABLE);
+  });
+
+test('complex deferral needs an authoritative cross-host cap count', async (t) => {
+  const { deps } = fixture(t);
+  deps.readWorkers = () => ({ workers: [], unavailableHosts: [peer] });
+  assert.equal(
+    (await governWorkers({ task: { needs3d: true } }, deps)).decision.reason,
+    'cross_host_state_unavailable'
+  );
+  assert.equal((await governWorkers({}, deps)).decision.selected.id, LUNA);
+});
+
+test('metered accounts, malformed buckets, missing weekly data and stale sources cannot launch', () => {
+  for (const patch of [
+    { metered: true },
+    { apiSpend: {} },
+    { planType: 'api' },
+    { authType: 'api_key' },
+    { session: { usedPercent: -1 } },
+    { weekly: { usedPercent: 101 } },
+    { status: 'stale' }
+  ]) {
+    assert(!evaluateQuotas({ codex: { ...rates().codex, ...patch } }).codex.eligible);
+  }
+  assert(!evaluateQuotas({ claude: { session: { usedPercent: 22 } } }).claude.eligible);
+});
+
+test('active workers, chats and leases share identity across hosts without double counting', () => {
+  const worker = { host: peer, dispatchId: 'ctx_w', state: 'running', terminal: session, agent: FABLE };
+  const tree = {
+    host: peer,
+    status: 'working',
+    agents: [
+      { orcaSessionId: session, state: 'working', model: FABLE },
+      { state: 'done', model: FABLE }
+    ]
+  };
+  const leases = [
+    { host: peer, dispatchId: worker.dispatchId, fable: true },
+    { host: 'local', modelId: SOL }
+  ];
+  assert.equal(activeHostCount(peer, [worker], [tree], leases), 1);
+  assert.equal(activeHostCount('local', [worker], [tree], leases), 1);
+  assert.deepEqual(modelCounts([worker], [tree], leases), { [FABLE]: 1, [SOL]: 1 });
+});
+
+test('shadow records only the model decision', () => {
+  const result = hook({ hookMode: 'shadow' });
+  assert.equal(result.action, 'pass');
+  assert.equal(result.shadowDecision.action, 'rewrite');
+  assert(!JSON.stringify(result).includes('permission'));
+});
+test('off returns a bare pass', () => assert.deepEqual(hook({ hookMode: 'off' }), { action: 'pass' }));
+test('enforce changes only a quoted model and configured effort', () => {
+  const result = hook(
+    { modelRedirects: { [FABLE]: { target: OPUS, effort: 'medium' } } },
+    { event: { command: command + " --effort 'max'" } }
+  );
+  assert.equal(result.command, command.replace('fable-5-2', 'opus-5-5') + " --effort 'medium'");
+});
+test('same-provider Codex redirects preserve configuration quoting', () => {
+  const event = { command: 'codex -c \'model_reasoning_effort="high"\' --model=gpt-6-luna' };
+  const result = hook({ modelRedirects: { [LUNA]: { target: SOL, effort: 'medium' } } }, { event });
+  assert.equal(result.command, event.command.replace('high', 'medium').replace('gpt-6-luna', 'gpt-6.2-sol'));
+});
+for (const [cmd, id] of [
+  ['agy --model gemini-4-neon', 'antigravity/gemini-4-neon'],
+  ['cursor-agent -m default', 'cursor/default'],
+  ['claude --model fable', FABLE],
+  ['codex --model=gpt-6-luna', LUNA]
+]) {
+  test('paused model denied for ' + cmd.split(' ')[0], () => {
+    const result = hook({ modelRedirects: {}, pausedModels: [id] }, { event: { command: cmd } });
+    assert.equal(result.action, 'deny');
+  });
+}
+
+test('hook enforces the target cap and local slots', () => {
+  assert.equal(
+    hook({ modelConcurrencyCaps: { [OPUS]: 2 } }, { snapshot: { modelCounts: { [OPUS]: 2 } } }).reason,
+    'model_concurrency_cap'
+  );
+  assert.equal(
+    hook({}, { snapshot: { hosts: { local: { active: 3, maxConcurrent: 3 } } } }).reason,
+    'local_host_concurrency_cap'
+  );
+});
+
+for (const [name, workspaceHost] of Object.entries({
+  ssh: 'ssh:remote-node',
+  runtime: 'runtime:paired-host',
+  unknown: undefined,
+  wslShare: { hostId: 'local', path: '//wsl.localhost/distro/project' },
+  wslLegacy: { hostId: null, path: String.raw`\\wsl$\distro\project` }
+}))
+  test('hook passes ' + name, () => assert.deepEqual(hook({}, { workspaceHost }), { action: 'pass' }));
+
+test('hook refuses ambiguous shell syntax and cross-provider rewrites', () => {
+  for (const line of [
+    command + ' | cat',
+    command + ' && echo',
+    command + ' > file',
+    command + ' $(id)',
+    'claude --model "$MODEL"',
+    command + ' --model other',
+    command + '\ntrue',
+    command + ' -- --model other',
+    'other --model claude-fable-5-2',
+    'claude --model',
+    "claude --model 'bad",
+    command + ' --unknown'
+  ]) {
+    assert.deepEqual(hook({}, { event: { command: line } }), { action: 'pass' });
+  }
+  assert.deepEqual(hook({ modelRedirects: { [FABLE]: { target: SOL } } }), { action: 'pass' });
+});
+
+test('warm hook stays under five milliseconds per evaluation', () => {
+  const start = performance.now();
+  for (let i = 0; i < 1000; i++) hook();
+  assert((performance.now() - start) / 1000 < 5);
+});
+
+test('hook keeps quotes around inline model arguments', () => {
+  const result = hook({}, { event: { command: "claude --model='claude-fable-5-2' --permission-mode plan" } });
+  assert.equal(result.command, "claude --model='claude-opus-5-5' --permission-mode plan");
+});
+
+test('paired recommendations report any complex requests that must wait', async (t) => {
+  const { deps } = fixture(t);
+  const { decision } = await governWorkers(
+    { selectOnly: true, task: { needs3d: true, needsBrowser: true }, count: 3 },
+    deps
+  );
+  assert.equal(decision.host, peer);
+  assert.equal(decision.selected.id, FABLE);
+  assert.equal(decision.deferredCount, 2);
+  assert.equal(decision.deferral.substituteAllowed, false);
+  assert.equal(decision.deferral.autoRetry, false);
+});
+
+test('pinning a host does not opt routine requests into its Claude quota', async (t) => {
+  const { deps } = fixture(t);
+  deps.readQuotas = () => ({ claude: rates().claude });
+  const request = { selectOnly: true, on: peer, task: { summary: 'Add tests' } };
+  assert.equal((await governWorkers(request, deps)).decision.action, 'quota_blocked');
+  assert.equal((await governWorkers({ ...request, preferRemote: true }, deps)).decision.selected.id, OPUS);
+});

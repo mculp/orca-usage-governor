@@ -1,0 +1,576 @@
+import { askWorker } from './bridge.mjs';
+import { existsSync } from 'node:fs';
+import { parseArgs } from 'node:util';
+import { normalizeConfig, readConfig, runtimePaths, record, safeHost } from './config.mjs';
+import { localCredentials, sanitizeTaskSummary, hasCredential } from './privacy.mjs';
+import {
+  FABLE,
+  NEON,
+  SOL,
+  OPUS,
+  CURSOR,
+  LUNA,
+  MODEL_POLICY,
+  canonicalModel,
+  modelCap,
+  paused,
+  resolveOverride,
+  routeModel,
+  tuple
+} from './catalog.mjs';
+import { askJev, NO_JEV, localTier, isUnsafeJevResponse } from './jev.mjs';
+import { evaluateQuotas } from './quotas.mjs';
+import {
+  activeHostCount,
+  callerIdentity,
+  chatStatus,
+  createOrcaReaders,
+  governedCallerReason,
+  handleHashes,
+  isActiveChat,
+  isActiveChatAgent,
+  isActiveWorker,
+  isLeasedCaller,
+  matchingWorker,
+  modelCounts,
+  normalizeInventory,
+  pruneLeases,
+  readGovernorState,
+  recursionBlocked,
+  safeDispatch,
+  taskIdentity,
+  worktreeAgentHashes
+} from './fleet.mjs';
+
+export * from './fleet.mjs';
+export * from './jev.mjs';
+export * from './privacy.mjs';
+export { evaluateQuotas, resolveOverride, runtimePaths };
+
+const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
+const REMOTE_CAP_REASON = 'remote_host_concurrency_cap';
+const newTree = (request) => ['new-child', 'new-top-level'].includes(request.worktree);
+
+function preferences(tier, heavyCoding, xhigh) {
+  if (tier === 'fable_complex') return [tuple(FABLE)];
+  if (tier === 'neon_coord') return [tuple(NEON, 'xhigh'), tuple(SOL), tuple(OPUS), tuple(CURSOR)];
+  const codex = heavyCoding >= 0.6 ? [tuple(SOL), tuple(LUNA, 'high')] : [tuple(LUNA), tuple(SOL)];
+  return [...codex, tuple(NEON, xhigh ? 'xhigh' : 'high'), tuple(OPUS), tuple(CURSOR)];
+}
+
+function selectModels(rates, preferred, { now, policy, counts, count, unavailable, primaryOnly, complex }) {
+  const quotas = evaluateQuotas(rates, now);
+  const choices = preferred.map((choice) => routeModel(choice, policy)).filter(Boolean);
+  const primary = choices[0];
+  // A second subscription may serve the identical Opus model. Never cross a
+  // pause, concurrency cap, missing Claude snapshot or explicit provider pin.
+  if (
+    complex &&
+    primary?.id === OPUS &&
+    primary.effort === 'high' &&
+    !paused(OPUS, policy) &&
+    modelCap(OPUS, policy) === undefined &&
+    (quotas.claude.eligible || quotas.claude.capped)
+  ) {
+    choices.push(tuple('antigravity/claude-opus-5-5'));
+  }
+  const candidates = Object.entries(MODEL_POLICY)
+    .map(([id, { pool }]) => {
+      const pick = choices.find((choice) => choice.id === id) ?? tuple(id);
+      const candidate = { ...pick, ...quotas[pool], pool };
+      const cap = modelCap(id, policy);
+      const active = counts[canonicalModel(id)] ?? 0;
+      const reason =
+        policy.modelRedirects[id] || policy.modelRedirects[canonicalModel(id)]
+          ? 'model_redirected'
+          : paused(id, policy)
+            ? 'model_paused'
+            : cap !== undefined && active >= cap
+              ? 'model_concurrency_cap'
+              : cap !== undefined && unavailable.length
+                ? 'cross_host_state_unavailable'
+                : null;
+      if (reason) return { ...candidate, eligible: false, reason, safeParallelCapacity: 0 };
+      if (cap !== undefined) candidate.safeParallelCapacity = Math.min(candidate.safeParallelCapacity, cap - active);
+      return candidate;
+    })
+    .sort((a, b) => Number(b.eligible) - Number(a.eligible) || b.tier - a.tier || b.score - a.score);
+  const ordered = choices
+    .filter((choice) => !primaryOnly || choice.agent === primary.agent)
+    .map((choice) => candidates.find((row) => row.id === choice.id));
+  const assignments = [];
+  const used = new Map();
+  const byModel = new Map();
+  for (let lane = 1; lane <= count; lane++) {
+    const pick = ordered.find(
+      (row) =>
+        row.eligible &&
+        (used.get(row.pool) ?? 0) < quotas[row.pool].safeParallelCapacity &&
+        (byModel.get(canonicalModel(row.id)) ?? 0) < row.safeParallelCapacity
+    );
+    if (!pick) break;
+    const { id, agent, model, effort, pool } = pick;
+    used.set(pool, (used.get(pool) ?? 0) + 1);
+    byModel.set(canonicalModel(id), (byModel.get(canonicalModel(id)) ?? 0) + 1);
+    assignments.push({
+      lane,
+      id,
+      agent,
+      model,
+      effort,
+      flags: '--agent ' + agent + ' --model ' + model + (effort ? ' --effort ' + effort : '')
+    });
+  }
+  return { assignments, candidates };
+}
+
+export function pairedHost(config, preferRemote = false) {
+  const { policy, hosts } = config;
+  if (!policy.autoOffloadEnabled && !preferRemote) return null;
+  const name =
+    policy.defaultPairedHost ??
+    Object.keys(hosts).find(
+      (key) => key !== 'local' && (hosts[key].autoOffload || (preferRemote && hosts[key].autoOffload !== false))
+    );
+  return name && hosts[name] && (preferRemote || hosts[name].autoOffload !== false) ? name : null;
+}
+
+function placementError(request) {
+  if (request.on === undefined) return null;
+  if (!safeHost(request.on) || request.on.toLowerCase() === 'local') return '--on expects a paired server';
+  if (!request.selectOnly && (request.worktree ?? (request.retryOfDispatchId ? '' : 'current')) === 'current') {
+    return '--on requires a worktree other than current';
+  }
+  if (request.item !== undefined) return '--on cannot be combined with --item';
+  return null;
+}
+
+export class InvalidPlacement extends Error {}
+
+export async function governWorkers(request = {}, dependencies = {}) {
+  const { env = process.env, cwd = process.cwd(), now = Date.now, fetch = globalThis.fetch } = dependencies;
+  const config = dependencies.config ? normalizeConfig(dependencies.config) : readConfig(env);
+  const { policy, hosts } = config;
+  const autoHost =
+    !request.on &&
+    !request.noAutoOffload &&
+    !request.retryOfDispatchId &&
+    !request.item &&
+    (newTree(request) || request.selectOnly) &&
+    pairedHost(config, request.preferRemote);
+  const {
+    readQuotas,
+    readWorkers,
+    readWorktreeChats,
+    readWorkerIdentity,
+    resolveWorkspace,
+    resolveRemoteRepo,
+    currentRepo,
+    canonicalHost
+  } = {
+    ...createOrcaReaders({ ...dependencies, config, env, cwd }),
+    ...dependencies
+  };
+  const host = request.on ?? 'local';
+  const credentials = localCredentials(env);
+  const containsCredential = (value) => hasCredential(value, env);
+  const { stateFile } = runtimePaths(request, env);
+  const cleared = { ...request.task };
+  if (Array.isArray(cleared.areas)) cleared.areas = cleared.areas.filter((value) => !containsCredential(value));
+  for (const field of ['summary', 'title', 'kind']) {
+    if (typeof cleared[field] === 'string') {
+      cleared[field] = credentials.reduce((v, key) => v.replaceAll(key, ''), cleared[field]);
+      if (hasCredential(cleared[field], env)) cleared[field] = '';
+    }
+  }
+  const cleaned = sanitizeTaskSummary(cleared);
+  const summary = credentials
+    .reduce((value, credential) => value.replaceAll(credential, ''), cleaned)
+    .replace(/\s+/g, ' ')
+    .trim();
+  let identity = taskIdentity(request, cwd, summary);
+  const count = positiveInteger(request.count) ? request.count : 1;
+  const overrideUsed = request.override !== undefined;
+  const base = {
+    timestamp: new Date(now()).toISOString(),
+    count,
+    host: safeHost(host) && !containsCredential(host) ? host : null,
+    unavailableHosts: [],
+    dedupKey: identity.dedupKey,
+    summaryHash: identity.summaryHash,
+    tier: null,
+    ...NO_JEV,
+    activeRemoteCount: null,
+    activeFableCount: null,
+    overrideUsed,
+    downgradeReason: null,
+    selected: null,
+    assignments: [],
+    candidates: [],
+    launchAllowed: false
+  };
+  const blocked = (action, reason, fields) => ({ ...base, ...fields, action, reason });
+  if (recursionBlocked(env)) return { decision: blocked('recursion_blocked', 'governor_recursion_guard') };
+  if (placementError(request) || (request.on && [host, request.worktree, request.repo].some(containsCredential))) {
+    return { decision: blocked('invalid_placement', 'invalid_remote_placement') };
+  }
+  const override = resolveOverride(request.override, policy.allowlistedOverrides);
+  if (overrideUsed && !override) return { decision: blocked('invalid_override', 'override_outside_allowlist') };
+  if (request.on && !Object.hasOwn(hosts, host))
+    return { decision: blocked('invalid_placement', 'unknown_paired_host') };
+
+  const caller = callerIdentity(env, request.from);
+  let leases;
+  try {
+    leases = dependencies.leases ?? readGovernorState(stateFile);
+  } catch {
+    return { decision: blocked('state_unavailable', 'invalid_or_unreadable_lease_state') };
+  }
+  if (isLeasedCaller(env, leases, request.from)) {
+    return { decision: blocked('recursion_blocked', 'governed_worker_identity') };
+  }
+  if (
+    dependencies.leases === undefined &&
+    (caller.handles.length || caller.dispatchId || caller.structured) &&
+    existsSync(`${stateFile}.lock`)
+  ) {
+    return { decision: blocked('state_busy', 'governor_launch_in_progress') };
+  }
+
+  let workspaceUnavailable = false;
+  if (
+    (request.agentLaunch && request.worktree === 'current') ||
+    /^(?:active$|(?:branch|name|identity|issue):)/.test(request.worktree ?? '')
+  ) {
+    try {
+      const worktree = await resolveWorkspace(request.worktree, host);
+      if (typeof worktree !== 'string' || !worktree) throw new Error('Unknown Orca workspace');
+      identity = taskIdentity({ ...request, worktree }, cwd, summary);
+      base.dedupKey = identity.dedupKey;
+    } catch {
+      if (!request.on) return { decision: blocked('workspace_unavailable', 'orca_worktree_unresolved') };
+      workspaceUnavailable = true;
+    }
+  }
+
+  const inventoryTarget = request.on ?? (autoHost || undefined);
+  const [workerRead, chatRead] = await Promise.allSettled([
+    Promise.resolve().then(() => readWorkers(inventoryTarget)),
+    Promise.resolve().then(() => readWorktreeChats(inventoryTarget))
+  ]);
+  const inventory = normalizeInventory(workerRead.value, 'workers');
+  const chats = normalizeInventory(chatRead.value, 'worktrees');
+  const { rows: workers } = inventory;
+  const { rows: worktrees } = chats;
+  const local = localTier(summary);
+  const unavailableHosts = [...new Set([...inventory.unavailableHosts, ...chats.unavailableHosts].map(canonicalHost))];
+  base.unavailableHosts = [
+    ...new Set(unavailableHosts.map((name) => (containsCredential(name) ? '[redacted]' : name)))
+  ];
+  leases = pruneLeases(leases, workers, now(), worktrees, unavailableHosts, canonicalHost);
+  const callerReason = await governedCallerReason(
+    caller,
+    leases,
+    workers,
+    worktrees,
+    readWorkerIdentity,
+    canonicalHost
+  );
+  if (callerReason) return { leases, decision: blocked('recursion_blocked', callerReason) };
+  const countOnHost = (name, reservations = leases) =>
+    activeHostCount(name, workers, worktrees, reservations, canonicalHost);
+  const active = workers.filter(isActiveWorker);
+  const counts = modelCounts(workers, worktrees, leases, canonicalHost);
+  base.activeFableCount = counts[FABLE] ?? 0;
+  const slots = (name) => (hosts[name]?.maxConcurrent ?? Infinity) - countOnHost(name);
+  if (request.on) base.activeRemoteCount = countOnHost(host);
+  if (unavailableHosts.includes('local') || unavailableHosts.includes(canonicalHost(host))) {
+    return { leases, decision: blocked('workers_unavailable', 'orca_worker_inventory_unavailable') };
+  }
+  if (workspaceUnavailable) return { leases, decision: blocked('workspace_unavailable', 'orca_worktree_unresolved') };
+  if (request.retryOfDispatchId) {
+    const target = request.retryOfDispatchId;
+    const retryLease = leases.find(
+      ({ dispatchId, retryOfDispatchId }) => dispatchId === target || retryOfDispatchId === target
+    );
+    if (active.some(({ dispatchId }) => dispatchId === target) || retryLease) {
+      return {
+        leases,
+        decision: blocked('dedup_blocked', 'active_retry_target', {
+          existingDispatchId: containsCredential(target) ? null : target,
+          existingLeaseId: retryLease?.id ?? null
+        })
+      };
+    }
+  }
+
+  const duplicateLease = leases.find((lease) => lease.dedupKey === identity.dedupKey);
+  const callerHashes = caller.handles.flatMap(handleHashes);
+  const duplicateWorker = active.find(
+    (worker) =>
+      (!caller.dispatchId || worker.dispatchId !== caller.dispatchId) && matchingWorker(worker, identity, callerHashes)
+  );
+  const isCallerAgent = (agent) => worktreeAgentHashes(agent).some((hash) => callerHashes.includes(hash));
+  const duplicateChat = worktrees.find((row) => {
+    const agents = row.agents ?? [];
+    const activeAgents = agents.filter((agent) => isActiveChatAgent(agent, (entry) => chatStatus(entry, row)));
+    const activeChat = agents.length
+      ? activeAgents.some((agent) => !isCallerAgent(agent))
+      : isActiveChat(row.status) && !agents.some(isCallerAgent);
+    return (
+      activeChat &&
+      matchingWorker(
+        { workspace: { id: row.worktreeId ?? row.id, path: row.path, name: row.displayName ?? row.name } },
+        identity,
+        callerHashes
+      )
+    );
+  });
+  const duplicateDispatch = safeDispatch(duplicateWorker?.dispatchId) ?? duplicateLease?.dispatchId ?? null;
+  if (duplicateLease || (!request.selectOnly && (duplicateWorker || duplicateChat)))
+    return {
+      leases,
+      decision: blocked('dedup_blocked', 'active_duplicate', {
+        existingDispatchId: containsCredential(duplicateDispatch) ? null : duplicateDispatch,
+        existingLeaseId: duplicateLease?.id ?? null
+      })
+    };
+
+  const tryRemote =
+    autoHost &&
+    (request.task?.needsBrowser || request.preferRemote || countOnHost('local') >= policy.localOffloadThreshold);
+  if (slots(host) < 1 && !tryRemote)
+    return { leases, decision: blocked('cap_blocked', request.on ? REMOTE_CAP_REASON : 'local_host_concurrency_cap') };
+  let repo = request.repo;
+  if (!repo && (newTree(request) || tryRemote)) {
+    try {
+      repo = await currentRepo();
+    } catch {
+      /* Orca can still infer local placement. */
+    }
+  }
+  const remoteRepo = async (name) => {
+    if (!repo || containsCredential(repo)) return null;
+    try {
+      return await resolveRemoteRepo(repo, name);
+    } catch {
+      return null;
+    }
+  };
+  if (request.on && newTree(request)) {
+    repo = await remoteRepo(host);
+    if (!repo || containsCredential(repo))
+      return { leases, decision: blocked('invalid_placement', 'remote_repo_not_ready_on_target') };
+  }
+  const jev = override
+    ? NO_JEV
+    : !policy.jevEnabled
+      ? { ...NO_JEV, fallbackReason: 'jev_disabled' }
+      : ((dependencies.decisionSocket ? await askWorker(dependencies.decisionSocket, summary) : null) ??
+        (await askJev(summary, { ...dependencies, env, fetch })));
+  const tier = override
+    ? null
+    : request.task?.isScriptable === true
+      ? 'script'
+      : request.task?.needs3d === true
+        ? 'fable_complex'
+        : jev.fallbackReason
+          ? local
+          : jev.jevTier;
+  Object.assign(base, jev, { tier });
+  if (isUnsafeJevResponse(jev.fallbackReason)) return { leases, decision: blocked('jev_rejected', jev.fallbackReason) };
+  if (tier === 'script') return { leases, decision: blocked('script', 'prefer_script') };
+  const heavy = jev.fallbackReason ? Number(request.task?.fileCount >= 4) : jev.heavyCoding;
+  const preferred = override ? [override] : preferences(tier, heavy, request.xhigh);
+  const primary = routeModel(preferred[0], policy);
+  const strict = tier === 'fable_complex' || canonicalModel(override?.id) === FABLE;
+  if (primary.redirected) base.downgradeReason = 'model_redirected';
+  const defer = (reason) => ({ requiredModel: primary.id, reason, substituteAllowed: false, autoRetry: false });
+  const readRates = async (name) => {
+    if (name !== 'local' && dependencies.dryRun) return null;
+    try {
+      const rates = await readQuotas(name);
+      return record(rates) && Object.keys(rates).length ? rates : null;
+    } catch {
+      return null;
+    }
+  };
+  const select = (name, rates) => {
+    const fields = selectModels(rates ?? {}, preferred, {
+      now: now(),
+      count: Math.min(count, slots(name)),
+      policy,
+      counts,
+      unavailable: unavailableHosts,
+      primaryOnly: name !== 'local' && !(tier === 'gpt_routine' && request.preferRemote),
+      complex: tier === 'fable_complex'
+    });
+    if (strict && fields.assignments.length < count) {
+      const candidate = fields.candidates.find((row) => row.id === primary.id);
+      const reason =
+        !rates && name !== 'local'
+          ? 'remote_quota_unavailable'
+          : candidate.reason === 'cross_host_state_unavailable' || candidate.reason.startsWith('model_')
+            ? candidate.reason
+            : 'required_model_quota_unavailable';
+      fields.deferredCount = count - fields.assignments.length;
+      fields.deferral = defer(reason);
+    }
+    return fields;
+  };
+  const allowed = (target, targetRepo, fields) => {
+    const { id, agent, model, effort } = fields.assignments[0];
+    return {
+      leases,
+      repo: targetRepo,
+      decision: {
+        ...base,
+        ...fields,
+        host: target,
+        action: 'worker',
+        reason: override ? 'explicit_override' : 'tier_and_quota',
+        selected: { id, agent, model, effort },
+        launchAllowed: true
+      }
+    };
+  };
+  if (tryRemote) {
+    base.autoOffloadEligible = true;
+    let fallback = unavailableHosts.some((name) => [canonicalHost(autoHost), 'paired-environments'].includes(name))
+      ? 'remote_unavailable'
+      : slots(autoHost) < 1
+        ? REMOTE_CAP_REASON
+        : containsCredential(autoHost)
+          ? 'remote_credentials_detected'
+          : null;
+    if (dependencies.dryRun) {
+      if (fallback) base.autoOffloadSkippedReason = fallback;
+      else base.autoOffloadCandidateHost = autoHost;
+    } else {
+      fallback ||= dependencies.prepareRemote?.();
+      const targetRepo = !fallback && (await remoteRepo(autoHost));
+      if (!targetRepo) fallback ||= 'remote_unavailable';
+      else if (containsCredential(targetRepo)) fallback = 'remote_credentials_detected';
+      if (!fallback) {
+        const rates = await readRates(autoHost);
+        const fields = select(autoHost, rates);
+        if (fields.assignments.length) {
+          Object.assign(base, { autoOffloaded: true, activeRemoteCount: countOnHost(autoHost) });
+          return allowed(autoHost, targetRepo, fields);
+        }
+        fallback = rates ? 'remote_provider_unavailable' : 'remote_quota_unavailable';
+      }
+      base.autoOffloadFallback = fallback;
+    }
+  }
+  if (slots(host) < 1) return { leases, decision: blocked('cap_blocked', 'local_host_concurrency_cap') };
+  const rates = await readRates(host);
+  const fields = select(host, rates);
+  const candidate = fields.candidates.find((row) => row.id === primary.id);
+  if (fields.deferral && !fields.assignments.length)
+    return { leases, decision: blocked('deferred', fields.deferral.reason, fields) };
+  if (!rates)
+    return {
+      leases,
+      decision: blocked('quota_unavailable', request.on ? 'remote_quota_unavailable' : 'orca_quota_unavailable')
+    };
+  if (!fields.assignments.length)
+    return {
+      leases,
+      decision: blocked(
+        'quota_blocked',
+        override
+          ? candidate.reason.startsWith('model_')
+            ? candidate.reason
+            : 'override_quota_ineligible'
+          : 'no_eligible_quota',
+        fields
+      )
+    };
+  return allowed(host, repo, fields);
+}
+
+const summaryOptions = {
+  summary: { type: 'string' },
+  title: { type: 'string' },
+  kind: { type: 'string' },
+  'file-count': { type: 'string' },
+  area: { type: 'string', multiple: true },
+  'needs-3d': { type: 'boolean' },
+  'needs-browser': { type: 'boolean' },
+  'is-coordination': { type: 'boolean' },
+  'is-scriptable': { type: 'boolean' }
+};
+const commonOptions = {
+  ...summaryOptions,
+  'prefer-remote': { type: 'boolean' },
+  'no-auto-offload': { type: 'boolean' },
+  help: { type: 'boolean' },
+  json: { type: 'boolean' },
+  xhigh: { type: 'boolean' },
+  count: { type: 'string' },
+  task: { type: 'string' },
+  ticket: { type: 'string' },
+  worktree: { type: 'string' },
+  name: { type: 'string' },
+  on: { type: 'string' },
+  repo: { type: 'string' },
+  item: { type: 'string' },
+  'dedup-key': { type: 'string' },
+  'state-file': { type: 'string' },
+  override: { type: 'string' },
+  'override-agent': { type: 'string' },
+  'override-model': { type: 'string' },
+  'override-effort': { type: 'string' }
+};
+
+export function parseGovernorArgs(argv, extraOptions = {}, { selectOnly = false } = {}) {
+  const { values } = parseArgs({ args: argv, options: { ...commonOptions, ...extraOptions } });
+  const isSplitOverride = ['override-agent', 'override-model', 'override-effort'].some(
+    (key) => values[key] !== undefined
+  );
+  if (isSplitOverride && values.override !== undefined) throw new Error('Use one override syntax');
+  const override = isSplitOverride
+    ? { agent: values['override-agent'], model: values['override-model'], effort: values['override-effort'] }
+    : values.override;
+  const count = values.count === undefined ? undefined : Number(values.count);
+  const fileCount = values['file-count'] === undefined ? undefined : Number(values['file-count']);
+  if (count !== undefined && !positiveInteger(count)) throw new Error('--count expects a positive integer');
+  if (fileCount !== undefined && !(Number.isSafeInteger(fileCount) && fileCount >= 0))
+    throw new Error('--file-count expects a nonnegative integer');
+  const worktree =
+    values.worktree ?? (values['new-worktree'] ? (values['no-parent'] ? 'new-top-level' : 'new-child') : undefined);
+  const request = {
+    count,
+    xhigh: values.xhigh,
+    preferRemote: values['prefer-remote'],
+    noAutoOffload: values['no-auto-offload'],
+    override,
+    taskId: values.task,
+    ticket: values.ticket,
+    worktree,
+    from: values.from,
+    retryOfDispatchId: values['retry-of'],
+    on: values.on,
+    repo: values.repo,
+    item: values.item,
+    selectOnly,
+    name: values.name,
+    stateFile: values['state-file'],
+    dedupKey: values['dedup-key'],
+    task: {
+      summary: values.summary,
+      title: values.title,
+      kind: values.kind,
+      fileCount,
+      areas: values.area,
+      needs3d: values['needs-3d'],
+      needsBrowser: values['needs-browser'],
+      isCoordination: values['is-coordination'],
+      isScriptable: values['is-scriptable']
+    }
+  };
+  const error = placementError(request);
+  if (!values.help && error) throw new InvalidPlacement(error);
+  return { values, request };
+}

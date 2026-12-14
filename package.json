@@ -1,0 +1,22 @@
+{
+  "name": "orca-governor",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": "https://github.com/mculp/orca-governor",
+  "type": "module",
+  "bin": {
+    "orca-governor": "./bin/orca-governor.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "npm run test:unit && npm run test:plugin",
+    "test:unit": "node --test test/*.test.mjs",
+    "test:plugin": "orca plugin types . --json && orca plugin test . --json",
+    "validate": "orca plugin types . --json && orca plugin validate . --json",
+    "check": "orca plugin types . --json && orca plugin check . --json",
+    "check:secrets": "node scripts/secret-check.mjs"
+  },
+  "dependencies": {}
+}

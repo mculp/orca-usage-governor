@@ -1,0 +1,79 @@
+export type Redirect = { target: string; effort?: string; reason?: string };
+export type Policy = {
+  hookMode: 'shadow' | 'enforce' | 'off';
+  jevEnabled: boolean;
+  modelRedirects: Record<string, Redirect>;
+  pausedModels: string[];
+  modelConcurrencyCaps: Record<string, number>;
+  localOffloadThreshold: number;
+  autoOffloadEnabled: boolean;
+  defaultPairedHost: string | null;
+  pollIntervalSec: number;
+  allowlistedOverrides: Record<string, (string | null)[]>;
+};
+export type Host = {
+  maxConcurrent: number;
+  autoOffload?: boolean;
+  repos?: Record<string, string>;
+  retiredRepoIds?: string[];
+};
+export type Config = { policy: Policy; hosts: Record<string, Host>; automations: Record<string, { id: string }> };
+export type Quota = {
+  shortLeftPct: number | null;
+  weeklyLeftPct: number | null;
+  monthlyLeftPct: number | null;
+  eligible: boolean;
+  reason: string;
+};
+export type HostStatus = {
+  active: number;
+  maxConcurrent: number | null;
+  available: boolean;
+  quotas: Record<string, Quota>;
+};
+export type Decision = {
+  timestamp: string;
+  mode: string;
+  tier: string | null;
+  model: string | null;
+  host: string;
+  action: string;
+  reason: string;
+  jevLatencyMs: number | null;
+  jevCostUsd: number | null;
+};
+export type Snapshot = {
+  refreshedAt: number | null;
+  hosts: Record<string, HostStatus>;
+  decisions: Decision[];
+  modelCounts: Record<string, number>;
+};
+export type PanelState = {
+  snapshot: Snapshot;
+  policy: Policy;
+  hosts: Record<string, Host>;
+  hasOpenRouterKey: boolean;
+  error: string | null;
+};
+export type Savings = {
+  coverage: number | null;
+  jev: { calls: number; costUsdTotal: number | null; latencyMsMedian: number | null };
+  models: Record<string, number>;
+  gaps: string[];
+};
+
+declare module 'orca' {
+  interface PluginRequests {
+    'state.get': { output: PanelState };
+    'state.refresh': { output: PanelState };
+    'policy.update': { input: Partial<Policy>; output: PanelState };
+    'host.upsert': { input: { name: string; host: Host }; output: PanelState };
+    'host.remove': { input: { name: string }; output: PanelState };
+    'secret.setOpenRouterKey': { input: { key: string }; output: PanelState };
+    'secret.clearOpenRouterKey': { output: PanelState };
+    'savings.get': { output: Savings };
+  }
+  interface PluginPanelEvents {
+    'state.changed': PanelState;
+  }
+}

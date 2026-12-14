@@ -1,0 +1,134 @@
+# Usage Governor
+
+Usage Governor is an Orca v2 plugin, CLI and MCP server for routing work across Claude, Codex, Antigravity and Cursor subscriptions. The panel shows remaining quota and active sessions. The launcher uses those readings to choose a model and host, reserve a slot, and defer requests that would exceed policy. It also detects duplicate starts, recursive dispatches and overlapping scheduled jobs.
+
+## Install
+
+Use Orca 1.4.276 or newer with the `orca` CLI and Node.js 20 or newer on your path. There are no npm runtime dependencies. Savings reports use the system `sqlite3` executable.
+
+```sh
+orca plugin install mculp/orca-governor --json
+```
+
+For a local checkout, use `orca plugin install . --json`. Review the source and grants in Orca's approval response. If you trust the plugin, rerun the exact command Orca prints with `--approve <fingerprint>`.
+
+This plugin runs as a **trusted worker**. It requests `storage:own`, `settings:own` and `secrets:own` for configuration, `workspace:read` and `agent:read` for workspace and launch context, and `notifications:show` for panel guidance. Trusted Node code also has local file, process and network access. It runs Orca CLI commands, can probe configured paired hosts and can start agents when authorized.
+
+## Start in shadow mode
+
+Click **Governor** or run **Usage Governor → Open panel**. The status bar shows the lowest remaining quota, active sessions and hook mode. **Overview** refreshes on workspace and agent events and every 30 seconds by default. **Policy** controls routing, host limits and the optional OpenRouter key. Inspect **Decisions** before enabling enforcement.
+
+| Hook mode | Local terminal launches |
+| --- | --- |
+| `shadow` (default) | Record what would change and allow the original command. |
+| `enforce` | Rewrite compatible model flags or deny a paused model or a full slot. |
+| `off` | Pass through without evaluating the command. |
+
+The launch hook reads a cached snapshot synchronously. It recognizes simple `claude`, `codex`, `agy` and `cursor-agent` commands and preserves permission flags. Unsupported shell syntax, unknown workspaces, SSH, runtime and WSL launches pass through. Hook errors also pass through. Use the CLI or MCP launcher for structured chats, live quota checks, cross-provider selection, locking and deduplication. Those checks apply independently of hook mode.
+
+## Preview and launch
+
+From a checkout, run `bin/orca-governor.mjs --help`. The examples below preview work. Add **`--launch`** to a worker, retry or agent command to start it. An explicit `--dry-run` always wins and never opens a remote quota terminal. Previews can still classify a summary and write a decision.
+
+```sh
+bin/orca-governor.mjs status --dry-run
+bin/orca-governor.mjs select --summary 'Update the parser and its tests' --count 2
+bin/orca-governor.mjs worker --worktree new-child --name parser-tests \
+  --summary 'Add parser regression tests' --spec-file ./spec.txt
+bin/orca-governor.mjs retry --task task_example --retry-of ctx_example
+bin/orca-governor.mjs agent --new-worktree --name review --no-parent \
+  --summary 'Review the parser changes' --prompt-file ./review.txt
+```
+
+Run from an Orca worktree or pass `--repo`. Use `--origin` for attribution and `--override codex/gpt-6.3-astra:max` to request a validated model and effort. The `config` command prints the effective policy and supported overrides. Explicit requests still obey quotas, pauses, redirects and caps.
+
+The governor checks five-hour, weekly, separate Fable, Antigravity Gemini and third-party, and Cursor monthly limits. It stops admitting work at 90% five-hour usage and 95% long-window usage, tightened to 90% weekly for Codex with paid overage enabled. It rejects identified metered providers. Complex work such as `--needs-3d` waits for its required model if quota runs out. There is no automatic retry or downgrade to a routine model. The default Fable cap is one concurrent session.
+
+## Configure policy and paired hosts
+
+Edit **Policy** or `~/.config/orca-governor/config.json`. The worker synchronizes the file with plugin storage and Orca settings. Defaults include no paired hosts, redirects, pauses or jobs. This example enables a redirect, automatic offload and a scheduled job. Replace the aliases and example IDs with your own local values.
+
+```json
+{
+  "policy": {
+    "hookMode": "shadow",
+    "modelRedirects": {
+      "claude/claude-fable-5-2": { "target": "claude/claude-opus-5-5", "effort": "high" }
+    },
+    "pausedModels": [],
+    "modelConcurrencyCaps": { "claude/claude-fable-5-2": 1 },
+    "autoOffloadEnabled": true,
+    "defaultPairedHost": "paired-host",
+    "localOffloadThreshold": 3
+  },
+  "hosts": {
+    "local": { "maxConcurrent": 5 },
+    "paired-host": {
+      "maxConcurrent": 3,
+      "autoOffload": true,
+      "repos": { "00000000-0000-4000-8000-000000000001": "00000000-0000-4000-8000-000000000002" },
+      "retiredRepoIds": []
+    }
+  },
+  "automations": {
+    "audit": {
+      "id": "00000000-0000-4000-8000-000000000003",
+      "timezone": "UTC",
+      "scheduleHour": 5,
+      "scheduleMinute": 0,
+      "graceMinutes": 35,
+      "worktreePrefix": "auto",
+      "overlapGroup": "nightly"
+    }
+  }
+}
+```
+
+Pair the host in Orca first. It needs a ready Git setup, Node.js, Orca CLI and a usable subscription. Without a mapping, the governor looks for a unique matching project name or display name and excludes retired IDs. Live checks can open a temporary quota probe terminal on the paired host and close it after use.
+
+For new worktrees, `--needs-browser`, `--prefer-remote` or reaching the local threshold can trigger offload. Routine GPT work needs a matching Codex subscription on the remote host unless you explicitly prefer remote execution. Offline, full or incompatible hosts fall back to local evaluation. Use `--no-auto-offload` to opt out or `--on paired-host` to require a specific configured host. A pinned host may show unavailable quota during a dry run.
+
+## Scheduled automation
+
+Use `bin/orca-governor.mjs job --job audit --dry-run` to preview the saved automation. In the scheduler, run `bin/orca-governor.mjs job --job audit --precheck` in place of launching its prompt directly. **Precheck can start a chat.** It reads the saved prompt, checks the configured time zone and grace window, and prevents same-day repeats and active jobs in the same overlap group. Completed chats release their slots.
+
+| Exit | Scheduler behavior |
+| --- | --- |
+| 20 | A governed chat started in a new worktree with no parent. End the scheduled run. |
+| 24 | Suppressed by schedule, overlap, deduplication or routing policy. Skip this run. |
+| 25 | State unavailable, invalid input or unconfirmed start. Investigate before retrying. |
+
+Never fall through to an ungoverned launch on these exits. See `job --help` for explicit `--automation-id`, scheduling and manual-run options.
+
+## MCP
+
+Activation atomically refreshes `~/.orca/usage-governor/mcp-entry.mjs` for the contributed stdio server. Alternatively run `bin/orca-governor.mjs mcp`. It accepts newline-delimited JSON-RPC and Content-Length frames.
+
+| Tool | Purpose |
+| --- | --- |
+| `governor_select` | Send a short `summary` for a recommendation with host, model, candidates and reason. |
+| `governor_launch` | Preview a `worker`, `retry` or `agent` using `kind`. Only `launch: true` can start work. `dryRun: true` takes precedence. |
+| `governor_status` | Read live quotas, active slots, host policy and recent decisions. |
+| `governor_savings` | Reconcile coverage, Jev overhead and measured usage, optionally by repo and host. |
+
+## Privacy and reporting
+
+- Jev is optional. Save a key in **Policy** using Orca secrets, or supply `OPENROUTER_API_KEY` to the standalone CLI. The panel receives only a presence flag. On supported Unix systems the contributed MCP server requests classification through a private local socket. The entry file contains no key.
+- With Jev enabled and a key available, only a sanitized summary and routing hints (up to 480 characters) go to OpenRouter's `/api/alpha/decisions` endpoint with `typesafe/jev-1.14`. Keep summaries non-sensitive and distinct from specs and prompts. Unsafe responses, including unverified or nonzero upstream completion cost, block routing. Classification itself can incur a charge. Missing credentials, offline service, timeouts or confidence below 0.4 use local rules. Set `policy.jevEnabled` to `false` for local classification only.
+- Remote specs and prompts are scanned locally for credentials. Remote worker specs travel through stdin. Orca takes ad hoc agent and automation prompts through `--prompt`, which may be visible in local process listings. Keep secrets out of these inputs.
+- The governor creates private directories and files (0700 and 0600). Leases, scheduled runs, sanitized decision metadata and optional prospective metrics live under `~/.cache/orca-governor/`. Use `ORCA_GOVERNOR_CONFIG` or `--config` for another config file and `ORCA_GOVERNOR_STATE_DIR` or `--state-dir` for another state directory. Launchers must share state to coordinate reservations.
+- **Savings** measures governed production coverage, completed work, Jev calls, latency and cost. Run `bin/orca-governor.mjs savings --json` for the full report. It joins `decisions.jsonl` with read-only Orca SQLite history and local Claude and Codex logs. Filter with `--repo`, `--host`, `--since`, `--until` and `--cutover-at`. Missing observations remain gaps. Optional price estimates are not evidence of avoided spend. See `savings --help` for database locations and pricing inputs.
+
+## Development
+
+```sh
+orca plugin types . --json
+npm test
+npm run validate
+npm run check
+npm run check:secrets
+```
+
+Generated Orca types stay under the ignored `.orca/` directory. The publication check scans both working and staged copies of Git-tracked files. For private terms, run `SECRET_CHECK_BLOCKLIST_FILE=.orca/blocklist.txt npm run check:secrets`. Put one literal term per line in that ignored file. Matching ignores case, blank lines and lines starting with `#`.
+
+[MIT license](LICENSE)

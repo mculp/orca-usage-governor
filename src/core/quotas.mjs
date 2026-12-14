@@ -1,0 +1,135 @@
+const percentUsed = (bucket) =>
+  Number.isFinite(bucket?.usedPercent) && bucket.usedPercent >= 0 && bucket.usedPercent <= 100;
+function hoursUntil(bucket, now) {
+  return Number.isFinite(bucket?.resetsAt) && bucket.resetsAt > 0
+    ? Math.max(0.25, (bucket.resetsAt - now) / 3_600_000)
+    : null;
+}
+
+function resetLabel(bucket, now) {
+  if (!bucket) return 'n/a';
+  if (!Number.isFinite(bucket.resetsAt) || bucket.resetsAt <= 0)
+    return bucket.usedPercent === 0 ? 'unstarted window' : 'unknown';
+  const hours = Math.max(0, (bucket.resetsAt - now) / 3_600_000);
+  return hours >= 24 ? `${(hours / 24).toFixed(1)}d` : `${hours.toFixed(1)}h`;
+}
+
+function evaluatePool(
+  {
+    provider,
+    shortBucket,
+    windowBucket,
+    window = 'weekly',
+    requireWindow = false,
+    requireShort = false,
+    maxWindowUsed = 95,
+    laneWindowCost = 5,
+    paidUsage = false
+  },
+  now
+) {
+  const shortLeftPct = percentUsed(shortBucket) ? 100 - shortBucket.usedPercent : null;
+  const windowLeft = percentUsed(windowBucket) ? 100 - windowBucket.usedPercent : null;
+  const capReason =
+    shortLeftPct !== null && shortLeftPct <= 10
+      ? `5h limit near cap (${shortBucket.usedPercent}% used)`
+      : windowLeft !== null && windowLeft <= 100 - maxWindowUsed
+        ? `${window} cap reached (${windowBucket.usedPercent}% used)`
+        : null;
+  let reason = 'eligible';
+  if (
+    provider?.metered === true ||
+    /api|pay.as.you.go|metered/i.test(provider?.planType ?? '') ||
+    provider?.authType === 'api_key' ||
+    provider?.apiSpend != null
+  )
+    reason = 'metered provider';
+  else if (!provider || (provider.status !== undefined && provider.status !== 'ok'))
+    reason = 'quota provider unavailable';
+  else if ((shortBucket != null && shortLeftPct === null) || (windowBucket != null && windowLeft === null))
+    reason = 'invalid quota data';
+  else if (capReason) reason = capReason;
+  else if (
+    (requireShort && shortLeftPct === null) ||
+    (requireWindow && windowLeft === null) ||
+    (shortLeftPct === null && windowLeft === null)
+  )
+    reason = `missing ${requireWindow && windowLeft === null ? window : requireShort ? '5h' : 'live'} quota`;
+  const eligible = reason === 'eligible';
+  const capped = reason === capReason;
+  if (paidUsage) reason += `; paid overage enabled, weekly admission cap ${maxWindowUsed}%`;
+
+  const shortHours = hoursUntil(shortBucket, now);
+  let tier = 0;
+  let score = -1;
+  if (eligible && shortLeftPct >= 15 && (windowLeft === null || windowLeft >= 10)) {
+    tier = shortHours === null ? 2 : 3;
+    score = shortHours === null ? shortLeftPct / 200 + (windowLeft ?? 100) / 100 : shortLeftPct / 100 / shortHours;
+  } else if (eligible && windowLeft !== null) {
+    tier = 1;
+    score = windowLeft / 100 / Math.max(1, (hoursUntil(windowBucket, now) ?? 168) / 24);
+  }
+  const shortCap = shortLeftPct === null ? Infinity : Math.floor((shortLeftPct - 10) / 15);
+  const windowCap = windowLeft === null ? Infinity : Math.floor((windowLeft - (100 - maxWindowUsed)) / laneWindowCost);
+  return {
+    eligible,
+    capped,
+    reason,
+    tier,
+    score: Number(score.toFixed(4)),
+    shortLeftPct,
+    weeklyLeftPct: window === 'monthly' ? null : windowLeft,
+    monthlyLeftPct: window === 'monthly' ? windowLeft : null,
+    effectiveLeftPct: Math.min(shortLeftPct ?? 100, windowLeft ?? 100),
+    shortReset: resetLabel(shortBucket, now),
+    weeklyReset: resetLabel(window === 'monthly' ? null : windowBucket, now),
+    monthlyReset: resetLabel(window === 'monthly' ? windowBucket : null, now),
+    safeParallelCapacity: eligible ? Math.max(1, Math.min(shortCap, windowCap)) : 0
+  };
+}
+
+export function evaluateQuotas(rateLimits = {}, now = Date.now()) {
+  const { antigravity, codex, claude, cursor } = rateLimits;
+  const bucket = (provider, field, value) =>
+    Array.isArray(provider?.buckets) ? provider.buckets.find((entry) => entry?.[field] === value) : undefined;
+  const gemini = (id) => bucket(antigravity, 'id', `gemini-${id}`);
+  const thirdParty = (id) => bucket(antigravity, 'id', `3p-${id}`);
+  const paidUsage = codex?.extraUsage?.enabled === true;
+  const specs = {
+    codex: {
+      provider: codex,
+      shortBucket: codex?.session,
+      windowBucket: codex?.weekly,
+      paidUsage,
+      requireWindow: paidUsage,
+      maxWindowUsed: paidUsage ? 90 : 95
+    },
+    gemini: {
+      provider: antigravity,
+      shortBucket: gemini('5h') ?? antigravity?.session,
+      windowBucket: gemini('weekly') ?? antigravity?.weekly
+    },
+    '3p': {
+      provider: antigravity,
+      shortBucket: thirdParty('5h'),
+      windowBucket: thirdParty('weekly'),
+      requireShort: true,
+      requireWindow: true
+    },
+    claude: { provider: claude, shortBucket: claude?.session, windowBucket: claude?.weekly, requireWindow: true },
+    fable: {
+      provider: claude,
+      shortBucket: claude?.session,
+      windowBucket: claude?.fableWeekly,
+      window: 'fableWeekly',
+      requireWindow: true
+    },
+    cursor: {
+      provider: cursor,
+      windowBucket: bucket(cursor, 'name', 'Cursor Models') ?? cursor?.monthly,
+      window: 'monthly',
+      laneWindowCost: 8
+    }
+  };
+  return Object.fromEntries(Object.entries(specs).map(([pool, spec]) => [pool, evaluatePool(spec, now)]));
+}

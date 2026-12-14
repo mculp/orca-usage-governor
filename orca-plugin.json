@@ -1,0 +1,150 @@
+{
+  "manifestVersion": 2,
+  "id": "usage-governor",
+  "name": "Usage Governor",
+  "version": "0.1.0",
+  "description": "Route agent launches by task, subscription quota and available slots. Preview policy changes and review measured usage.",
+  "license": "MIT",
+  "author": {
+    "name": "mculp",
+    "url": "https://github.com/mculp"
+  },
+  "repository": "https://github.com/mculp/orca-governor",
+  "homepage": "https://github.com/mculp/orca-governor",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ],
+  "contributes": {
+    "hooks": [
+      {
+        "event": "agent.launch.before",
+        "onError": "pass"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      }
+    ],
+    "panels": [
+      {
+        "id": "governor",
+        "title": "Usage Governor",
+        "icon": "gauge",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "governor-pill",
+        "text": "Governor",
+        "icon": "gauge",
+        "tone": "neutral",
+        "tooltip": "Usage Governor — live quotas, slots, and routing policy",
+        "command": "governor.open"
+      }
+    ],
+    "commands": [
+      {
+        "id": "governor.open",
+        "title": "Usage Governor: Open panel",
+        "when": "global"
+      },
+      {
+        "id": "governor.refresh",
+        "title": "Usage Governor: Refresh quotas and fleet",
+        "when": "global"
+      }
+    ],
+    "settings": [
+      {
+        "key": "hookMode",
+        "title": "Launch hook",
+        "type": "string",
+        "enum": [
+          "shadow",
+          "enforce",
+          "off"
+        ],
+        "default": "shadow"
+      },
+      {
+        "key": "jevEnabled",
+        "title": "Classify short summaries with Jev",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "maxConcurrentFable",
+        "title": "Maximum concurrent Fable sessions",
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 10,
+        "default": 1
+      },
+      {
+        "key": "autoOffloadEnabled",
+        "title": "Allow automatic offload",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "localOffloadThreshold",
+        "title": "Local sessions before offload",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20,
+        "default": 3
+      },
+      {
+        "key": "pollIntervalSec",
+        "title": "Refresh interval in seconds",
+        "type": "integer",
+        "minimum": 10,
+        "maximum": 300,
+        "default": 30
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "usage-governor",
+        "command": "node",
+        "args": [
+          "--input-type=module",
+          "-e",
+          "import { homedir } from 'node:os'; import { join } from 'node:path'; import { pathToFileURL } from 'node:url'; try { await import(pathToFileURL(join(homedir(), '.orca', 'usage-governor', 'mcp-entry.mjs')).href) } catch { console.error('Usage Governor is not initialized. Enable or reload the plugin in Orca.'); process.exitCode = 1 }"
+        ]
+      }
+    ]
+  }
+}

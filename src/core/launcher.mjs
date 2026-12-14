@@ -1,0 +1,486 @@
+import {
+  appendFileSync,
+  closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  statSync
+} from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import {
+  createLease,
+  DEFAULT_LEASE_TTL_MS,
+  governWorkers,
+  handleHashes,
+  hasCredential,
+  InvalidPlacement,
+  parseGovernorArgs,
+  readGovernorState,
+  recursionBlocked,
+  redactSecrets,
+  runOrca,
+  runtimePaths,
+  safeDispatch,
+  startReceipt,
+  withoutCredentials,
+  withStateLock,
+  writeGovernorState
+} from './governor.mjs';
+
+const ORCA_FLAGS = [
+  'task',
+  'spec',
+  'spec-file',
+  'task' + '-title',
+  'worktree',
+  'name',
+  'repo',
+  'base-branch',
+  'display-name',
+  'setup',
+  'timeout-ms',
+  'from',
+  'run',
+  'parent',
+  'item',
+  'for',
+  'retry-of',
+  'deps',
+  'comment'
+];
+const ORIGINS = ['manual', 'automation', 'cli', 'mcp', 'worker', 'agent', 'retry', 'builder', 'qa'];
+const LAUNCH_OPTIONS = {
+  origin: { type: 'string' },
+  'dry-run': { type: 'boolean' },
+  launch: { type: 'boolean' },
+  'log-file': { type: 'string' },
+  'lease-ttl-ms': { type: 'string' }
+};
+const EXTRA_OPTIONS = {
+  ...LAUNCH_OPTIONS,
+  ...Object.fromEntries(ORCA_FLAGS.map((flag) => [flag, { type: 'string' }])),
+  'keep-open': { type: 'boolean' },
+  'prefer-remote': { type: 'boolean' },
+  'no-auto-offload': { type: 'boolean' }
+};
+const CREATE_FLAGS = ['name', 'repo', 'base-branch', 'setup'];
+const AGENT_OPTIONS = {
+  ...LAUNCH_OPTIONS,
+  ...Object.fromEntries(
+    ['from', 'prompt', 'prompt-file', 'surface', 'base-branch', 'setup'].map((flag) => [flag, { type: 'string' }])
+  ),
+  'new-worktree': { type: 'boolean' },
+  'no-parent': { type: 'boolean' }
+};
+
+function flagPair(key, value) {
+  return value.startsWith('--') ? [`--${key}=${value}`] : [`--${key}`, value];
+}
+
+function modelArgv({ agent, model, effort }) {
+  return ['--agent', agent, '--model', model, ...(effort === null ? [] : ['--effort', effort])];
+}
+
+function workerArgv(values, selected, repo, host, pipeSpec) {
+  const args = ['orchestration', 'worker-start', ...(host ? ['--on', host] : ['--environment', 'local'])];
+  for (const key of ORCA_FLAGS) {
+    if (pipeSpec && key === 'spec') continue;
+    const value =
+      key === 'worktree'
+        ? (values.worktree ?? (values['retry-of'] ? undefined : 'current'))
+        : key === 'repo'
+          ? (repo ?? values.repo)
+          : key === 'spec-file' && pipeSpec
+            ? '-'
+            : values[key];
+    if (value !== undefined) args.push(...flagPair(key, value));
+  }
+  if (values['keep-open']) args.push('--keep-open');
+  return [...args, ...modelArgv(selected), '--json'];
+}
+
+function agentArgv(values, selected, repo, prompt, host) {
+  const create = values['new-worktree'];
+  const args = create ? ['worktree', 'create'] : ['agent', 'launch'];
+  args.push('--environment', host ?? 'local');
+  for (const key of create ? CREATE_FLAGS : ['worktree']) {
+    const value = key === 'repo' ? (repo ?? values.repo) : values[key];
+    if (value !== undefined) args.push(...flagPair(key, value));
+  }
+  if (values['no-parent']) args.push('--no-parent');
+  args.push('--surface', values.surface ?? 'chat', ...modelArgv(selected));
+  if (prompt !== undefined) args.push(...flagPair('prompt', prompt));
+  return [...args, '--json'];
+}
+
+function agentReceipt(raw) {
+  try {
+    const reply = JSON.parse(raw);
+    const result = reply?.result;
+    const outcome = result?.launch?.outcome ?? result?.outcome;
+    const handle = outcome?.sessionId ?? outcome?.handle ?? result?.agentTerminalHandle;
+    const terminalHash = handleHashes(handle)[0];
+    if (terminalHash) return { terminalHash, worktreeId: result?.worktree?.id, confirmed: reply.ok === true };
+  } catch {
+    /* An unconfirmed start keeps its provisional lease. */
+  }
+  return null;
+}
+
+export function callerProvenance(values, env) {
+  const { origin, from } = values;
+  if (origin !== undefined && !ORIGINS.includes(origin)) throw new Error('Invalid --origin');
+  return { origin, callerSessionHash: handleHashes(from ?? env.ORCA_AGENT_SESSION_ID ?? env.ORCA_TERMINAL_HANDLE)[0] };
+}
+
+// Never serialize an entire decision. CLI previews include extra arguments,
+// and future request metadata must opt into this list before it reaches disk.
+const telemetryFields = [
+  'timestamp',
+  'mode',
+  'dedupKey',
+  'summaryHash',
+  'jevCalled',
+  'jevModel',
+  'jevLatencyMs',
+  'jevCostUsd',
+  'jevDecisionOnlyVerified',
+  'jevResponseModel',
+  'jevProvider',
+  'jevUpstreamCompletionCostUsd',
+  'jevTier',
+  'jevConfidence',
+  'activeFableCount',
+  'repoHash',
+  'overrideUsed',
+  'fallbackReason',
+  'downgradeReason',
+  'reason',
+  'tier',
+  'deferredCount',
+  'deferral',
+  'selected',
+  'launchExecuted',
+  'dispatchId',
+  'host',
+  'unavailableHosts',
+  'job',
+  'date',
+  'trigger',
+  'worktreeName',
+  'sessionHash',
+  'origin',
+  'callerSessionHash',
+  'retryOfDispatchId',
+  'activeRemoteCount',
+  'autoOffloadEligible',
+  'autoOffloadCandidateHost',
+  'autoOffloadSkippedReason',
+  'autoOffloadFallback',
+  'autoOffloaded'
+];
+
+export function appendTelemetry(file, result) {
+  const row = Object.fromEntries(telemetryFields.map((field) => [field, result[field]]));
+  row.finalAction = result.action;
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW, 0o600);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error('Expected a private telemetry file');
+    if ((stat.mode & 0o777) !== 0o600) fchmodSync(fd, 0o600);
+    appendFileSync(fd, JSON.stringify(row) + '\n');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function governedChildEnv(env) {
+  const childEnv = { ...withoutCredentials(env), ORCA_GOVERNOR_DEPTH: '1', ORCA_GOVERNOR_ACTIVE: '1' };
+  delete childEnv.OPENROUTER_API_KEY;
+  return childEnv;
+}
+
+function tryStart(args, dependencies, remote, readReceipt) {
+  const childEnv = governedChildEnv(dependencies.env);
+  if (remote) delete childEnv.ORCA_ENVIRONMENT;
+  try {
+    const raw = runOrca(args, {
+      ...dependencies,
+      env: childEnv,
+      timeout: dependencies.launchTimeout ?? 120_000,
+      stdin: dependencies.stdin
+    });
+    const receipt = readReceipt(raw);
+    return { receipt, confirmed: receipt?.confirmed === true };
+  } catch (error) {
+    // A timeout or failing CLI can leave a worker in progress. Never retry the start here.
+    return { receipt: readReceipt(error.stdout), confirmed: false };
+  }
+}
+
+export function parseLauncherArgs(argv) {
+  const parsed = parseGovernorArgs(argv, EXTRA_OPTIONS);
+  const { values, request } = parsed;
+  if (!values.help && request.retryOfDispatchId !== undefined) {
+    if (!safeDispatch(request.retryOfDispatchId)) throw new Error('Invalid --retry-of dispatch ID');
+    if (!values.task?.trim() || values.spec !== undefined || values['spec-file'] !== undefined) {
+      throw new Error('--retry-of requires --task and disallows --spec and --spec-file');
+    }
+  }
+  return parsed;
+}
+
+export async function runLauncher(argv, dependencies = {}) {
+  const { request, values } = parseLauncherArgs(argv);
+  if (values.help) return { help: true, exitCode: 0 };
+  values['dry-run'] = values['dry-run'] || !values.launch;
+  const sources = ['task', 'spec', 'spec-file'].filter((key) => values[key] !== undefined);
+  const remotePreview = values['dry-run'] && sources.length === 0;
+  if (!remotePreview && (sources.length !== 1 || !values[sources[0]].trim()))
+    throw new Error('Choose exactly one dispatch source');
+  if (
+    !['new-child', 'new-top-level'].includes(request.worktree) &&
+    CREATE_FLAGS.some((key) => values[key] !== undefined)
+  ) {
+    throw new Error('Creation flags require a new worktree');
+  }
+  return runGovernedLaunch(request, values, dependencies);
+}
+
+export async function runAgentLauncher(argv, dependencies = {}) {
+  const { request, values } = parseGovernorArgs(argv, AGENT_OPTIONS);
+  if (values.help) return { help: true, exitCode: 0 };
+  if (values.on && values.worktree === 'active')
+    throw new InvalidPlacement('--on requires an exact remote worktree selector');
+  if (values.surface !== undefined && !['chat', 'terminal'].includes(values.surface))
+    throw new Error('Invalid --surface');
+  if (values.setup !== undefined && !['run', 'skip', 'inherit'].includes(values.setup))
+    throw new Error('Invalid --setup');
+  if (values.prompt !== undefined && values['prompt-file'] !== undefined) throw new Error('Choose one prompt source');
+  if (values['prompt-file'] !== undefined && !values['prompt-file'].trim()) throw new Error('Invalid --prompt-file');
+  if (values.task !== undefined || values.item !== undefined)
+    throw new Error('Use the worker subcommand for supervised tasks');
+  if (values['new-worktree']) {
+    if (values.worktree !== undefined || !values.name?.trim() || (values.repo !== undefined && !values.repo.trim())) {
+      throw new Error('--new-worktree requires --name and a valid repo and disallows --worktree');
+    }
+    values.repo = request.repo;
+  } else if (
+    !values.worktree?.trim() ||
+    ['new-child', 'new-top-level'].includes(values.worktree) ||
+    values['no-parent'] ||
+    CREATE_FLAGS.some((flag) => values[flag] !== undefined)
+  ) {
+    throw new Error('Choose an existing --worktree or --new-worktree with creation options');
+  }
+  request.agentLaunch = true;
+  return runGovernedLaunch(request, { ...values, 'dry-run': values['dry-run'] || !values.launch }, dependencies);
+}
+
+// Only explicit summary fields can reach the classifier. Also guard against
+// accidentally pasting the complete dispatch into one of those fields.
+function omitCopiedPayload(task, values, cwd) {
+  let payload = values.spec ?? values.prompt;
+  const file = values['prompt-file'] ?? values['spec-file'];
+  if (file && file !== '-' && (task.summary || task.title || task.kind || task.areas?.length)) {
+    const path = resolve(cwd, file);
+    try {
+      const stat = statSync(path);
+      // Never consume stdin, pipes or large attachments to construct a preview.
+      if (stat.isFile() && stat.size <= 64 * 1024) payload = readFileSync(path, 'utf8');
+    } catch {
+      /* A preview can precede creation of the local input file. */
+    }
+  }
+  if (!payload) return;
+  const normalized = (text) => text.normalize('NFKC').trim().replace(/\s+/g, ' ');
+  const body = normalized(payload);
+  for (const field of ['summary', 'title', 'kind']) {
+    if (task[field] && normalized(task[field]) === body) delete task[field];
+  }
+  if (task.areas) task.areas = task.areas.filter((text) => normalized(text) !== body);
+}
+
+async function runGovernedLaunch(request, values, dependencies) {
+  const { env = process.env, now = Date.now } = dependencies;
+  if (!recursionBlocked(env)) omitCopiedPayload(request.task, values, dependencies.cwd ?? process.cwd());
+  if (request.count !== undefined && request.count !== 1) throw new Error('The launcher accepts one agent per call');
+  const ttl = Number(values['lease-ttl-ms'] ?? env.ORCA_GOVERNOR_LEASE_TTL_MS ?? DEFAULT_LEASE_TTL_MS);
+  if (!Number.isSafeInteger(ttl) || ttl <= 0 || !Number.isSafeInteger(now() + ttl))
+    throw new Error('Invalid lease TTL');
+  const mode = values['dry-run'] ? 'dry-run' : 'launch';
+  const provenance = callerProvenance(values, env);
+  const containsCredential = (value) => hasCredential(value, env);
+  if (containsCredential(request.retryOfDispatchId)) throw new Error('Invalid --retry-of dispatch ID');
+  const isAgent = request.agentLaunch;
+  const readReceipt = isAgent ? agentReceipt : startReceipt;
+  const hasPrompt = values.prompt !== undefined || values['prompt-file'] !== undefined;
+  let prompt = hasPrompt && mode === 'dry-run' ? '[redacted]' : values.prompt;
+  let remoteInput;
+  let bufferedStdin;
+  const readPrompt = () => readFileSync(resolve(dependencies.cwd ?? process.cwd(), values['prompt-file']), 'utf8');
+  const prepareRemoteDispatch = () => {
+    const remoteFlags = isAgent ? [...CREATE_FLAGS, 'worktree', 'prompt-file'] : ORCA_FLAGS;
+    if (remoteFlags.some((key) => containsCredential(values[key]))) {
+      throw new InvalidPlacement('Remote dispatch arguments contain a local credential');
+    }
+    if (values['prompt-file'] !== undefined && prompt === undefined) prompt = readPrompt();
+    if (containsCredential(prompt)) throw new InvalidPlacement('Remote launch prompt contains a local credential');
+    if (values.spec !== undefined) remoteInput = values.spec;
+    if (values['spec-file']) {
+      // Send the exact bytes checked locally and avoid a second file read after validation.
+      const file = values['spec-file'] === '-' ? 0 : resolve(dependencies.cwd ?? process.cwd(), values['spec-file']);
+      const input = readFileSync(file, 'utf8');
+      if (file === 0) bufferedStdin = input;
+      if (containsCredential(input)) throw new InvalidPlacement('Remote dispatch spec contains a local credential');
+      remoteInput = input;
+    }
+  };
+  if (mode === 'launch' && !recursionBlocked(env)) {
+    if (values.on) prepareRemoteDispatch();
+    else if (values['prompt-file'] !== undefined) prompt = readPrompt();
+  }
+  const { stateFile, logFile } = runtimePaths({ ...request, logFile: values['log-file'] }, env);
+  if ([stateFile, `${stateFile}.lock`].includes(logFile))
+    throw new Error('State, lock, and telemetry paths must differ');
+  const context = { ...dependencies, env, now };
+  context.dryRun = mode === 'dry-run';
+  context.prepareRemote = () => {
+    try {
+      prepareRemoteDispatch();
+    } catch (error) {
+      return error instanceof InvalidPlacement ? 'remote_credentials_detected' : 'remote_spec_unavailable';
+    }
+  };
+  const initial = {
+    mode,
+    trigger: dependencies.trigger === 'manual' ? 'manual' : undefined,
+    ...provenance,
+    repoHash: handleHashes(values.repo?.replace(/^id:/, ''))[0],
+    retryOfDispatchId: request.retryOfDispatchId,
+    launchExecuted: false,
+    dispatchId: null
+  };
+  const argvFor = (selected, repo, host = values.on) =>
+    isAgent
+      ? agentArgv(values, selected, repo, prompt, host)
+      : workerArgv(values, selected, repo, host, Boolean(host) && remoteInput !== undefined);
+  let result;
+
+  if (mode === 'dry-run' || recursionBlocked(env)) {
+    const { decision, repo } = await governWorkers(request, context);
+    result = { ...decision, ...initial };
+    if (mode === 'dry-run') {
+      const effectiveRepo = repo ?? values.repo;
+      const args = decision.launchAllowed ? argvFor(decision.selected, effectiveRepo) : [];
+      const redact = (value) =>
+        containsCredential(value)
+          ? '[redacted]'
+          : value === effectiveRepo && /^id:[a-f0-9-]{36}$/i.test(effectiveRepo)
+            ? value
+            : redactSecrets(value, env.OPENROUTER_API_KEY);
+      result.command = args.length ? redact(env.ORCA_CLI_COMMAND || 'orca') : null;
+      result.argv = args.map((arg, index) => {
+        if (
+          ['--from', '--spec', '--spec-file', '--prompt', '--comment', '--' + 'task' + '-title'].includes(
+            args[index - 1]
+          )
+        )
+          return '[redacted]';
+        if (/^--(?:spec|spec-file|prompt|comment|task.title)=/.test(arg)) return arg.split('=')[0] + '=[redacted]';
+        if (arg.startsWith('--from=')) return '--from=[redacted]';
+        return redact(arg);
+      });
+      result.argvRedacted =
+        (args.length > 0 && isAgent && hasPrompt) ||
+        args.some((arg, index) => arg !== result.argv[index]) ||
+        (args.length > 0 && result.command !== (env.ORCA_CLI_COMMAND || 'orca'));
+    }
+  } else {
+    try {
+      await withStateLock(
+        stateFile,
+        async () => {
+          const { decision, leases, repo } = await governWorkers(request, {
+            ...context,
+            leases: readGovernorState(stateFile)
+          });
+          const resolved = {
+            ...decision,
+            ...initial,
+            repoHash: handleHashes(repo?.replace(/^id:/, ''))[0] ?? initial.repoHash
+          };
+          if (!decision.launchAllowed) {
+            if (leases) writeGovernorState(stateFile, leases);
+            result = resolved;
+            return;
+          }
+
+          const lease = createLease(decision, now(), ttl);
+          if (request.retryOfDispatchId) lease.retryOfDispatchId = request.retryOfDispatchId;
+          // Reserve before calling Orca, so even interruption cannot open a same-tick race.
+          writeGovernorState(stateFile, [...leases, lease]);
+          const target = decision.autoOffloaded ? decision.host : values.on;
+          const args = argvFor(decision.selected, repo, target);
+          const input = target ? remoteInput : bufferedStdin;
+          const stdin = input !== undefined ? 'pipe' : values['spec-file'] === '-' ? 'inherit' : 'ignore';
+          const { receipt, confirmed } = tryStart(args, { ...context, stdin, input }, Boolean(target), readReceipt);
+          const dispatchId = containsCredential(receipt?.dispatchId) ? null : (receipt?.dispatchId ?? null);
+          let stateWriteFailed = false;
+          if (receipt) {
+            try {
+              writeGovernorState(stateFile, [
+                ...leases,
+                {
+                  ...lease,
+                  dispatchId,
+                  terminalHash: receipt.terminalHash,
+                  worktreeId: receipt.worktreeId,
+                  expiresAt: now() + ttl
+                }
+              ]);
+            } catch {
+              stateWriteFailed = true;
+            }
+          }
+          result = {
+            ...resolved,
+            action: confirmed ? 'launched' : 'launch_unconfirmed',
+            reason: confirmed ? (isAgent ? 'orca_agent_started' : 'orca_worker_started') : 'orca_start_unconfirmed',
+            launchAllowed: confirmed,
+            sessionHash: isAgent ? receipt?.terminalHash : undefined,
+            launchExecuted: true,
+            dispatchId,
+            leaseId: lease.id,
+            stateWriteFailed
+          };
+        },
+        dependencies.lockWaitMs
+      );
+    } catch (error) {
+      if (result) result.stateLockReleaseFailed = true;
+      else {
+        // Return the usual envelope without sending a request or exposing subprocess errors.
+        const { decision } = await governWorkers(request, { ...context, env: { ...env, ORCA_GOVERNOR_DEPTH: '1' } });
+        result = {
+          ...decision,
+          ...initial,
+          action: error.code === 'EEXIST' ? 'state_busy' : 'state_unavailable',
+          reason: 'lease_lock_or_state_unavailable'
+        };
+      }
+    }
+  }
+
+  try {
+    appendTelemetry(logFile, result);
+    result.telemetryWritten = true;
+  } catch {
+    result.telemetryWritten = false;
+  }
+  return { result, exitCode: result.launchAllowed || result.action === 'script' ? 0 : 1 };
+}
