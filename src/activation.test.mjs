@@ -5,29 +5,36 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as main from './worker.ts';
-import { readConfig, saveConfig } from './core/config.mjs';
+import { SOL } from './core/catalog.mjs';
+import { defaultConfig, readConfig, runtimePaths, saveConfig, writeAtomicState } from './core/config.mjs';
+import { legacyConfig } from '../test/fixtures.mjs';
+
+function fakeOrca(home) {
+  const cli = join(home, 'orca');
+  writeFileSync(
+    cli,
+    `#!/usr/bin/env node
+const result = { environments: [], workers: [], worktrees: [], rateLimits: { codex: { session: { usedPercent: 17 } } } }
+console.log(JSON.stringify({ ok: true, result }))
+`,
+    { mode: 0o700 }
+  );
+  return cli;
+}
+
+const results = {
+  'workspace.list': { workspaces: [], truncated: false },
+  'statusBar.update': { ok: true }
+};
 
 test('activation syncs disk, host settings and storage and writes a working MCP entry', async () => {
   const home = mkdtempSync(join(tmpdir(), 'governor-home-'));
   const before = process.env;
   let worker;
   try {
-    process.env = { HOME: home, PATH: before.PATH, ORCA_CLI_COMMAND: join(home, 'orca') };
-    writeFileSync(
-      process.env.ORCA_CLI_COMMAND,
-      `#!/usr/bin/env node
-const result = { environments: [], workers: [], worktrees: [], rateLimits: { codex: { session: { usedPercent: 17 } } } }
-console.log(JSON.stringify({ ok: true, result }))
-`,
-      { mode: 0o700 }
-    );
+    process.env = { HOME: home, PATH: before.PATH, ORCA_CLI_COMMAND: fakeOrca(home) };
     saveConfig({ policy: { hookMode: 'enforce', jevEnabled: false } });
-    const host = mockHost({
-      results: {
-        'workspace.list': { workspaces: [], truncated: false },
-        'statusBar.update': { ok: true }
-      }
-    });
+    const host = mockHost({ results });
     worker = await mountWorker(main, { host });
     const snapshot = (await worker.request('state.refresh')).snapshot;
     assert.equal(snapshot.hosts.local.quotas.codex.shortLeftPct, 83);
@@ -55,3 +62,37 @@ console.log(JSON.stringify({ ok: true, result }))
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+for (const source of ['disk', 'storage', 'disk and storage']) {
+  test('activation migrates v0.1.0 config from ' + source + ' and persists it to both locations', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'governor-home-'));
+    const before = process.env;
+    let worker;
+    try {
+      process.env = { HOME: home, PATH: before.PATH, ORCA_CLI_COMMAND: fakeOrca(home) };
+      const { configFile } = runtimePaths();
+      if (source !== 'storage') writeAtomicState(configFile, legacyConfig);
+      const storage = source === 'disk' ? {} : { config: legacyConfig };
+      if (source === 'disk and storage') storage.config = { ...legacyConfig, hosts: {}, automations: {} };
+      const host = mockHost({ results, storage });
+      worker = await mountWorker(main, { host });
+      const state = await worker.request('state.refresh');
+
+      const disk = JSON.parse(readFileSync(configFile, 'utf8'));
+      assert.deepEqual(host.data().storage.config, disk);
+      assert.deepEqual(disk.hosts, legacyConfig.hosts);
+      assert.deepEqual(disk.automations, legacyConfig.automations);
+      assert.deepEqual(disk.policy.modelRedirects, legacyConfig.policy.modelRedirects);
+      assert.deepEqual(disk.policy.allowlistedOverrides, {
+        ...defaultConfig().policy.allowlistedOverrides,
+        [SOL]: ['medium']
+      });
+      assert.equal(state.error, null);
+      assert.deepEqual(worker.refusals, []);
+    } finally {
+      await worker?.deactivate();
+      process.env = before;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+}

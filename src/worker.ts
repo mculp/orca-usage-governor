@@ -1,7 +1,7 @@
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker';
 import type { Config, Decision, PanelState, Policy, Savings, Snapshot } from './protocol';
 import { FABLE } from './core/catalog.mjs';
-import { defaultConfig, normalizeConfig, readConfig, runtimePaths, saveConfig } from './core/config.mjs';
+import { normalizeConfig, readConfig, runtimePaths, saveConfig } from './core/config.mjs';
 import { installBridge } from './core/bridge.mjs';
 import { appendTelemetry } from './core/launcher.mjs';
 import { evaluateLaunchHook } from './core/launch-hook.mjs';
@@ -59,9 +59,9 @@ export default async function activate(orca: OrcaWorkerApi) {
   ]);
   // Offline panel checks provide a snapshot and never read or mutate live state.
   const sample = preview as { snapshot: Snapshot; savings: Savings } | null;
-  const defaults = settingsFor((defaultConfig() as Config).policy);
-  let config = (sample ? normalizeConfig(stored ?? {}) : readConfig(undefined, stored ?? {})) as Config;
-  const baseline = stored ? settingsFor((normalizeConfig(stored) as Config).policy) : defaults;
+  const storedConfig = normalizeConfig(stored ?? {}, { migrate: true }) as Config;
+  const baseline = settingsFor(storedConfig.policy);
+  let config = sample ? storedConfig : (readConfig(undefined, storedConfig) as Config);
   for (const [name, value] of Object.entries(settings)) {
     if (value !== baseline[name as keyof typeof baseline]) applySetting(config.policy, name, value);
   }

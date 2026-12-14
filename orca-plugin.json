@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "usage-governor",
   "name": "Usage Governor",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Route agent launches by task, subscription quota and available slots. Preview policy changes and review measured usage.",
   "license": "MIT",
   "author": {

@@ -76,7 +76,7 @@ const integer = (value, min = 0, max = 10000) => Number.isSafeInteger(value) && 
 const model = (id) => typeof id === 'string' && Object.hasOwn(MODEL_POLICY, id);
 const repo = (value) => typeof value === 'string' && /^(?:id:)?[a-z\d_-]{1,128}$/i.test(value);
 
-export function normalizeConfig(config = {}) {
+export function normalizeConfig(config = {}, { migrate = false } = {}) {
   keys(config, ['hosts', 'automations', 'policy']);
   const defaults = defaultConfig();
   if (config.policy !== undefined) keys(config.policy, Object.keys(defaults.policy));
@@ -112,9 +112,22 @@ export function normalizeConfig(config = {}) {
     check(rule.effort === undefined || MODEL_POLICY[rule.target].efforts.includes(rule.effort));
   }
   for (const id of Object.keys(policy.modelRedirects)) check(routeModel(tuple(id), policy));
+  const allowlist = migrate ? defaults.policy.allowlistedOverrides : policy.allowlistedOverrides;
   for (const [id, efforts] of Object.entries(policy.allowlistedOverrides)) {
-    check(model(id) && Array.isArray(efforts) && efforts.every((e) => MODEL_POLICY[id].efforts.includes(e)));
+    const supported = model(id) ? MODEL_POLICY[id].efforts : undefined;
+    check(Array.isArray(efforts));
+    if (!migrate) {
+      check(supported && efforts.every((effort) => supported.includes(effort)));
+      continue;
+    }
+    // Models without an effort setting use null, including ones that may have been retired.
+    const allowsNull = !supported || supported.includes(null);
+    check(efforts.every((effort) => typeof effort === 'string' || (effort === null && allowsNull)));
+    if (!supported) continue;
+    const retained = efforts.filter((effort) => supported.includes(effort));
+    if (retained.length) allowlist[id] = retained;
   }
+  policy.allowlistedOverrides = allowlist;
   for (const [name, job] of Object.entries(automations)) {
     keys(job, ['id', 'timezone', 'scheduleHour', 'scheduleMinute', 'graceMinutes', 'worktreePrefix', 'overlapGroup']);
     check(safeName(name) && safeName(job.id));
@@ -135,10 +148,10 @@ export function readConfig(env = process.env, fallback = {}) {
   try {
     raw = readFileSync(configFile, 'utf8');
   } catch (error) {
-    if (error.code === 'ENOENT') return normalizeConfig(fallback);
+    if (error.code === 'ENOENT') return normalizeConfig(fallback, { migrate: true });
     throw error;
   }
-  return normalizeConfig(JSON.parse(raw));
+  return normalizeConfig(JSON.parse(raw), { migrate: true });
 }
 
 export function saveConfig(config, env = process.env) {

@@ -1,11 +1,30 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { CURSOR, FABLE, NEON, OPUS, SOL } from '../src/core/catalog.mjs';
 import { runtimePaths } from '../src/core/config.mjs';
 
 export const session = '00000000-0000-4000-8000-000000000001';
 export const native = '00000000-0000-4000-8000-000000000002';
 export const peer = 'paired-host';
+export const legacyConfig = {
+  hosts: { [peer]: { maxConcurrent: 3, autoOffload: true, repos: { demo: 'remote-demo' } } },
+  automations: { report: { id: 'demo-report', timezone: 'UTC', scheduleHour: 9 } },
+  policy: {
+    defaultPairedHost: peer,
+    modelRedirects: { [FABLE]: { target: OPUS, effort: 'high', reason: 'Sample redirect' } },
+    allowlistedOverrides: {
+      [NEON]: ['low', 'medium', 'high', 'xhigh'],
+      'antigravity/gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
+      'antigravity/retired-model': ['low'],
+      'antigravity/retired-orchestrator': [null],
+      [CURSOR]: [null],
+      [FABLE]: [],
+      [OPUS]: ['retired-effort'],
+      [SOL]: ['medium', 'retired-effort']
+    }
+  }
+};
 export const success = (result) => JSON.stringify({ ok: true, result });
 export const rates = () => ({
   codex: { session: { usedPercent: 10 }, weekly: { usedPercent: 15 } },

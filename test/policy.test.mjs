@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { statSync, readFileSync } from 'node:fs';
-import { defaultConfig, normalizeConfig, readConfig, saveConfig } from '../src/core/config.mjs';
+import { defaultConfig, normalizeConfig, readConfig, saveConfig, writeAtomicState } from '../src/core/config.mjs';
 import { FABLE, OPUS, SOL, LUNA, MODEL_POLICY } from '../src/core/catalog.mjs';
 import { governWorkers, resolveOverride, evaluateQuotas, activeHostCount, modelCounts } from '../src/core/governor.mjs';
 import { evaluateLaunchHook } from '../src/core/launch-hook.mjs';
@@ -31,7 +31,6 @@ test('private config round trip and generic defaults', (t) => {
 for (const [name, config] of Object.entries({
   loop: { policy: { modelRedirects: { ...redirect, [OPUS]: { target: FABLE } } } },
   effort: { policy: { modelRedirects: { [FABLE]: { target: OPUS, effort: 'persistent' } } } },
-  allowlist: { policy: { allowlistedOverrides: { [LUNA]: ['ultra'] } } },
   host: { hosts: { [peer]: { maxConcurrent: -1 } } },
   name: { hosts: { 'bad;alias': { maxConcurrent: 1 } } },
   cap: { policy: { modelConcurrencyCaps: { [LUNA]: 1.2 } } },
@@ -40,7 +39,24 @@ for (const [name, config] of Object.entries({
   period: { policy: { pollIntervalSec: 0 } },
   key: { openrouterApiKey: 'never-persist' }
 }))
-  test('rejects invalid configuration for ' + name, () => assert.throws(() => normalizeConfig(config)));
+  test('rejects invalid configuration for ' + name, () => {
+    assert.throws(() => normalizeConfig(config), /Invalid governor configuration/);
+    assert.throws(() => normalizeConfig(config, { migrate: true }), /Invalid governor configuration/);
+  });
+
+test('strict validation rejects retired models and efforts in new configurations', () => {
+  for (const allowlistedOverrides of [{ [LUNA]: ['ultra'] }, { 'codex/retired-model': ['low'] }]) {
+    assert.throws(() => normalizeConfig({ policy: { allowlistedOverrides } }), /Invalid governor configuration/);
+  }
+});
+
+test('readConfig rejects malformed entries even for retired models', (t) => {
+  const { configFile, env } = fixture(t);
+  for (const allowlistedOverrides of [[], { [LUNA]: 'low' }, { [LUNA]: [null] }, { 'codex/retired-model': [1] }]) {
+    writeAtomicState(configFile, { policy: { allowlistedOverrides } });
+    assert.throws(() => readConfig(env), /Invalid governor configuration/);
+  }
+});
 
 test('all catalog entries validate exactly their own efforts', () => {
   for (const [id, spec] of Object.entries(MODEL_POLICY)) {

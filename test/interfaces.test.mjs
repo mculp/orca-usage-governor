@@ -6,8 +6,9 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { rpc, callTool } from '../src/mcp/server.mjs';
 import { askWorker, installBridge } from '../src/core/bridge.mjs';
-import { fixture, peer, rates } from './fixtures.mjs';
-import { saveConfig } from '../src/core/config.mjs';
+import { fixture, legacyConfig, peer, rates } from './fixtures.mjs';
+import { defaultConfig, readConfig, saveConfig, writeAtomicState } from '../src/core/config.mjs';
+import { NEON, SOL } from '../src/core/catalog.mjs';
 import { status } from '../src/core/status.mjs';
 import { runSavingsReport } from '../src/core/savings.mjs';
 
@@ -72,6 +73,29 @@ test('CLI reads explicit config and state directories', (t) => {
   assert(!worker.stdout.includes('private spec'));
 });
 
+test('readConfig and the CLI migrate a saved v0.1.0 allowlist', (t) => {
+  const { run, env, configFile } = machine(t);
+  writeAtomicState(configFile, legacyConfig);
+  const defaults = defaultConfig();
+  const expected = {
+    ...legacyConfig,
+    policy: {
+      ...defaults.policy,
+      ...legacyConfig.policy,
+      allowlistedOverrides: {
+        ...defaults.policy.allowlistedOverrides,
+        [NEON]: ['low', 'medium', 'high'],
+        'antigravity/gemini-4-hydrogen': ['low', 'medium', 'high'],
+        [SOL]: ['medium']
+      }
+    }
+  };
+  assert.deepEqual(readConfig(env), expected);
+  const { status, stdout } = run(['config']);
+  assert.equal(status, 0);
+  assert.deepEqual(JSON.parse(stdout), expected);
+});
+
 test('CLI previews one worker and prevents a duplicate across processes', (t) => {
   const { run } = machine(t);
   const args = ['worker', '--launch', '--spec', 'Demo'];
@@ -109,7 +133,8 @@ test('MCP handshake and tools are newline delimited with no notification respons
     responses.map((row) => row.id),
     [1, 2, 3, 4]
   );
-  assert.equal(responses[0].result.serverInfo.name, 'usage-governor');
+  const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.deepEqual(responses[0].result.serverInfo, { name: 'usage-governor', version });
   assert.equal(responses[0].result.protocolVersion, '2025-11-25');
   assert.deepEqual(responses[1].result, {});
   assert.deepEqual(
