@@ -51,11 +51,11 @@ const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
 const REMOTE_CAP_REASON = 'remote_host_concurrency_cap';
 const newTree = (request) => ['new-child', 'new-top-level'].includes(request.worktree);
 
-function preferences(tier, heavyCoding, xhigh) {
+function preferences(tier, heavyCoding) {
   if (tier === 'fable_complex') return [tuple(FABLE)];
-  if (tier === 'neon_coord') return [tuple(NEON, 'xhigh'), tuple(SOL), tuple(OPUS), tuple(CURSOR)];
+  if (tier === 'neon_coord') return [tuple(NEON, 'high'), tuple(SOL), tuple(OPUS), tuple(CURSOR)];
   const codex = heavyCoding >= 0.6 ? [tuple(SOL), tuple(LUNA, 'high')] : [tuple(LUNA), tuple(SOL)];
-  return [...codex, tuple(NEON, xhigh ? 'xhigh' : 'high'), tuple(OPUS), tuple(CURSOR)];
+  return [...codex, tuple(NEON, 'high'), tuple(OPUS), tuple(CURSOR)];
 }
 
 function selectModels(rates, preferred, { now, policy, counts, count, unavailable, primaryOnly, complex }) {
@@ -381,7 +381,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
   if (isUnsafeJevResponse(jev.fallbackReason)) return { leases, decision: blocked('jev_rejected', jev.fallbackReason) };
   if (tier === 'script') return { leases, decision: blocked('script', 'prefer_script') };
   const heavy = jev.fallbackReason ? Number(request.task?.fileCount >= 4) : jev.heavyCoding;
-  const preferred = override ? [override] : preferences(tier, heavy, request.xhigh);
+  const preferred = override ? [override] : preferences(tier, heavy);
   const primary = routeModel(preferred[0], policy);
   const strict = tier === 'fable_complex' || canonicalModel(override?.id) === FABLE;
   if (primary.redirected) base.downgradeReason = 'model_redirected';

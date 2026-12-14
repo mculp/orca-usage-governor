@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createOrcaReaders, handleHashes, readGovernorState } from '../src/core/governor.mjs';
-import { runLauncher, runAgentLauncher } from '../src/core/launcher.mjs';
+import { createOrcaReaders, handleHashes, hasCredential, readGovernorState } from '../src/core/governor.mjs';
+import { governedChildEnv, runLauncher, runAgentLauncher } from '../src/core/launcher.mjs';
 import { fixture, peer, rates, session, success } from './fixtures.mjs';
 
 const worker = ['--spec', 'private instructions', '--worktree', 'new-child', '--name', 'demo'];
@@ -11,6 +11,10 @@ const browser = [...worker, '--launch', '--needs-browser'];
 const agent = ['--new-worktree', '--no-parent', '--name', 'demo', '--prompt', 'private instructions'];
 const retry = ['--task', 'task_demo', '--retry-of', 'ctx_previous'];
 const value = (argv, key) => argv[argv.indexOf(key) + 1];
+const ipcTokens = {
+  ORCA_AGENT_SESSION_SPAWN_TOKEN: 'fixture-spawn-value',
+  ORCA_BOT_TOOLS_TOKEN: 'fixture-tools-value'
+};
 
 for (const [kind, run, args] of [
   ['worker', runLauncher, worker],
@@ -75,8 +79,41 @@ test('explicit remote previews never probe or assume the local quota', async (t)
   assert.equal(launches.length, 0);
 });
 
+test('only local Orca launches inherit the two IPC credentials', async (t) => {
+  const { deps, launches, env } = fixture(t);
+  Object.assign(env, ipcTokens, {
+    OPENROUTER_API_KEY: 'sample-key',
+    DEMO_TOKEN: 'sample-token',
+    ORCA_PAIRING_CODE: 'sample-pairing',
+    DUPLICATE: ipcTokens.ORCA_BOT_TOOLS_TOKEN
+  });
+  const local = governedChildEnv(env, false);
+  const remote = governedChildEnv(env, true);
+  for (const [key, credential] of Object.entries(ipcTokens)) {
+    assert.equal(local[key], credential);
+    assert.equal(remote[key], undefined);
+    assert(hasCredential(credential, env));
+  }
+  for (const key of ['OPENROUTER_API_KEY', 'DEMO_TOKEN', 'ORCA_PAIRING_CODE', 'DUPLICATE']) {
+    assert.equal(local[key], undefined);
+    assert.equal(remote[key], undefined);
+  }
+
+  const { result } = await runLauncher([...worker, '--launch'], deps);
+  assert.equal(result.action, 'launched');
+  assert.deepEqual(launches[0].options.env, local);
+  for (const credential of Object.values(ipcTokens)) {
+    await assert.rejects(
+      () => runLauncher(['--launch', '--spec', credential, '--worktree', 'id:remote-demo', '--on', peer], deps),
+      /credential/
+    );
+  }
+  assert.equal(launches.length, 1);
+});
+
 test('auto-offload sends scanned inline spec over stdin with no local keys', async (t) => {
   const { deps, launches, stateFile, logFile, env } = fixture(t);
+  Object.assign(env, ipcTokens);
   env.OPENROUTER_API_KEY = 'sample-key';
   env.DEMO_TOKEN = 'sample-token';
   env.DUPLICATE = 'value sample-token';
@@ -91,10 +128,109 @@ test('auto-offload sends scanned inline spec over stdin with no local keys', asy
   assert.equal(options.input, 'private instructions');
   assert.equal(options.stdio[0], 'pipe');
   assert(!JSON.stringify(options.env).includes('sample'));
+  for (const key of Object.keys(ipcTokens)) assert.equal(options.env[key], undefined);
   assert.equal(readGovernorState(stateFile)[0].host, peer);
   assert.equal(statSync(stateFile).mode & 0o777, 0o600);
   assert(!readFileSync(logFile, 'utf8').includes('private'));
 });
+
+for (const [code, stream, runtimeId] of [
+  ['invalid_argument', 'stdout', undefined],
+  ['repo_not_found', 'stderr', 'active-runtime'],
+  ['internal_error', 'stdout', null]
+]) {
+  test(`Orca refusal ${code} releases its lease and permits an immediate retry`, async (t) => {
+    const { deps, env, stateFile, logFile } = fixture(t);
+    Object.assign(env, ipcTokens, { OPENROUTER_API_KEY: 'sample-key' });
+    const args = [...worker, '--launch', '--dedup-key', 'repeat-refusal'];
+    const start = deps.exec;
+    const message = `Orca refused /path/to/repo and 'C:\\work\\private repo' at src/core/demo.mjs with ${Object.values(ipcTokens).join(' ')} ${env.OPENROUTER_API_KEY}. `;
+    const reply = JSON.stringify({ ok: false, error: { code, message: message + 'extra '.repeat(80) }, _meta: { runtimeId } });
+    const rejected = await runLauncher(args, {
+      ...deps,
+      exec: () => {
+        const [lease] = readGovernorState(stateFile);
+        assert.equal(lease.dispatchId, null);
+        throw Object.assign(new Error('Orca exited'), { status: 1, stdout: '', [stream]: reply });
+      }
+    });
+    const { result, exitCode } = rejected;
+    assert.equal(exitCode, 1);
+    assert.equal(result.action, 'launch_rejected');
+    assert.equal(result.reason, 'orca_launch_rejected');
+    assert.equal(result.launchAllowed, false);
+    assert.equal(result.launchExecuted, false);
+    assert.equal(result.orcaErrorCode, code);
+    assert.match(result.orcaErrorMessage, /^Orca refused \[redacted\] and \[redacted\] at \[redacted\] with \[redacted\]/);
+    assert(result.orcaErrorMessage.length <= 240);
+    for (const credential of [...Object.values(ipcTokens), env.OPENROUTER_API_KEY]) {
+      assert(!JSON.stringify(result).includes(credential));
+    }
+    assert.deepEqual(readGovernorState(stateFile), []);
+    const telemetry = JSON.parse(readFileSync(logFile, 'utf8'));
+    assert.equal(telemetry.orcaErrorCode, code);
+    assert.equal(telemetry.orcaErrorMessage, undefined);
+    assert.equal(telemetry.finalAction, 'launch_rejected');
+    assert(!JSON.stringify(telemetry).includes('redacted'));
+
+    const retried = await runLauncher(args, { ...deps, exec: start });
+    assert.equal(retried.result.action, 'launched');
+    assert.equal(retried.result.dedupKey, result.dedupKey);
+  });
+}
+
+test('pre-start diagnostics omit unsafe identifiers and residual credentials', async (t) => {
+  const { deps, stateFile } = fixture(t);
+  const { result } = await runLauncher([...worker, '--launch'], {
+    ...deps,
+    exec: () => {
+      throw Object.assign(new Error('Orca exited'), {
+        status: 1,
+        stdout: JSON.stringify({
+          ok: false,
+          error: { code: 'bad/error code', message: 'Denied: DEMO_PAIRING_CODE: sample-pairing' },
+          _meta: { runtimeId: null }
+        })
+      });
+    }
+  });
+  assert.equal(result.action, 'launch_rejected');
+  assert.equal(result.orcaErrorCode, null);
+  assert.equal(result.orcaErrorMessage, null);
+  assert.deepEqual(readGovernorState(stateFile), []);
+});
+
+const invalidArgument = { ok: false, error: { code: 'invalid_argument', message: 'Demo refusal' } };
+for (const [failure, details] of [
+  ['timeout', { code: 'ETIMEDOUT', stdout: JSON.stringify(invalidArgument) }],
+  ['signal', { signal: 'SIGKILL', stdout: JSON.stringify(invalidArgument) }],
+  ['non-JSON stderr', { status: 1, stderr: 'unknown subprocess error' }],
+  ['runtime error', { status: 1, stdout: JSON.stringify({
+    ok: false, error: { code: 'internal_error', message: 'Demo runtime error' }, _meta: { runtimeId: 'active-runtime' }
+  }) }],
+  ['error with receipt', { status: 1, stdout: JSON.stringify({
+    ...invalidArgument, result: { dispatchId: 'ctx_partial', state: 'starting' }
+  }) }]
+]) {
+  test(`Orca ${failure} retains its lease and prevents a duplicate`, async (t) => {
+    const { deps, stateFile } = fixture(t);
+    const args = [...worker, '--launch'];
+    const { result, exitCode } = await runLauncher(args, {
+      ...deps,
+      exec: () => { throw Object.assign(new Error('Orca stopped'), details); }
+    });
+    assert.equal(exitCode, 1);
+    assert.equal(result.action, 'launch_unconfirmed');
+    assert.equal(result.reason, 'orca_start_unconfirmed');
+    assert.equal(result.launchExecuted, true);
+    assert.equal(result.orcaErrorCode, undefined);
+    const [lease] = readGovernorState(stateFile);
+    assert.equal(lease.id, result.leaseId);
+    assert.equal(lease.dispatchId, failure === 'error with receipt' ? 'ctx_partial' : null);
+    const duplicate = await runLauncher(args, { ...deps, exec: assert.fail });
+    assert.equal(duplicate.result.action, 'dedup_blocked');
+  });
+}
 
 test('offload uses exactly the file bytes that passed local inspection', async (t) => {
   const { cwd, deps, launches } = fixture(t);

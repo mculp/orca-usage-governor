@@ -17,6 +17,7 @@ import {
   handleHashes,
   hasCredential,
   InvalidPlacement,
+  localCredentials,
   parseGovernorArgs,
   readGovernorState,
   recursionBlocked,
@@ -67,6 +68,16 @@ const EXTRA_OPTIONS = {
   'no-auto-offload': { type: 'boolean' }
 };
 const CREATE_FLAGS = ['name', 'repo', 'base-branch', 'setup'];
+const LOCAL_IPC_TOKENS = ['ORCA_AGENT_SESSION_SPAWN_TOKEN', 'ORCA_BOT_TOOLS_TOKEN'];
+const PRE_START_REFUSALS = new Set([
+  'invalid_argument',
+  'invalid_params',
+  'unknown_flag',
+  'repo_not_found',
+  'not_found',
+  'permission_denied',
+  'validation_error'
+]);
 const AGENT_OPTIONS = {
   ...LAUNCH_OPTIONS,
   ...Object.fromEntries(
@@ -159,6 +170,7 @@ const telemetryFields = [
   'fallbackReason',
   'downgradeReason',
   'reason',
+  'orcaErrorCode',
   'tier',
   'deferredCount',
   'deferral',
@@ -198,14 +210,46 @@ export function appendTelemetry(file, result) {
   }
 }
 
-export function governedChildEnv(env) {
+export function governedChildEnv(env, remote = false) {
   const childEnv = { ...withoutCredentials(env), ORCA_GOVERNOR_DEPTH: '1', ORCA_GOVERNOR_ACTIVE: '1' };
-  delete childEnv.OPENROUTER_API_KEY;
+  if (!remote) {
+    for (const key of LOCAL_IPC_TOKENS) {
+      if (Object.hasOwn(env, key)) childEnv[key] = env[key];
+    }
+  }
   return childEnv;
 }
 
+function readOrcaError(raw) {
+  try {
+    const reply = JSON.parse(raw);
+    if (reply?.ok === false && typeof reply.error?.code === 'string') return reply;
+  } catch {
+    /* Unstructured output does not establish a refusal. */
+  }
+  return null;
+}
+
+function safeOrcaErrorMessage(message, env) {
+  if (typeof message !== 'string') return null;
+  const credentials = localCredentials(env).sort((a, b) => b.length - a.length);
+  for (const credential of credentials) message = message.replaceAll(credential, '[redacted]');
+  const sanitized = redactSecrets(message, env.OPENROUTER_API_KEY)
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/(['"`])(?:[a-z][a-z\d+.-]*:\/\/|[a-z]:[\\/]|(?:~|\.{1,2})?[\\/])[^\r\n]*?\1/gi, '[redacted]')
+    .replace(
+      /(^|[\s'"`([{=,:])(?:[a-z][a-z\d+.-]*:\/\/|[a-z]:[\\/]|(?:~|\.{1,2})?[\\/]|[\w.-]+[\\/])[^\s'"`()<>\]}]*/gi,
+      '$1[redacted]'
+    )
+    .replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ')
+    .trim();
+  if (!sanitized || hasCredential(sanitized, env)) return null;
+  return sanitized.slice(0, 240).trimEnd().replace(/[\uD800-\uDBFF]$/, '');
+}
+
 function tryStart(args, dependencies, remote, readReceipt) {
-  const childEnv = governedChildEnv(dependencies.env);
+  const { env } = dependencies;
+  const childEnv = governedChildEnv(env, remote);
   if (remote) delete childEnv.ORCA_ENVIRONMENT;
   try {
     const raw = runOrca(args, {
@@ -217,8 +261,20 @@ function tryStart(args, dependencies, remote, readReceipt) {
     const receipt = readReceipt(raw);
     return { receipt, confirmed: receipt?.confirmed === true };
   } catch (error) {
-    // A timeout or failing CLI can leave a worker in progress. Never retry the start here.
-    return { receipt: readReceipt(error.stdout), confirmed: false };
+    const receipt = readReceipt(error.stdout);
+    const unconfirmed = { receipt, confirmed: false };
+    // An interrupted process can leave a worker in progress even if it emitted a reply.
+    if (receipt || error.signal || error.code === 'ETIMEDOUT') return unconfirmed;
+    const reply = readOrcaError(error.stdout) ?? readOrcaError(error.stderr);
+    if (!reply) return unconfirmed;
+    const { code, message } = reply.error;
+    if (!PRE_START_REFUSALS.has(code) && reply._meta?.runtimeId !== null) return unconfirmed;
+    return {
+      ...unconfirmed,
+      rejected: true,
+      orcaErrorCode: /^[a-z0-9_.-]{1,64}$/i.test(code) && !hasCredential(code, env) ? code : null,
+      orcaErrorMessage: safeOrcaErrorMessage(message, env)
+    };
   }
 }
 
@@ -428,7 +484,26 @@ async function runGovernedLaunch(request, values, dependencies) {
           const args = argvFor(decision.selected, repo, target);
           const input = target ? remoteInput : bufferedStdin;
           const stdin = input !== undefined ? 'pipe' : values['spec-file'] === '-' ? 'inherit' : 'ignore';
-          const { receipt, confirmed } = tryStart(args, { ...context, stdin, input }, Boolean(target), readReceipt);
+          const start = tryStart(args, { ...context, stdin, input }, Boolean(target), readReceipt);
+          const { receipt, confirmed } = start;
+          if (start.rejected && !receipt) {
+            result = {
+              ...resolved,
+              action: 'launch_rejected',
+              reason: 'orca_launch_rejected',
+              launchAllowed: false,
+              launchExecuted: false,
+              orcaErrorCode: start.orcaErrorCode,
+              orcaErrorMessage: start.orcaErrorMessage,
+              stateWriteFailed: false
+            };
+            try {
+              writeGovernorState(stateFile, leases);
+            } catch {
+              result.stateWriteFailed = true;
+            }
+            return;
+          }
           const dispatchId = containsCredential(receipt?.dispatchId) ? null : (receipt?.dispatchId ?? null);
           let stateWriteFailed = false;
           if (receipt) {

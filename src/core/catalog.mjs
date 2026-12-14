@@ -33,7 +33,7 @@ add('codex', 'codex', 'low medium high xhigh max ultra', 'high', 'gpt-6.2-sol');
 add('codex', 'codex', 'low medium high xhigh max ultra', 'low', 'gpt-6.2-astra gpt-6.1-terra gpt-6.1-sol');
 add('codex', 'codex', 'low medium high xhigh max ultra', 'medium', 'gpt-6-astra gpt-6-sol');
 add('codex', 'codex', 'low medium high xhigh max', 'medium', 'gpt-6-luna gpt-5.6-luna');
-add('antigravity', 'gemini', 'low medium high xhigh', 'high', 'gemini-4-neon gemini-4-hydrogen');
+add('antigravity', 'gemini', 'low medium high', 'high', 'gemini-4-neon gemini-4-hydrogen');
 add('antigravity', 'gemini', 'low medium high', 'high', 'gemini-4-carbon');
 add(
   'antigravity',

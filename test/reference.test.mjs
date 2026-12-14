@@ -12,6 +12,7 @@ import {
   handleHashes,
   JEV_ENDPOINT,
   JEV_MODELS,
+  parseGovernorArgs,
   pruneLeases,
   readGovernorState,
   resolveOverride,
@@ -352,7 +353,7 @@ test('routing covers all tiers, heavy threshold and the legacy xhigh flag', asyn
     ['script', 0, null, null],
     ['gpt_routine', 0.59, 'codex/gpt-6-luna', 'medium'],
     ['gpt_routine', 0.6, 'codex/gpt-6.2-sol', 'high'],
-    ['neon_coord', 0, 'antigravity/gemini-4-neon', 'xhigh'],
+    ['neon_coord', 0, 'antigravity/gemini-4-neon', 'high'],
     ['fable_complex', 0, opus, 'high']
   ]) {
     const decision = await select(undefined, { fetch: respond(tier, 1, heavy) });
@@ -371,8 +372,22 @@ test('routing covers all tiers, heavy threshold and the legacy xhigh flag', asyn
   }
   const snapshot = quotas();
   snapshot.codex.session = bucket(90);
-  assert.equal((await select(undefined, { readQuotas: () => snapshot })).selected.effort, 'high');
-  assert.equal((await select(undefined, { readQuotas: () => snapshot }, { xhigh: true })).selected.effort, 'xhigh');
+  const legacy = parseGovernorArgs(['--xhigh', '--summary', 'Add a test']);
+  assert.equal(legacy.values.xhigh, true);
+  for (const inputs of [{}, legacy.request]) {
+    const { selected } = await select(undefined, { readQuotas: () => snapshot }, inputs);
+    assert.equal(selected.id, 'antigravity/gemini-4-neon');
+    assert.equal(selected.effort, 'high');
+  }
+});
+
+test('Antigravity Gemini overrides accept only low, medium and high', () => {
+  for (const model of ['gemini-4-neon', 'gemini-4-hydrogen']) {
+    const id = `antigravity/${model}`;
+    assert.equal(resolveOverride(id).effort, 'high');
+    for (const effort of ['low', 'medium', 'high']) assert.equal(resolveOverride(`${id}:${effort}`).effort, effort);
+    assert.equal(resolveOverride(`${id}:xhigh`), null);
+  }
 });
 
 test('quota snapshots preserve reset urgency and separate 5h, weekly, Fable-weekly, 3p and Cursor buckets', () => {
