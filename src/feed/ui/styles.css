@@ -359,7 +359,7 @@ kbd {
 .pcard:active { transform: scale(0.995); }
 @media (min-width: 980px) {
   .pcard.is-lead { grid-column: span 2; }
-  .pcard.is-lead .p-summary { font-size: 15px; -webkit-line-clamp: 5; }
+  .pcard.is-lead .p-summary { font-size: 15px; }
 }
 .pgrid.has-focus .pcard:not(.is-focused) { opacity: 0.5; filter: saturate(0.5); }
 .pgrid.has-focus .pcard:not(.is-focused):hover { opacity: 0.8; }
@@ -420,7 +420,7 @@ kbd {
 
 .p-summary {
   margin: 0; font-size: 14px; line-height: 1.55; color: var(--ink);
-  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden;
+  display: block;
   text-wrap: pretty; overflow-wrap: anywhere;
 }
 .p-summary.is-empty { color: var(--ink-3); font-style: italic; }

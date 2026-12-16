@@ -38,13 +38,15 @@ function parseLog(raw) {
       const [shortSha, subject, body, authorName, committedAt] = tokens.slice(i + 1, i + 6);
       i += 5;
       current = { sha: token, shortSha, subject, body: body.trimEnd(), authorName, committedAt,
-        diffstat: { files: 0, insertions: 0, deletions: 0 } };
+        files: [], diffstat: { files: 0, insertions: 0, deletions: 0 } };
       commits.push(current);
     } else {
       const stat = /^\n?(\d+|-)\t(\d+|-)\t(.*)$/s.exec(token);
       if (!stat || !current) continue;
       if (!stat[3]) i += 2; // Rename records carry the old and new paths in the next two fields.
       current.diffstat.files++;
+      const changedPath = stat[3] || tokens[i + 1] || tokens[i + 2];
+      if (changedPath && current.files.length < 20) current.files.push(changedPath);
       current.diffstat.insertions += Number(stat[1]) || 0;
       current.diffstat.deletions += Number(stat[2]) || 0;
     }
