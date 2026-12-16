@@ -186,6 +186,7 @@ test('main serves the dashboard and streams Git and provenance updates with boun
     feed: { extraRepos: [{ path: repo }], maxTotalCommits: 1, pollIntervalMs: 150 }
   }, env);
   assert.equal(feed.address.address, '127.0.0.1');
+  assert.ok((await fetch(feed.url + '/favicon.ico')).status < 400);
   const snapshot = () => fetch(feed.url + '/api/snapshot').then((response) => response.json());
   assert.match(await fetch(feed.url).then((res) => res.text()), /Commit Pulse/);
   assert.match((await fetch(feed.url + '/styles.css')).headers.get('content-type'), /text\/css/);

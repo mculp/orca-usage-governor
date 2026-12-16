@@ -150,6 +150,10 @@ export async function startFeedServer(config = {}, {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     const path = req.url?.split('?')[0];
+    if (req.method === 'GET' && path === '/favicon.ico') {
+      res.writeHead(204, { 'Cache-Control': 'public, max-age=86400' });
+      return res.end();
+    }
     if (collector && !authenticate(req.headers.authorization)) {
       res.setHeader('WWW-Authenticate', 'Bearer');
       return send(res, 401, { error: 'Collector authorization required' });
