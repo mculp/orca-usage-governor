@@ -1,0 +1,229 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
+import { isAbsolute, win32 } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { formatDecisionReason, normalizeSessionId } from '../provenance.js';
+import { isCommitSha } from './git-scanner.js';
+
+const digest = (value) => createHash('sha256').update(value).digest();
+
+export function collectorAuth(key) {
+  const expected = digest(key);
+  return (header) => {
+    const supplied = /^Bearer ([!-~]+)$/i.exec(header ?? '')?.[1] ?? '';
+    return timingSafeEqual(digest(supplied), expected) && Boolean(supplied);
+  };
+}
+
+export async function loadLaunchBindings(file) {
+  let fd;
+  try {
+    fd = await open(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    if (!(await fd.stat()).isFile()) return [];
+    const raw = await fd.readFile('utf8');
+    return raw.split('\n').flatMap((line) => {
+      try {
+        const row = JSON.parse(line);
+        return row && typeof row === 'object' && !Array.isArray(row) ? [row] : [];
+      } catch {
+        return [];
+      }
+    });
+  } catch {
+    return [];
+  } finally {
+    await fd?.close();
+  }
+}
+
+export function joinRemoteProvenance(row, bindings, remoteHost, hostLabels = {}) {
+  const dispatchId = row.dispatchId ?? row.observedDispatchId;
+  const session = normalizeSessionId(row.sessionId ?? row.observedSessionId);
+  const committed = Date.parse(row.committedAt);
+  const matches = new Map();
+  for (const binding of bindings) {
+    const target = binding.targetHost ?? binding.host;
+    const boundSession = normalizeSessionId(binding.sessionId);
+    if (dispatchId && binding.dispatchId && dispatchId !== binding.dispatchId) continue;
+    if (session && boundSession && session !== boundSession) continue;
+    let source;
+    if (dispatchId && dispatchId === binding.dispatchId) source = 'dispatch_id';
+    else if (session && session === boundSession) source = 'session_id';
+    else if (binding.isIsolatedWorktree === true && target === remoteHost &&
+      typeof binding.worktreePath === 'string' && (isAbsolute(binding.worktreePath) || win32.isAbsolute(binding.worktreePath)) &&
+      ((row.isIsolatedWorktree === true && row.worktreePath === binding.worktreePath) ||
+        row.observedWorktreePathHash === digest(binding.worktreePath).toString('hex'))) {
+      const launched = Date.parse(binding.timestamp);
+      if (launched >= committed - 86400e3 && launched <= committed + 300e3) source = 'isolated_worktree';
+    }
+    if (!source) continue;
+    // Repeated rows for the same decision carry the same decision identity.
+    matches.set(binding.decisionId || binding.bindingId || binding, { binding, source });
+  }
+  if (matches.size !== 1) return row;
+  const { binding, source } = matches.values().next().value;
+  if (row.decisionId && binding.decisionId !== row.decisionId) return row;
+  const existing = row.provenanceStatus === 'governed'
+    ? Object.fromEntries(Object.entries(row).filter(([, value]) => value != null))
+    : {};
+  return {
+    ...row, ...binding, ...formatDecisionReason(binding, hostLabels), ...existing,
+    commitSha: row.commitSha, projectId: row.projectId, committedAt: row.committedAt, host: row.host,
+    provenanceStatus: 'governed', matchSource: source
+  };
+}
+
+export function createEventStream() {
+  const clients = new Set();
+
+  function write(res, message) {
+    // A stalled reader can reconnect and get the current snapshot.
+    if (res.writableLength > 1024 * 1024) res.destroy();
+    else if (!res.destroyed && !res.writableEnded) res.write(message);
+  }
+  const frame = (event, data) => 'event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n';
+  const publish = (event, data) => {
+    if (!clients.size) return;
+    const message = frame(event, data);
+    for (const res of clients) write(res, message);
+  };
+  const heartbeat = setInterval(() => publish('heartbeat', { at: new Date().toISOString() }), 15000);
+  return {
+    add(res, initialEvents) {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store, no-transform',
+        'X-Accel-Buffering': 'no'
+      });
+      clients.add(res);
+      res.on('close', () => clients.delete(res));
+      for (const [name, data] of initialEvents) write(res, frame(name, data));
+    },
+    publish,
+    close() {
+      clearInterval(heartbeat);
+      for (const res of clients) res.end();
+      clients.clear();
+    }
+  };
+}
+
+const requestOptions = (key, signal, accept = 'application/json') => ({
+  headers: { Authorization: 'Bearer ' + key, Accept: accept },
+  redirect: 'error',
+  signal
+});
+const endpoint = (remote, route) => remote.url.replace(/\/+$/, '') + '/api/collector/' + route;
+const checked = (response, contentType) => {
+  if (!response.ok || !response.headers.get('content-type')?.startsWith(contentType)) {
+    void response.body?.cancel().catch(() => {});
+    throw new Error('Collector response unavailable');
+  }
+  return response;
+};
+
+async function *parseEvents(body) {
+  let buffer = '';
+  // Accept LF and CRLF framing and tolerate a delimiter spanning chunks.
+  for await (const chunk of body.pipeThrough(new TextDecoderStream())) {
+    buffer += chunk;
+    let separator;
+    while ((separator = /\r?\n\r?\n/.exec(buffer))) {
+      const lines = buffer.slice(0, separator.index).split(/\r?\n/);
+      buffer = buffer.slice(separator.index + separator[0].length);
+      const type = lines.find((line) => line.startsWith('event:'))?.slice(6).trim();
+      const data = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart()).join('\n');
+      if (type) yield { type, data };
+    }
+    if (buffer.length > 32 * 1024 * 1024) throw new Error('Collector event too large');
+  }
+}
+
+export function validCollectorSnapshot(data) {
+  return Number.isSafeInteger(data?.revision) && typeof data?.host === 'object' && data.host !== null &&
+    Array.isArray(data.projects) && data.projects.every((p) => typeof p?.key === 'string' && typeof p.name === 'string') &&
+    Array.isArray(data.commits) && data.commits.every((c) => typeof c?.projectKey === 'string' && isCommitSha(c.sha) &&
+      typeof c.committedAt === 'string' && Array.isArray(c.branches) && typeof c.subject === 'string') &&
+    Array.isArray(data.provenance) && data.provenance.every((row) =>
+      typeof row?.projectKey === 'string' && isCommitSha(row.commitSha));
+}
+
+export function connectCollector(remote, onUpdate, { fetcher = fetch } = {}) {
+  const controller = new AbortController();
+  let snapshot;
+  let online = false;
+  let lastSeenAt = null;
+
+  function update(data) {
+    if (!validCollectorSnapshot(data)) throw new Error('Invalid collector snapshot');
+    if (controller.signal.aborted) return;
+    if (!snapshot || data.revision >= snapshot.revision) snapshot = data;
+    online = true;
+    lastSeenAt = new Date().toISOString();
+    onUpdate();
+  }
+
+  const withTimeout = () => AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
+  async function refresh() {
+    const response = checked(await fetcher(endpoint(remote, 'snapshot'), requestOptions(remote.key, withTimeout())), 'application/json');
+    update(await response.json());
+  }
+
+  async function run() {
+    let backoff = 1000;
+    while (!controller.signal.aborted) {
+      const session = new AbortController();
+      const signal = AbortSignal.any([controller.signal, session.signal]);
+      let watchdog;
+      const touch = () => {
+        clearTimeout(watchdog);
+        watchdog = setTimeout(() => session.abort(), 45000);
+      };
+      try {
+        await refresh();
+        touch();
+        const response = checked(await fetcher(endpoint(remote, 'events'),
+          requestOptions(remote.key, signal, 'text/event-stream')), 'text/event-stream');
+        for await (const { type, data } of parseEvents(response.body)) {
+          touch();
+          backoff = 1000;
+          if (type === 'snapshot') update(JSON.parse(data));
+          if (type === 'heartbeat') {
+            lastSeenAt = new Date().toISOString();
+            onUpdate();
+          }
+        }
+      } catch {
+        // Keep the last snapshot visible during a network interruption.
+      } finally {
+        clearTimeout(watchdog);
+        session.abort();
+      }
+      if (controller.signal.aborted) break;
+      online = false;
+      onUpdate();
+      await delay(backoff, undefined, { signal: controller.signal }).catch(() => {});
+      backoff = Math.min(backoff * 2, 30000);
+    }
+  }
+  void run();
+
+  return {
+    remote,
+    get snapshot() { return snapshot; },
+    get online() { return online; },
+    get lastSeenAt() { return lastSeenAt; },
+    refresh,
+    async getDetails(projectKey, sha) {
+      const path = 'commit/' + encodeURIComponent(projectKey) + '/' + sha;
+      const response = await fetcher(endpoint(remote, path), requestOptions(remote.key, withTimeout()));
+      if (response.status === 404) {
+        void response.body?.cancel().catch(() => {});
+        return null;
+      }
+      return checked(response, 'application/json').json();
+    },
+    close() { controller.abort(); }
+  };
+}

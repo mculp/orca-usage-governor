@@ -57,6 +57,7 @@
   const S = {
     tracking: null,
     generatedAt: null,
+    revision: 0,
     hosts: [],
     stats: null,
     projects: new Map(),
@@ -1236,6 +1237,8 @@
   }
 
   function applySnapshot(snap, { animateNew = false } = {}) {
+    if (snap.revision < S.revision) return;
+    S.revision = snap.revision || S.revision;
     S.generatedAt = snap.generatedAt || new Date().toISOString();
     if ('trackingStartedAt' in snap) S.tracking = snap.trackingStartedAt;
     S.hosts = Array.isArray(snap.hosts) ? snap.hosts : S.hosts;
@@ -1246,6 +1249,15 @@
       snap.projects.forEach(upsertProject);
     }
     const fresh = [];
+    if (Array.isArray(snap.commits)) {
+      const keep = new Set(snap.commits.map(keyOf));
+      for (const key of S.commits.keys()) {
+        if (keep.has(key)) continue;
+        S.commits.delete(key);
+        S.cards.delete(key);
+        S.detail.delete(key);
+      }
+    }
     for (const c of snap.commits || []) if (upsertCommit(c)) fresh.push(keyOf(c));
     const first = !S.loaded;
     S.loaded = true;
@@ -1296,12 +1308,14 @@
       if ($.live.dataset.state !== 'live') setLive('live');
       let data = {};
       try { data = ev.data ? JSON.parse(ev.data) : {}; } catch { return; }
+      if (data?.revision < S.revision) return;
+      if (data?.revision) S.revision = data.revision;
       try { fn(data || {}); } catch (err) { console.error(`[commit-pulse] ${name} handler failed`, err); }
     });
     on('connected', (d) => {
       if ('trackingStartedAt' in d) S.tracking = d.trackingStartedAt;
       // A reconnect may have missed commits: catch up quietly from the snapshot.
-      if (S.connectedOnce && S.loaded) loadSnapshot({ animateNew: true }).catch(() => {});
+      loadSnapshot({ animateNew: true }).catch(() => {});
       S.connectedOnce = true;
     });
     on('commit', onCommit);
@@ -1485,8 +1499,7 @@
     grab();
     wire();
     renderFilters();
-    boot2();
-    connect();
+    boot2().then(connect);
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });

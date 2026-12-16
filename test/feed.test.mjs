@@ -1,0 +1,334 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import test from 'node:test';
+import { normalizeConfig } from '../src/core/config.mjs';
+import { getCommitDetails, scanRepo } from '../src/feed/git-scanner.js';
+import { discoverProjects, githubProjectKey } from '../src/feed/projects.js';
+import { joinRemoteProvenance } from '../src/feed/remote-collector.js';
+import { startFeedServer } from '../src/feed/server.js';
+import { createSummarizer, summarizeDeterministically } from '../src/feed/summarizer.js';
+import { recordCommitProvenance, recordLaunchBinding } from '../src/provenance.js';
+
+const git = (path, ...args) => execFileSync('git', ['-C', path, '-c', 'commit.gpgsign=false',
+  '-c', 'user.name=Fixture Author', '-c', 'user.email=fixture@example.test', ...args],
+{ encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+const noHealth = () => ({ freeDiskGib: 48, memoryFreePct: 52, swapUsedGib: 0 });
+
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'governor-feed-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repo = join(root, 'sample-repo');
+  await mkdir(repo);
+  git(repo, 'init', '-b', 'main');
+  git(repo, 'config', 'core.hooksPath', join(root, 'no-hooks'));
+  git(repo, 'remote', 'add', 'origin', 'https://github.com/example/sample-repo.git');
+  return { root, repo };
+}
+
+async function commit(repo, subject, filename = 'sample.txt') {
+  await writeFile(join(repo, filename), subject + '\n');
+  git(repo, 'add', '--', filename);
+  git(repo, 'commit', '-m', subject, '-m', 'Fixture commit body');
+  return git(repo, 'rev-parse', 'HEAD');
+}
+
+const envAt = (root, name) => ({
+  ...process.env, ORCA_CLI_COMMAND: join(root, 'orca-missing-in-fixture'), ORCA_GOVERNOR_STATE_DIR: join(root, name)
+});
+
+function start(t, config, env, options = {}) {
+  return startFeedServer(config, { port: 0, env, readHealth: noHealth, ...options }).then((feed) => {
+    t.after(() => feed.close());
+    return { ...feed, url: 'http://' + feed.address.address + ':' + feed.address.port };
+  });
+}
+
+async function until(read, predicate, timeout = 8000) {
+  const end = Date.now() + timeout;
+  do {
+    const value = await read();
+    if (predicate(value)) return value;
+    await delay(25);
+  } while (Date.now() < end);
+  assert.fail('Timed out waiting for expected feed state');
+}
+
+async function eventsAt(url, headers = {}) {
+  const abort = new AbortController();
+  const response = await fetch(url, {
+    headers, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(8000)])
+  });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /text\/event-stream/);
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  return {
+    close() { abort.abort(); },
+    async next(find) {
+      for (;;) {
+        const split = buffer.indexOf('\n\n');
+        if (split === -1) {
+          const { value, done } = await reader.read();
+          assert.equal(done, false, 'Expected another event');
+          buffer += value;
+          continue;
+        }
+        const [name, payload] = buffer.slice(0, split).split('\n');
+        buffer = buffer.slice(split + 2);
+        const event = { type: name.slice(7), data: JSON.parse(payload.slice(6)) };
+        if (!find || find(event)) return event;
+      }
+    }
+  };
+}
+
+test('feed config remains optional, receives defaults, and rejects invalid collector configuration', () => {
+  assert.equal(normalizeConfig({}).feed, undefined);
+  const { feed } = normalizeConfig({ feed: {} });
+  assert.equal(feed.port, 4177);
+  assert.equal(feed.host, '127.0.0.1');
+  assert.equal(feed.collectorPort, 4178);
+  assert.equal(feed.pollIntervalMs, 4000);
+  assert.equal(feed.maxCommitsPerRepo, 60);
+  assert.equal(feed.maxTotalCommits, 250);
+  assert.equal(feed.summarizer.maxDailyCostUsd, 0.05);
+  assert.equal(feed.summarizer.minRefreshIntervalMs, 120000);
+  assert.throws(() => normalizeConfig({ feed: { collectorKey: 'key with whitespace' } }));
+  assert.throws(() => normalizeConfig({ feed: { remoteCollectors: [
+    { host: 'paired', url: 'file:///fixture', key: 'fixture-token' }
+  ] } }));
+  assert.throws(() => normalizeConfig({ feed: { summarizer: { mode: 'other' } } }));
+});
+
+test('discovery keeps Git folder setups and linked worktrees, skips retired and ordinary folders', async (t) => {
+  const { root, repo } = await fixture(t);
+  await commit(repo, 'Initial commit');
+  const worktree = join(root, 'linked');
+  git(repo, 'worktree', 'add', '-b', 'feature', worktree);
+  const retired = join(root, 'retired');
+  await mkdir(retired);
+  git(retired, 'init', '-b', 'main');
+  const projects = await discoverProjects({
+    hosts: { local: { retiredRepoIds: ['id:retired-fixture'] } },
+    feed: { extraRepos: [{ path: retired }, { path: worktree }, { path: repo, displayName: 'Sample' }] }
+  }, {
+    setups: [{ path: root, kind: 'folder' }, { path: repo, kind: 'folder', projectId: 'github:EXAMPLE/Sample-Repo' },
+      { path: retired, repoId: 'retired-fixture' }]
+  });
+  assert.equal(projects.length, 1);
+  assert.equal(projects[0].key, 'github:example/sample-repo');
+  assert.equal(projects[0].displayName, 'Sample');
+  assert.equal(projects[0].dirs.length, 2);
+  assert.equal(githubProjectKey('git@github.com:Example/Sample-Repo.git'), projects[0].key);
+  assert.equal(githubProjectKey('ssh://git@github.com/Example/Sample-Repo'), projects[0].key);
+  assert.equal(githubProjectKey('https://example.test/github.com/example/sample-repo'), null);
+});
+
+test('scanner finds linked and detached worktree commits, branch ancestry and file statuses', async (t) => {
+  const { root, repo } = await fixture(t);
+  const original = await commit(repo, 'Initial commit', 'source.txt');
+  const linked = join(root, 'linked');
+  git(repo, 'worktree', 'add', '-b', 'feature', linked);
+  await rename(join(linked, 'source.txt'), join(linked, 'renamed\tfile.txt'));
+  git(linked, 'add', '-A');
+  git(linked, 'commit', '-m', 'Rename file');
+  const renamed = git(linked, 'rev-parse', 'HEAD');
+  git(linked, 'checkout', '--detach');
+  const detached = await commit(linked, 'Detached worktree commit');
+  const scan = await scanRepo(repo, 10);
+  assert.equal(scan.defaultBranch, 'main');
+  assert.equal(scan.commits.length, 3);
+  const bySha = new Map(scan.commits.map((item) => [item.sha, item]));
+  assert.deepEqual(bySha.get(original).branches, ['feature', 'main']);
+  assert.equal(bySha.get(original).isMain, true);
+  assert.equal(bySha.get(renamed).isMain, false);
+  assert.deepEqual(bySha.get(renamed).diffstat, { files: 1, insertions: 0, deletions: 0 });
+  assert.deepEqual(bySha.get(detached).branches, []);
+  assert.deepEqual(bySha.get(detached).diffstat, { files: 1, insertions: 1, deletions: 0 });
+  assert.equal(bySha.get(detached).body, 'Fixture commit body');
+  assert.equal(await scanRepo(repo, 10, scan), scan);
+  assert.deepEqual(await getCommitDetails(repo, renamed),
+    [{ path: 'renamed\tfile.txt', insertions: 0, deletions: 0, status: 'R' }]);
+  assert.deepEqual(await getCommitDetails(repo, original),
+    [{ path: 'source.txt', insertions: 1, deletions: 0, status: 'A' }]);
+  assert.equal(await getCommitDetails(repo, 'HEAD'), null);
+});
+
+test('remote provenance joins exact dispatch, normalized session and host-scoped isolated worktree', () => {
+  const committedAt = new Date().toISOString();
+  const a = {
+    decisionId: 'decision-1', dispatchId: 'dispatch-1', sessionId: 'session-1',
+    worktreePath: join(tmpdir(), 'fixture-worktree'), isIsolatedWorktree: true, targetHost: 'paired',
+    timestamp: committedAt, model: 'fixture-model', harness: 'codex', tier: 'quick', autoOffloaded: true
+  };
+  const row = { committedAt, provenanceStatus: 'ungoverned_agent' };
+  assert.equal(joinRemoteProvenance({ ...row, dispatchId: a.dispatchId }, [a], 'paired').matchSource, 'dispatch_id');
+  assert.equal(joinRemoteProvenance({ ...row, sessionId: 'orca_session_id:session-1' }, [a], 'paired').model, 'fixture-model');
+  const path = { ...row, worktreePath: a.worktreePath, isIsolatedWorktree: true };
+  assert.equal(joinRemoteProvenance(path, [a], 'paired').matchSource, 'isolated_worktree');
+  assert.equal(joinRemoteProvenance(path, [a], 'other'), path);
+  assert.equal(joinRemoteProvenance(path, [{ ...a, isIsolatedWorktree: false }], 'paired'), path);
+  assert.equal(joinRemoteProvenance(path, [{ ...a, timestamp: '2000-01-01T00:00:00Z' }], 'paired'), path);
+  assert.equal(joinRemoteProvenance(path, [a, { ...a, decisionId: 'decision-2' }], 'paired'), path);
+  const conflict = { ...row, dispatchId: a.dispatchId, sessionId: 'different' };
+  assert.equal(joinRemoteProvenance(conflict, [a], 'paired'), conflict);
+});
+
+test('main serves the dashboard and streams Git and provenance updates with bounded history', async (t) => {
+  const { root, repo } = await fixture(t);
+  const first = await commit(repo, 'Initial commit');
+  const env = envAt(root, 'main-state');
+  const feed = await start(t, {
+    feed: { extraRepos: [{ path: repo }], maxTotalCommits: 1, pollIntervalMs: 150 }
+  }, env);
+  assert.equal(feed.address.address, '127.0.0.1');
+  const snapshot = () => fetch(feed.url + '/api/snapshot').then((response) => response.json());
+  assert.match(await fetch(feed.url).then((res) => res.text()), /Commit Pulse/);
+  assert.match((await fetch(feed.url + '/styles.css')).headers.get('content-type'), /text\/css/);
+  assert.equal((await fetch(feed.url + '/%2e%2e%2fpackage.json')).status, 404);
+  assert.equal((await fetch(feed.url + '/api/refresh', { method: 'POST', headers: { Origin: 'https://example.test' } })).status, 403);
+  const initial = await snapshot();
+  assert.equal(initial.commits[0].provenance.status, 'not_recorded');
+  assert.equal(initial.commits[0].provenance.model, null);
+  assert.equal(initial.projects[0].sparkline7d.length, 7);
+  const route = '/api/commit/' + encodeURIComponent(initial.projects[0].key) + '/';
+  assert.equal((await fetch(feed.url + route + first).then((res) => res.json())).files[0].path, 'sample.txt');
+  assert.equal((await fetch(feed.url + route + '-n1')).status, 404);
+  const stream = await eventsAt(feed.url + '/api/events');
+  t.after(stream.close);
+  assert.equal((await stream.next()).type, 'connected');
+  const next = await commit(repo, 'New commit', 'new.txt');
+  const arrived = await stream.next(({ type, data }) => type === 'commit' && data.commit.sha === next);
+  assert.equal(arrived.data.project.key, initial.projects[0].key);
+  assert.equal(arrived.data.stats.totalCommitsLoaded, 1);
+  assert.equal((await stream.next(({ type }) => type === 'project_updated')).data.project.key, initial.projects[0].key);
+  assert.deepEqual((await snapshot()).commits.map(({ sha }) => sha), [next]);
+  const bindingEnv = { ORCA_DISPATCH_ID: 'fixture-dispatch' };
+  recordLaunchBinding({ dispatchId: bindingEnv.ORCA_DISPATCH_ID, model: 'fixture-model', harness: 'codex' }, { env });
+  recordCommitProvenance({ commitSha: next, committedAt: new Date().toISOString(), env: bindingEnv }, { env });
+  const updated = await stream.next(({ type, data }) => type === 'commit' && data.commit.provenance.status === 'governed');
+  assert.equal(updated.data.commit.provenance.model, 'fixture-model');
+  assert.equal((await fetch(feed.url + '/api/refresh', { method: 'POST' })).status, 200);
+});
+
+test('collector authenticates all routes and bridges remote-only details, duplicates and presence', async (t) => {
+  const { root, repo } = await fixture(t);
+  const common = await commit(repo, 'Shared commit');
+  const remoteRepo = join(root, 'remote-copy');
+  git(root, 'clone', repo, remoteRepo);
+  git(remoteRepo, 'remote', 'set-url', 'origin', 'git@github.com:example/sample-repo.git');
+  git(remoteRepo, 'config', 'core.hooksPath', join(root, 'no-hooks'));
+  const remoteOnly = await commit(remoteRepo, 'Collector commit', 'collector.txt');
+  const collectorEnv = envAt(root, 'collector-state');
+  const localEnv = envAt(root, 'local-state');
+  const trackedAt = new Date().toISOString();
+  recordLaunchBinding({ dispatchId: 'remote-dispatch', harness: 'codex', model: 'fixture-model', targetHost: 'paired',
+    autoOffloaded: true }, { env: localEnv });
+  const observed = recordCommitProvenance({
+    commitSha: remoteOnly, worktreePath: remoteRepo, host: 'local', committedAt: trackedAt,
+    env: { ORCA_DISPATCH_ID: 'remote-dispatch', ORCA_AGENT_SESSION_ID: 'orca_session_id:remote-session' }
+  }, { env: collectorEnv });
+  assert.equal(observed.provenanceStatus, 'ungoverned_agent');
+  assert.equal(observed.observedSessionId, 'remote-session');
+  assert(!JSON.stringify(observed).includes(remoteRepo));
+  const pathBinding = {
+    timestamp: trackedAt, isIsolatedWorktree: true, worktreePath: remoteRepo, targetHost: 'paired'
+  };
+  assert.equal(joinRemoteProvenance(observed, [pathBinding], 'paired').matchSource, 'isolated_worktree');
+  const key = 'fixture-shared-value';
+  await assert.rejects(startFeedServer({ feed: {} }, { collector: true, env: collectorEnv }), /collectorKey/);
+  const collector = await start(t, { feed: { collectorKey: key, extraRepos: [{ path: remoteRepo }], pollIntervalMs: 150 } },
+    collectorEnv, { collector: true });
+  const collectorApi = collector.url + '/api/collector/';
+  const project = encodeURIComponent('github:example/sample-repo');
+  for (const path of ['snapshot', 'events', 'commit/' + project + '/' + remoteOnly]) {
+    assert.equal((await fetch(collectorApi + path)).status, 401);
+    assert.equal((await fetch(collectorApi + path, { headers: { Authorization: 'Bearer wrong-value' } })).status, 401);
+  }
+  const auth = { Authorization: 'Bearer ' + key };
+  const raw = await fetch(collectorApi + 'snapshot', { headers: auth }).then((res) => res.json());
+  assert.equal(raw.provenance[0].observedDispatchId, 'remote-dispatch');
+  assert.equal(raw.host.freeDiskGib, 48);
+  assert.equal((await fetch(collectorApi + 'snapshot', { method: 'POST', headers: auth })).status, 405);
+  const collectorEvents = await eventsAt(collectorApi + 'events', auth);
+  t.after(collectorEvents.close);
+  assert.equal((await collectorEvents.next()).type, 'connected');
+  assert.equal((await collectorEvents.next()).type, 'snapshot');
+
+  const main = await start(t, {
+    feed: {
+      extraRepos: [{ path: repo }], hostLabels: { local: 'Primary' },
+      remoteCollectors: [{ host: 'paired', label: 'Paired', url: collector.url, key }], pollIntervalMs: 150
+    }
+  }, localEnv);
+  const snapshot = () => fetch(main.url + '/api/snapshot').then((r) => r.json());
+  const merged = await until(snapshot, (data) => data.commits?.length === 2);
+  assert.equal(merged.projects.length, 1);
+  assert.deepEqual(merged.projects[0].hosts, ['Primary', 'Paired']);
+  assert.deepEqual(merged.commits.find((c) => c.sha === common).sourceHosts, ['Primary', 'Paired']);
+  const remote = merged.commits.find((c) => c.sha === remoteOnly);
+  assert.deepEqual(remote.sourceHosts, ['Paired']);
+  assert.equal(remote.originHost, 'Paired');
+  assert.equal(remote.provenance.autoOffloaded, true);
+  assert.equal(remote.provenance.matchSource, 'dispatch_id');
+  const detail = await fetch(main.url + '/api/commit/' + project + '/' + remoteOnly).then((res) => res.json());
+  assert.equal(detail.files[0].path, 'collector.txt');
+  assert.equal(detail.provenance.model, 'fixture-model');
+  const liveSha = await commit(remoteRepo, 'New remote change', 'remote.txt');
+  await collectorEvents.next(({ type, data }) => type === 'snapshot' && data.commits.some(({ sha }) => sha === liveSha));
+  await until(snapshot, (data) => data.commits.some(({ sha }) => sha === liveSha));
+  collectorEvents.close();
+  await collector.close();
+  const offline = await until(snapshot, (data) => !data.hosts.find(({ id }) => id === 'paired')?.online);
+  assert.equal(offline.commits.length, 3);
+  assert.equal((await fetch(main.url + '/api/commit/' + project + '/' + remoteOnly)).status, 503);
+  const missedSha = await commit(remoteRepo, 'Commit while disconnected', 'missed.txt');
+  await start(t, { feed: { collectorKey: key, extraRepos: [{ path: remoteRepo }], pollIntervalMs: 150 } },
+    collectorEnv, { collector: true, port: collector.address.port });
+  const reconnected = await until(snapshot, (data) => data.commits.some(({ sha }) => sha === missedSha));
+  assert.equal(reconnected.hosts.find(({ id }) => id === 'paired').online, true);
+});
+
+test('summaries are deterministic by default and optional LLM summaries cache, cool down and honor spend', async (t) => {
+  const { root } = await fixture(t);
+  const commits = [{ sha: 'a'.repeat(40), subject: 'Fix export', diffstat: { files: 2, insertions: 4, deletions: 1 } }];
+  const summary = summarizeDeterministically(commits, 'fixture-date');
+  assert.equal(summary.mode, 'deterministic');
+  assert.equal(summary.filesChanged, 2);
+  assert.equal(summary.highlights.length, 2);
+  assert.match(summary.text, /Fix export/);
+  const settings = { mode: 'openrouter', openRouterModel: 'example/model', minRefreshIntervalMs: 120000, maxDailyCostUsd: 0.01 };
+  let calls = 0;
+  const opts = {
+    stateDir: root, env: { OPENROUTER_API_KEY: 'fixture-value' },
+    fetcher: async (url, request) => {
+      calls++;
+      assert.match(url, /openrouter\.ai/);
+      const body = JSON.parse(request.body);
+      assert.equal(body.provider.max_price.request, 0);
+      assert.equal(body.model, settings.openRouterModel);
+      return Response.json({
+        usage: { cost: 0.009 },
+        choices: [{ message: { content: JSON.stringify({ text: 'Export handling was fixed.', highlights: ['Export fix', 'Two file changes'] }) } }]
+      });
+    }
+  };
+  const summarizer = createSummarizer(settings, opts);
+  assert.equal(summarizer.summarize('fixture', commits).mode, 'deterministic');
+  await until(() => summarizer.summarize('fixture', commits), (v) => v.mode === 'llm');
+  const next = [{ ...commits[0], sha: 'b'.repeat(40) }];
+  assert.equal(summarizer.summarize('fixture', next).mode, 'deterministic');
+  assert.equal(summarizer.summarize('second', next).mode, 'deterministic');
+  const restarted = createSummarizer(settings, opts);
+  await until(() => restarted.summarize('fixture', commits), (v) => v.mode === 'llm');
+  await delay(25);
+  assert.equal(calls, 1);
+  const cache = JSON.parse(await readFile(join(root, 'project-summaries.json'), 'utf8'));
+  assert.equal(cache.budget.spentUsd, 0.009);
+  summarizer.close();
+  restarted.close();
+});

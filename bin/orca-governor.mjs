@@ -21,6 +21,8 @@ const help = `Usage: orca-governor COMMAND [options]
   status   Show live quotas, fleet slots, policy and recent decisions
   capacity [--dry-run]   Show sanitized fleet capacity and health (alias: health)
   config   Show validated configuration, including allowed override efforts
+  feed     Serve the live commit feed [--collector]
+           Set feed.host to a LAN bind address and feed.collectorKey for a LAN collector.
   mcp      Serve JSON-RPC on stdin and stdout
 
 Worker, retry, agent and job preview by default. Use --launch to start once.
@@ -64,13 +66,31 @@ async function main([command, ...args]) {
     await startMcp(deps);
     return 0;
   }
+  if (command === 'feed') {
+    const { values } = parseArgs({ args: argv, options: { collector: { type: 'boolean' } } });
+    const { startFeedServer } = await import('../src/feed/server.js');
+    const feed = await startFeedServer(readConfig(env), { collector: values.collector, env });
+    const { address, port, family } = feed.address;
+    console.log((values.collector ? 'Collector' : 'Commit feed') + ' listening at http://' +
+      (family === 'IPv6' ? '[' + address + ']' : address) + ':' + port);
+    process.once('SIGINT', () => { void feed.close(); });
+    process.once('SIGTERM', () => { void feed.close(); });
+    return 0;
+  }
   if (['config', 'status', 'capacity', 'health'].includes(command)) {
     const { values } = parseArgs({
       args: argv,
       options: { json: { type: 'boolean' }, 'dry-run': { type: 'boolean' } }
     });
     const options = { env, dryRun: values['dry-run'] };
-    if (command === 'config') print(readConfig(env));
+    if (command === 'config') {
+      const config = readConfig(env);
+      if (config.feed) {
+        delete config.feed.collectorKey;
+        for (const remote of config.feed.remoteCollectors) delete remote.key;
+      }
+      print(config);
+    }
     else print(await (command === 'status' ? status(options) : capacity(options)));
     return 0;
   }

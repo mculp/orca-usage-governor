@@ -4,7 +4,7 @@ import {
   readFileSync, unlinkSync, writeFileSync
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, resolve } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 
 const WORKTREE_MAX_AGE_MS = 24 * 60 * 60_000;
 const CLOCK_SKEW_MS = 5 * 60_000;
@@ -263,6 +263,14 @@ export function recordCommitProvenance({
   const row = {
     ...selection(binding ?? {}),
     ...pick(binding ?? {}, decisionFields),
+    // A paired collector can have the commit before its launch binding arrives.
+    // Preserve exact observed evidence in the private store without raw paths.
+    ...(!binding && {
+      observedDispatchId: dispatchId ?? null,
+      observedSessionId: sessionId,
+      observedWorktreePathHash: typeof worktreePath === 'string' && isAbsolute(worktreePath)
+        ? createHash('sha256').update(worktreePath).digest('hex') : null
+    }),
     version: 1,
     commitSha,
     projectId: projectId ?? null,

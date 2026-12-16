@@ -1,0 +1,233 @@
+import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { normalizeConfig, runtimePaths } from '../core/config.mjs';
+import { resolveCommitProvenance } from '../provenance.js';
+import { isCommitSha } from './git-scanner.js';
+import { collectorAuth, connectCollector, createEventStream } from './remote-collector.js';
+import { createSummarizer } from './summarizer.js';
+import { buildSnapshot, commitKey, createLocalFeed } from './state.js';
+
+const assets = new Map([
+  ['/', ['index.html', 'text/html']],
+  ['/index.html', ['index.html', 'text/html']],
+  ['/styles.css', ['styles.css', 'text/css']],
+  ['/app.js', ['app.js', 'text/javascript']]
+]);
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+function send(res, status, data) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store'
+  });
+  res.end(JSON.stringify(data));
+}
+
+function validHost(req, host) {
+  try {
+    const authority = new URL('http://' + req.headers.host);
+    const target = authority.hostname.replace(/^\[|\]$/g, '');
+    if (authority.username || authority.password || authority.pathname !== '/' || authority.search || authority.hash) return false;
+    const bound = req.socket.localAddress?.replace(/^::ffff:/, '');
+    return target === bound || target === host.toLowerCase() ||
+      (target === 'localhost' && (bound === '127.0.0.1' || bound === '::1'));
+  } catch {
+    return false;
+  }
+}
+
+function detailRoute(path, root) {
+  const match = /^([^/]+)\/([^/]+)$/.exec(path.slice(root.length));
+  if (!match || !isCommitSha(match[2])) return null;
+  try {
+    return { projectKey: decodeURIComponent(match[1]), sha: match[2] };
+  } catch {
+    return null;
+  }
+}
+
+function collectorSnapshot(snapshot, limit) {
+  const commits = snapshot.commits.slice(0, limit);
+  const keys = new Set(commits.map(commitKey));
+  const provenance = snapshot.provenance.filter(({ projectKey, commitSha }) =>
+    keys.has(commitKey({ projectKey, sha: commitSha })));
+  return { ...snapshot, commits, provenance };
+}
+
+export async function startFeedServer(config = {}, {
+  collector = false, env = process.env, now = Date.now, port, fetcher = fetch, readHealth
+} = {}) {
+  config = normalizeConfig({ ...config, feed: config.feed ?? {} });
+  const { feed } = config;
+  const host = feed.host.replace(/^\[|\]$/g, '');
+  const route = collector ? '/api/collector/' : '/api/';
+  if (collector && !feed.collectorKey) throw new Error('Collector mode requires feed.collectorKey');
+  const authenticate = collector ? collectorAuth(feed.collectorKey) : null;
+  const events = createEventStream();
+  const bridges = [];
+  let snapshot;
+  let indexed = new Map();
+  let closed = false;
+  let ready;
+  const summarizer = !collector && createSummarizer(feed.summarizer, {
+    stateDir: runtimePaths({}, env).dir, env, fetcher, now, onUpdate: publish
+  });
+  const local = createLocalFeed(config, {
+    env, now, readHealth,
+    onUpdate(changed) {
+      if (collector && !changed) return;
+      publish();
+    }
+  });
+
+  function publish() {
+    if (closed || !local.snapshot) return;
+    if (collector) {
+      snapshot = collectorSnapshot(local.snapshot, feed.maxTotalCommits);
+      indexed = new Map(snapshot.commits.map((c) => [commitKey(c), c]));
+      events.publish('snapshot', snapshot);
+      return;
+    }
+    const previous = snapshot;
+    const time = now();
+    snapshot = buildSnapshot(local, bridges, config, summarizer, time);
+    const revision = Math.max(time, (previous?.revision ?? 0) + 1);
+    snapshot.revision = revision;
+    const priorIndex = indexed;
+    indexed = new Map(snapshot.commits.map((c) => [commitKey(c), c]));
+    if (!previous) return;
+    const oldProjects = new Map(previous.projects.map((project) => [project.key, project]));
+    const projects = new Map(snapshot.projects.map((project) => [project.key, project]));
+    for (const [key, commit] of indexed) {
+      if (!same(priorIndex.get(key), commit)) {
+        events.publish('commit', { commit, project: projects.get(commit.projectKey), stats: snapshot.stats, revision });
+      }
+    }
+    for (const [key, project] of projects) {
+      if (!same(oldProjects.get(key), project)) events.publish('project_updated', { project, stats: snapshot.stats, revision });
+    }
+    if (!same(previous.hosts, snapshot.hosts) || !same(previous.stats, snapshot.stats)) {
+      events.publish('hosts_updated', { hosts: snapshot.hosts, stats: snapshot.stats, revision });
+    }
+    if (previous.trackingStartedAt !== snapshot.trackingStartedAt ||
+        [...priorIndex.keys()].some((key) => !indexed.has(key)) ||
+        [...oldProjects.keys()].some((key) => !projects.has(key))) {
+      events.publish('connected', { trackingStartedAt: snapshot.trackingStartedAt, revision });
+    }
+  }
+
+  async function details(projectKey, sha) {
+    const key = commitKey({ projectKey, sha });
+    const commit = indexed.get(key);
+    if (!commit) return null;
+    let detail = await local.getDetails(projectKey, sha);
+    if (!detail && !collector) {
+      let unavailable = false;
+      for (const bridge of bridges) {
+        if (!bridge.snapshot?.commits.some((remote) => commitKey(remote) === key)) continue;
+        try {
+          detail = await bridge.getDetails(projectKey, sha);
+          if (detail) break;
+        } catch {
+          unavailable = true;
+        }
+      }
+      if (!detail && unavailable) throw new Error('Remote commit details unavailable');
+    }
+    if (!detail) return null;
+    if (collector) {
+      const row = snapshot.provenance.find((r) => r.projectKey === projectKey && r.commitSha === sha);
+      const provenance = resolveCommitProvenance(commit, {
+        trackingStartedAt: snapshot.trackingStartedAt, commits: row ? new Map([[sha, row]]) : new Map()
+      }, feed.hostLabels);
+      return { ...commit, ...detail, provenance };
+    }
+    return { ...commit, files: detail.files, provenance: commit.provenance };
+  }
+
+  async function handle(req, res) {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    const path = req.url?.split('?')[0];
+    if (collector && !authenticate(req.headers.authorization)) {
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      return send(res, 401, { error: 'Collector authorization required' });
+    }
+    if (!collector && !validHost(req, host)) return send(res, 403, { error: 'Unexpected host' });
+    if (!collector && req.method === 'GET' && assets.has(path)) {
+      const [asset, type] = assets.get(path);
+      const body = await readFile(new URL('./ui/' + asset, import.meta.url));
+      res.writeHead(200, { 'Content-Type': type + '; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(body);
+    }
+    if (!path?.startsWith(route)) return send(res, 404, { error: 'Route not found' });
+
+    if (!collector && path === route + 'refresh' && req.method === 'POST') {
+      if ((req.headers.origin && req.headers.origin !== 'http://' + req.headers.host) ||
+          req.headers['sec-fetch-site'] === 'cross-site') {
+        return send(res, 403, { error: 'Refresh requires the feed origin' });
+      }
+      await ready;
+      await Promise.all([local.refresh(true), ...bridges.map((bridge) => bridge.refresh().catch(() => {}))]);
+      return send(res, 200, { generatedAt: snapshot.generatedAt });
+    }
+    if (req.method !== 'GET') {
+      res.setHeader('Allow', !collector && path === route + 'refresh' ? 'POST' : 'GET');
+      return send(res, 405, { error: 'Method not allowed' });
+    }
+    await ready;
+    if (path === route + 'snapshot') return send(res, 200, snapshot);
+    if (path === route + 'events') {
+      const initial = [['connected', { trackingStartedAt: snapshot.trackingStartedAt, revision: snapshot.revision }]];
+      if (collector) initial.push(['snapshot', snapshot]);
+      return events.add(res, initial);
+    }
+    const root = route + 'commit/';
+    if (path.startsWith(root)) {
+      const key = detailRoute(path, root);
+      const detail = key && await details(key.projectKey, key.sha);
+      if (detail) return send(res, 200, detail);
+    }
+    return send(res, 404, { error: 'Route not found' });
+  }
+
+  const server = createServer((req, res) => {
+    void handle(req, res).catch(() => {
+      if (res.headersSent) res.destroy();
+      else send(res, 503, { error: 'Feed data temporarily unavailable' });
+    });
+  });
+  function stop() {
+    if (closed) return;
+    closed = true;
+    events.close();
+    local.close();
+    summarizer?.close?.();
+    for (const bridge of bridges) bridge.close();
+  }
+
+  try {
+    server.listen(port ?? (collector ? feed.collectorPort : feed.port), host);
+    await once(server, 'listening');
+    ready = local.refresh(true);
+    await ready;
+    if (!collector) {
+      for (const remote of feed.remoteCollectors) bridges.push(connectCollector(remote, publish, { fetcher }));
+      publish();
+    }
+  } catch (error) {
+    stop();
+    server.close();
+    throw error;
+  }
+  server.on('close', stop);
+  return {
+    server,
+    address: server.address(),
+    async close() {
+      stop();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  };
+}

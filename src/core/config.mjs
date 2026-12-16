@@ -82,6 +82,63 @@ const integer = (value, min = 0, max = 10000) => Number.isSafeInteger(value) && 
 const model = (id) => typeof id === 'string' && Object.hasOwn(MODEL_POLICY, id);
 const repo = (value) => typeof value === 'string' && /^(?:id:)?[a-z\d_-]{1,128}$/i.test(value);
 
+const feedText = (value) => typeof value === 'string' && Boolean(value.trim()) && !/[\x00-\x1f\x7f]/.test(value);
+const feedKey = (value) => typeof value === 'string' && /^[!-~]+$/.test(value);
+
+function normalizeFeed(feed) {
+  keys(feed, [
+    'port', 'host', 'collectorPort', 'collectorKey', 'hostLabels', 'extraRepos', 'remoteCollectors',
+    'pollIntervalMs', 'maxCommitsPerRepo', 'maxTotalCommits', 'summarizer'
+  ]);
+  const normalized = {
+    port: 4177,
+    host: '127.0.0.1',
+    collectorPort: 4178,
+    hostLabels: {},
+    extraRepos: [],
+    remoteCollectors: [],
+    pollIntervalMs: 4000,
+    maxCommitsPerRepo: 60,
+    maxTotalCommits: 250,
+    ...feed,
+    summarizer: {
+      mode: 'deterministic',
+      maxDailyCostUsd: 0.05,
+      minRefreshIntervalMs: 120000,
+      ...feed.summarizer
+    }
+  };
+  const { hostLabels, extraRepos, remoteCollectors, summarizer } = normalized;
+  check(integer(normalized.port, 1, 65535) && integer(normalized.collectorPort, 1, 65535));
+  check(feedText(normalized.host) && !/\s|[/\\]/.test(normalized.host));
+  if (normalized.collectorKey !== undefined) check(feedKey(normalized.collectorKey));
+  check(integer(normalized.pollIntervalMs, 100, 2147483647));
+  check(integer(normalized.maxCommitsPerRepo, 1) && integer(normalized.maxTotalCommits, 1));
+  check(record(hostLabels) && Object.entries(hostLabels).every(([host, label]) => safeHost(host) && feedText(label)));
+  check(Array.isArray(extraRepos) && Array.isArray(remoteCollectors));
+  for (const extra of extraRepos) {
+    keys(extra, ['path', 'name', 'displayName']);
+    check(feedText(extra.path) && [extra.name, extra.displayName].every((v) => v === undefined || feedText(v)));
+  }
+  const remoteHosts = new Set(['local']);
+  for (const remote of remoteCollectors) {
+    keys(remote, ['host', 'label', 'url', 'key']);
+    check(safeHost(remote.host) && !remoteHosts.has(remote.host) && feedKey(remote.key));
+    remoteHosts.add(remote.host);
+    check(feedText(remote.url) && (remote.label === undefined || feedText(remote.label)));
+    check(URL.canParse(remote.url));
+    const url = new URL(remote.url);
+    check(['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash);
+  }
+  if (feed.summarizer !== undefined) {
+    keys(feed.summarizer, ['mode', 'openRouterModel', 'maxDailyCostUsd', 'minRefreshIntervalMs']);
+  }
+  check(['deterministic', 'openrouter'].includes(summarizer.mode) && gib(summarizer.maxDailyCostUsd));
+  check(integer(summarizer.minRefreshIntervalMs, 0, 2147483647));
+  if (summarizer.openRouterModel !== undefined) check(feedText(summarizer.openRouterModel));
+  return normalized;
+}
+
 const gib = (value) => Number.isFinite(value) && value >= 0 && value <= 1_000_000;
 const pct = (value) => Number.isFinite(value) && value >= 0 && value <= 100;
 export const HEALTH_LIMITS = {
@@ -94,7 +151,7 @@ export const HEALTH_LIMITS = {
 };
 
 export function normalizeConfig(config = {}, { migrate = false } = {}) {
-  keys(config, ['hosts', 'automations', 'policy']);
+  keys(config, ['hosts', 'automations', 'policy', 'feed']);
   const defaults = defaultConfig();
   if (config.policy !== undefined) keys(config.policy, Object.keys(defaults.policy));
   const { hosts = {}, automations = {} } = config;
@@ -158,7 +215,10 @@ export function normalizeConfig(config = {}, { migrate = false } = {}) {
     );
     if (job.timezone !== undefined) new Intl.DateTimeFormat('en', { timeZone: job.timezone });
   }
-  return { hosts, automations, policy };
+  return {
+    hosts, automations, policy,
+    ...(config.feed === undefined ? {} : { feed: normalizeFeed(config.feed) })
+  };
 }
 
 export function readConfig(env = process.env, fallback = {}) {
