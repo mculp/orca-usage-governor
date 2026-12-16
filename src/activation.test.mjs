@@ -13,7 +13,7 @@ function fakeOrca(home) {
   const cli = join(home, 'orca');
   writeFileSync(
     cli,
-    `#!/usr/bin/env node
+    `#!${process.execPath}
 const result = { environments: [], workers: [], worktrees: [], rateLimits: { codex: { session: { usedPercent: 17 } } } }
 console.log(JSON.stringify({ ok: true, result }))
 `,

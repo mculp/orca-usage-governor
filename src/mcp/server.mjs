@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { parseGovernorArgs, governWorkers, runtimePaths } from '../core/governor.mjs';
 import { appendTelemetry, runAgentLauncher, runLauncher } from '../core/launcher.mjs';
@@ -5,6 +6,7 @@ import { runSavingsReport } from '../core/savings.mjs';
 import { status, savingsSummary } from '../core/status.mjs';
 import { record } from '../core/config.mjs';
 
+const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
 const string = { type: 'string', minLength: 1 };
 const boolean = { type: 'boolean' };
 const routing = {
@@ -137,7 +139,7 @@ export async function rpc(request, dependencies) {
           ? params.protocolVersion
           : '2025-06-18',
         capabilities: { tools: {} },
-        serverInfo: { name: 'usage-governor', version: '0.1.3' }
+        serverInfo: { name: 'usage-governor', version }
       });
     case 'notifications/initialized':
     case 'ping':

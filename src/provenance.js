@@ -213,7 +213,7 @@ const decisionFields = [
   'redirectReason', 'autoOffloaded', 'reasonText', 'reasonFactors'
 ];
 const bindingFields = [
-  'host', 'targetHost', 'terminalHandle', 'worktreePath', 'repoId', 'repoPath', 'branch', 'startHeadSha'
+  'host', 'targetHost', 'terminalHandle', 'worktreePath', 'workspaceId', 'repoId', 'repoPath', 'branch', 'startHeadSha'
 ];
 const pick = (source, fields) => Object.fromEntries(fields.map((field) => [field, source[field] ?? null]));
 

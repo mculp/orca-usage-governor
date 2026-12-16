@@ -206,8 +206,14 @@ const telemetryFields = [
   'autoOffloaded'
 ];
 
+const hookTelemetryFields = [
+  'hookMode', 'sessionId', 'terminalHandle', 'worktreePath', 'workspaceId', 'repoId', 'branch', 'agent', 'effort'
+];
+
 export function appendTelemetry(file, result) {
-  const row = Object.fromEntries(telemetryFields.map((field) => [field, result[field]]));
+  const hook = result.origin === 'hook' && result.mode === 'hook';
+  const fields = hook ? [...telemetryFields, ...hookTelemetryFields] : telemetryFields;
+  const row = Object.fromEntries(fields.map((field) => [field, result[field]]));
   if (typeof result.action !== 'string' || !/^[a-z][a-z_]*$/.test(result.action)) {
     throw new Error('Expected a governor action');
   }
@@ -219,19 +225,21 @@ export function appendTelemetry(file, result) {
   row.origin = result.origin === 'hook' || ORIGINS.includes(result.origin) ? result.origin : 'cli';
   row.repoRef = row.repoHash = /^[a-f0-9]{64}$/.test(result.repoHash) ? result.repoHash : null;
   row.model = Object.hasOwn(MODEL_POLICY, result.selected?.id) ? result.selected.id : null;
-  if (!row.model && row.selected !== undefined) row.selected = null;
+  if (!row.model && row.selected !== undefined && !hook) row.selected = null;
   row.decisionId = result.decisionId ?? generateDecisionId();
-  // Render telemetry reasons from policy codes and allowlisted models. The
-  // target host, local paths, and administrator's redirect text stay private.
+  // Render telemetry reasons from policy codes without administrator-supplied text.
+  const redirectFrom = Object.hasOwn(MODEL_POLICY, result.redirectFrom) ? result.redirectFrom : null;
+  if (hook && redirectFrom) row.redirectFrom = redirectFrom;
   Object.assign(row, formatDecisionReason({
     ...row,
     launchAllowed: result.launchAllowed,
-    redirectFrom: Object.hasOwn(MODEL_POLICY, result.redirectFrom) ? result.redirectFrom : null,
+    redirectFrom,
     redirectReason: result.redirectSourcePaused ? 'the preferred model is paused' : null,
     selectionFallbackReason: result.selectionFallbackReason
   }));
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW, 0o600);
+  const fd = openSync(file, constants.O_WRONLY | constants.O_NONBLOCK | constants.O_CREAT |
+    constants.O_APPEND | constants.O_NOFOLLOW, 0o600);
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.nlink !== 1) throw new Error('Expected a private telemetry file');

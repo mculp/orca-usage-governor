@@ -1,7 +1,16 @@
 import { canonicalModel, modelCap, MODEL_POLICY, paused, routeModel, tuple } from './catalog.mjs';
+import { runtimePaths } from './config.mjs';
+import { handleHashes, workspaceRepoId } from './fleet.mjs';
+import { isLinkedWorktree, writeLaunchBinding } from './launch-provenance.mjs';
+import { appendTelemetry } from './launcher.mjs';
+import { hasCredential } from './privacy.mjs';
+import { background } from './runtime.mjs';
+import { generateDecisionId, normalizeSessionId } from '../provenance.js';
 
 const executables = { claude: 'claude', codex: 'codex', agy: 'antigravity', 'cursor-agent': 'cursor' };
 const pass = { action: 'pass' };
+const modelWord = (value) => typeof value === 'string' && /^[\w.][\w.-]*$/.test(value);
+const firstText = (...values) => values.find((value) => typeof value === 'string' && value.trim()) ?? null;
 
 // Accept only literal words. Retain the original byte ranges so rewriting one
 // option never re-quotes the rest of a launch or changes permission flags.
@@ -38,7 +47,7 @@ function parseCommand(command) {
         value.end--;
         value.text = value.text.slice(1, -1);
       }
-      if (!value || !/^[\w.][\w.-]*$/.test(value.text)) return;
+      if (!modelWord(value?.text)) return;
       if (flag === '--effort') {
         if (effort) return;
         effort = value;
@@ -89,18 +98,23 @@ function rewrite(command, parsed, target, explicitEffort) {
   const { model, effort, agent } = parsed;
   if (target.agent !== agent) return null;
   const edits = [[model, target.model]];
+  let selectedEffort = effort?.text ?? null;
   if (effort) {
     if (target.effort === null) return null;
-    if (explicitEffort || !MODEL_POLICY[target.id].efforts.includes(effort.text)) edits.push([effort, target.effort]);
+    if (explicitEffort || !MODEL_POLICY[target.id].efforts.includes(effort.text)) {
+      edits.push([effort, target.effort]);
+      selectedEffort = target.effort;
+    }
   } else if (explicitEffort) {
     if (agent === 'codex') command += ' -c \'model_reasoning_effort="' + target.effort + '"\'';
     else if (agent === 'claude') command += " --effort '" + target.effort + "'";
     else return null;
+    selectedEffort = target.effort;
   }
   for (const [range, value] of edits.sort(([a], [b]) => b.start - a.start)) {
     command = command.slice(0, range.start) + value + command.slice(range.end);
   }
-  return command;
+  return { command, effort: selectedEffort };
 }
 
 export function evaluateLaunchHook({ event, snapshot = {}, policy = {}, workspaceHost }) {
@@ -119,7 +133,7 @@ export function evaluateLaunchHook({ event, snapshot = {}, policy = {}, workspac
   const cap = target && modelCap(target.id, policy);
   let action = 'pass';
   let reason = 'no_change';
-  let command;
+  let rewritten;
   if (local.healthReason) {
     action = 'deny';
     reason = local.healthReason;
@@ -134,20 +148,24 @@ export function evaluateLaunchHook({ event, snapshot = {}, policy = {}, workspac
     reason = 'model_concurrency_cap';
   } else if (target?.redirected) {
     const rule = policy.modelRedirects[source] ?? policy.modelRedirects[canonicalModel(source)];
-    command = rewrite(event.command, parsed, target, rule.effort);
-    if (command === null) return pass;
+    rewritten = rewrite(event.command, parsed, target, rule.effort);
+    if (!rewritten) return pass;
     action = 'rewrite';
     reason = 'model_redirected';
   }
+  const requestedModel = parsed.model?.text ?? (modelWord(event.model) ? event.model : null);
+  const requestedId = parsed.agent + '/' + requestedModel;
   const requested = {
     agent: parsed.agent,
-    model: parsed.model?.text ?? null,
-    id: known ? source : null,
-    effort: parsed.effort?.text ?? null
+    model: requestedModel,
+    id: Object.hasOwn(MODEL_POLICY, requestedId) ? requestedId : null,
+    effort: parsed.effort?.text ?? (modelWord(event.effort) ? event.effort : null)
   };
   const rule = policy.modelRedirects?.[source] ?? policy.modelRedirects?.[canonicalModel(source)];
   const decision = {
-    action, reason, host: 'local', selected: action === 'pass' ? requested : target || null,
+    action, reason, host: 'local',
+    selected: rewritten ? { ...target, effort: rewritten.effort ?? requested.effort }
+      : action === 'pass' ? requested : target || null,
     source: known ? source : null,
     ...(action === 'rewrite' ? {
       downgradeReason: 'model_redirected',
@@ -160,7 +178,89 @@ export function evaluateLaunchHook({ event, snapshot = {}, policy = {}, workspac
     action: 'pass', shadowDecision: decision,
     launchDecision: { action: 'pass', reason: 'shadow_mode', host: 'local', selected: requested }
   };
-  if (action === 'rewrite') return { action, command, decision };
+  if (rewritten) return { action, command: rewritten.command, decision };
   if (action === 'deny') return { action, reason, decision };
   return { action, decision };
+}
+
+export function handleLaunchHook({ event, snapshot, policy = {}, workspaceHost }, { record = true, stateDir } = {}) {
+  const output = evaluateLaunchHook({ event, snapshot, policy, workspaceHost });
+  const decision = output.shadowDecision ?? output.decision;
+  if (!decision) return output;
+  const row = {
+    timestamp: new Date().toISOString(),
+    mode: policy.hookMode ?? 'shadow',
+    host: decision.host,
+    action: decision.action,
+    reason: decision.reason,
+    model: decision.selected?.id ?? null,
+    tier: null,
+    jevLatencyMs: null,
+    jevCostUsd: null
+  };
+  if (!record) return { ...output, row };
+
+  const env = event.env;
+  const workspaceId = firstText(event.workspaceId, workspaceHost?.id);
+  const identity = {
+    sessionId: normalizeSessionId(event.sessionId) ?? normalizeSessionId(env?.ORCA_AGENT_SESSION_ID),
+    terminalHandle: firstText(event.terminalHandle, env?.ORCA_TERMINAL_HANDLE, event.terminalId),
+    dispatchId: firstText(event.dispatchId, env?.ORCA_DISPATCH_ID),
+    worktreePath: firstText(event.worktreePath, event.workspacePath, workspaceHost?.path),
+    workspaceId,
+    repoId: firstText(event.repoId, workspaceHost?.repoId, workspaceHost?.projectId, workspaceRepoId(workspaceId)),
+    branch: firstText(event.branch, workspaceHost?.branch)
+  };
+  const decisionId = generateDecisionId();
+  let launch = output.action === 'deny' || env?.ORCA_GOVERNOR_ACTIVE === '1' ? null : output.launchDecision ?? decision;
+  if (launch?.redirectReason && (hasCredential(launch.redirectReason, process.env) ||
+    (env && hasCredential(launch.redirectReason, env)))) {
+    launch = { ...launch, redirectReason: null };
+  }
+  // Orca can act on the result immediately while the background worker records it.
+  const recording = background('recordLaunchHook', {
+    decision: {
+      ...row,
+      ...decision,
+      decisionId,
+      mode: 'hook',
+      hookMode: row.mode,
+      origin: 'hook',
+      launchExecuted: false,
+      redirectReason: null
+    },
+    launch,
+    identity,
+    worktree: event.workspaceKind === 'worktree',
+    stateDir
+  }).catch(() => ({ decisionWritten: false, bindingWritten: false }));
+  return { ...output, row, recording };
+}
+
+export function recordHookProvenance({ decision, launch, identity, worktree, stateDir }) {
+  let decisionWritten = false;
+  let bindingWritten = false;
+  try {
+    appendTelemetry(runtimePaths({ stateDir }).logFile, {
+      ...decision,
+      ...identity,
+      repoHash: handleHashes(identity.repoId)[0],
+      agent: decision.selected?.agent ?? null,
+      effort: decision.selected?.effort ?? null
+    });
+    decisionWritten = true;
+  } catch {
+    // A telemetry failure still allows the binding to be written.
+  }
+  if (launch) {
+    try {
+      ({ bindingWritten } = writeLaunchBinding({ ...launch, decisionId: decision.decisionId, origin: 'hook' }, {
+        ...identity,
+        isIsolatedWorktree: worktree && isLinkedWorktree(identity.worktreePath)
+      }, { stateDir }));
+    } catch {
+      // The hook has already returned its policy result.
+    }
+  }
+  return { decisionWritten, bindingWritten };
 }

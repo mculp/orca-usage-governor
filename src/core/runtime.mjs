@@ -7,10 +7,10 @@ import { withoutCredentials } from './privacy.mjs';
 export const hasEnvironmentKey = () => Boolean(process.env.OPENROUTER_API_KEY?.trim());
 
 // Fleet reads and SQLite use synchronous CLIs. Isolate both from the hook event loop.
-export function background(operation, config) {
+export function background(operation, input) {
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL('./background.mjs', import.meta.url), {
-      workerData: { operation, config },
+      workerData: { operation, input },
       env: withoutCredentials(process.env),
       execArgv: []
     });

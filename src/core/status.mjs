@@ -53,7 +53,7 @@ function displayedDecisions(rows, env) {
     const model = row.model ?? row.selected?.id;
     return {
       timestamp: new Date(row.timestamp).toISOString(),
-      mode: word(row.mode),
+      mode: word(row.mode === 'hook' ? row.hookMode ?? row.mode : row.mode),
       tier: word(row.tier),
       host: safeHost(row.host) && !hasCredential(row.host, env) ? row.host : null,
       action: word(row.action ?? row.finalAction),

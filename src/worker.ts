@@ -1,14 +1,10 @@
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker';
-import type { Config, Decision, PanelState, Policy, Savings, Snapshot } from './protocol';
+import type { Config, PanelState, Policy, Savings, Snapshot } from './protocol';
 import { FABLE } from './core/catalog.mjs';
-import { HEALTH_LIMITS, normalizeConfig, readConfig, runtimePaths, saveConfig } from './core/config.mjs';
+import { HEALTH_LIMITS, normalizeConfig, readConfig, saveConfig } from './core/config.mjs';
 import { installBridge } from './core/bridge.mjs';
-import { appendTelemetry } from './core/launcher.mjs';
-import { evaluateLaunchHook } from './core/launch-hook.mjs';
-import { handleHashes, workspaceRepoId } from './core/fleet.mjs';
-import { isLinkedWorktree, writeLaunchBinding } from './core/launch-provenance.mjs';
+import { handleLaunchHook } from './core/launch-hook.mjs';
 import { background, hasEnvironmentKey, openPanel } from './core/runtime.mjs';
-import { generateDecisionId } from './provenance.js';
 
 let stop: (() => void) | undefined;
 const keyName = 'openrouterApiKey';
@@ -170,55 +166,10 @@ export default async function activate(orca: OrcaWorkerApi) {
     orca.hooks.on('agent.launch.before', (event, next) => {
       const workspaceHost = event.workspaceId ? workspaces.get(event.workspaceId) : undefined;
       if (!workspaceHost) return;
-      const output = evaluateLaunchHook({ event, snapshot, policy: config.policy, workspaceHost });
-      if (!('decision' in output || 'shadowDecision' in output)) return;
-      const decision = output.shadowDecision ?? output.decision;
-      if (decision) {
-        const decisionId = generateDecisionId();
-        const row: Decision = {
-          timestamp: new Date().toISOString(),
-          mode: 'hook',
-          host: 'local',
-          action: decision.action,
-          reason: decision.reason,
-          model: decision.selected?.id ?? null,
-          tier: null,
-          jevLatencyMs: null,
-          jevCostUsd: null
-        };
-        try {
-        if (!sample && event.env?.ORCA_GOVERNOR_ACTIVE !== '1') {
-          writeLaunchBinding(
-            { ...(output.launchDecision ?? decision), decisionId, origin: 'hook', reasonText: decision.action === 'rewrite' ? `Redirected by Usage Governor launch hook from ${decision.redirectFrom ?? 'the requested model'} to ${decision.selected?.id ?? 'the selected model'} per active policy redirect.` : decision.action === 'deny' ? `Denied by Usage Governor launch hook: ${decision.reason}.` : 'Allowed by Usage Governor launch hook (healthy host, quota available, within concurrency limits).' },
-            {
-              dispatchId: event.env.ORCA_DISPATCH_ID,
-              sessionId: event.env.ORCA_AGENT_SESSION_ID,
-              terminalHandle: event.env.ORCA_TERMINAL_HANDLE ?? event.terminalId,
-              worktreePath: workspaceHost.path,
-              isIsolatedWorktree: event.workspaceKind === 'worktree' && isLinkedWorktree(workspaceHost.path),
-              repoId: workspaceHost.projectId ?? workspaceRepoId(event.workspaceId),
-              branch: workspaceHost.branch
-            }
-          );
-        }
-        } catch {}
-        snapshot = { ...snapshot, decisions: [row, ...snapshot.decisions].slice(0, 40) };
-        setTimeout(() => {
-          if (!sample) {
-            try {
-            appendTelemetry(runtimePaths().logFile, {
-                ...row,
-                ...decision,
-                decisionId,
-                origin: 'hook',
-                repoHash: handleHashes(workspaceRepoId(event.workspaceId))[0],
-                selected: decision.selected,
-                launchExecuted: false
-              });
-          } catch {}
-          }
-          publish();
-        }, 0);
+      const output = handleLaunchHook({ event, snapshot, policy: config.policy, workspaceHost }, { record: !sample });
+      if ('row' in output && output.row) {
+        snapshot = { ...snapshot, decisions: [output.row, ...snapshot.decisions].slice(0, 40) };
+        setTimeout(publish, 0);
       }
       if (output.action === 'deny' && output.reason) return { deny: output.reason };
       if (output.action === 'rewrite' && output.command) return next({ ...event, command: output.command });

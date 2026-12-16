@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as childProcess from 'node:child_process';
 import { chmodSync, writeFileSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { normalizeConfig } from '../src/core/config.mjs';
 import { createOrcaReaders, readGovernorState, writeGovernorState } from '../src/core/fleet.mjs';
 import { healthReason, hostLimits, probeCodexAuth, probeHealth, readLocalHealth } from '../src/core/health.mjs';
@@ -216,7 +216,8 @@ test('the paired probe reports health and meters only API-key Codex hosts', asyn
           return success({ setups: [{ id: 'demo', path: '/path/to/repo', hostId: 'local', setupState: 'ready' }] });
         if (args[1] === 'create') {
           const command = args[args.indexOf('--command') + 1];
-          const env = { PATH: cwd + delimiter + process.env.PATH, HOME: cwd, ORCA_CLI_COMMAND: orca, ...extra };
+          const path = [cwd, dirname(process.execPath), process.env.PATH].join(delimiter);
+          const env = { PATH: path, HOME: cwd, ORCA_CLI_COMMAND: orca, ...extra };
           output = childProcess.execFileSync('/bin/sh', ['-c', command], { encoding: 'utf8', env });
           return success({ handle: 'probe' });
         }
