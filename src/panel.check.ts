@@ -11,6 +11,11 @@ const local = {
   active: 2,
   maxConcurrent: 4,
   available: true,
+  activeBrowser: 1,
+  maxConcurrentBrowser: 2,
+  health: { platform: 'darwin', freeDiskGib: 27, swapUsedPct: 40, swapUsedGib: 5.5, memoryFreePct: 34 },
+  healthReason: null,
+  healthWarning: 'host_low_disk',
   quotas: {
     claude: quota(71, 52),
     fable: quota(71, 28),
@@ -59,12 +64,43 @@ export default defineCheck({
     results,
     secrets
   },
+  unhealthyLocal: {
+    storage: {
+      config: { policy: { modelRedirects: redirect } },
+      preview: {
+        ...preview,
+        snapshot: {
+          ...preview.snapshot,
+          hosts: {
+            local: { ...local, health: { ...local.health, swapUsedGib: 17 }, healthReason: 'host_high_swap' }
+          }
+        }
+      }
+    },
+    settings: { hookMode: 'enforce' },
+    results
+  },
   pairedHostOffload: {
     storage: {
       config: { policy: { defaultPairedHost: paired }, hosts: { [paired]: { maxConcurrent: 3, autoOffload: true } } },
       preview: {
         ...preview,
-        snapshot: { ...preview.snapshot, hosts: { local, [paired]: { ...local, active: 1, maxConcurrent: 3 } } }
+        snapshot: {
+          ...preview.snapshot,
+          hosts: {
+            local,
+            [paired]: {
+              ...local,
+              active: 1,
+              maxConcurrent: 3,
+              activeBrowser: 0,
+              maxConcurrentBrowser: 1,
+              health: { platform: 'linux', freeDiskGib: 8, swapUsedPct: 0, swapUsedGib: null, memoryFreePct: null },
+              healthReason: 'host_low_disk',
+              healthWarning: null
+            }
+          }
+        }
       }
     },
     settings: { autoOffloadEnabled: true },

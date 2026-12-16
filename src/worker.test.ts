@@ -11,8 +11,8 @@ const event = {
   command: "'claude' '--model' 'claude-fable-5-2' '--dangerously-skip-permissions'"
 };
 
-async function setup(enforce = false) {
-  const scenario = enforce ? scenarios.enforcingWithRedirect : scenarios.default;
+async function setup(name: keyof typeof scenarios = 'default') {
+  const scenario = scenarios[name];
   const host = mockHost({
     ...scenario,
     results: {
@@ -27,7 +27,7 @@ async function setup(enforce = false) {
 }
 
 test('enforces a redirect on the local workspace while preserving flags', async () => {
-  const worker = await setup(true);
+  const worker = await setup('enforcingWithRedirect');
   try {
     const result = await worker.hooks.fire('agent.launch.before', event);
     assert(result.kind === 'continue');
@@ -57,8 +57,34 @@ test('shadow passes and records a sanitized decision, off disables evaluation', 
   }
 });
 
+test('enforces host health in place of a redirect and respects shadow, off and remote launches', async () => {
+  const worker = await setup('unhealthyLocal');
+  try {
+    assert.equal((await worker.hooks.fire('agent.launch.before', event)).kind, 'deny');
+    assert.equal((await worker.hooks.fire('agent.launch.before', { ...event, command: 'claude' })).kind, 'deny');
+    const enforced = (await worker.request('state.get')).snapshot.decisions[0];
+    assert.equal(enforced.reason, 'host_high_swap');
+    assert.equal(enforced.action, 'deny');
+    const remote = await worker.hooks.fire('agent.launch.before', { ...event, workspaceId: 'other' });
+    assert(remote.kind === 'continue');
+    assert.equal(remote.event.command, event.command);
+    await worker.request('policy.update', { hookMode: 'shadow' });
+    const shadow = await worker.hooks.fire('agent.launch.before', event);
+    assert(shadow.kind === 'continue');
+    assert.equal(shadow.event.command, event.command);
+    const { decisions } = (await worker.request('state.get')).snapshot;
+    assert.equal(decisions[0].mode, 'shadow');
+    assert.equal(decisions[0].reason, 'host_high_swap');
+    await worker.request('policy.update', { hookMode: 'off' });
+    assert.equal((await worker.hooks.fire('agent.launch.before', event)).kind, 'continue');
+    assert.deepEqual((await worker.request('state.get')).snapshot.decisions, decisions);
+  } finally {
+    await worker.deactivate();
+  }
+});
+
 test('denies a paused target and leaves unknown or remote workspaces alone', async () => {
-  const worker = await setup(true);
+  const worker = await setup('enforcingWithRedirect');
   try {
     await worker.request('policy.update', { pausedModels: ['claude/claude-opus-5-5'] });
     assert.equal((await worker.hooks.fire('agent.launch.before', event)).kind, 'deny');
@@ -81,6 +107,35 @@ test('stores the key in secrets and exposes only its presence', async () => {
       !JSON.stringify([state, worker.posts, worker.logs, worker.host.data().storage]).includes('only-in-secret-storage')
     );
     assert.equal((await worker.request('secret.clearOpenRouterKey')).hasOpenRouterKey, false);
+  } finally {
+    await worker.deactivate();
+  }
+});
+
+test('persists valid host health defaults and rejects invalid policy patches', async () => {
+  const worker = await setup();
+  try {
+    const limits = {
+      minFreeDiskGib: 12.5,
+      warnFreeDiskGib: 40,
+      minMemoryFreePct: 20,
+      maxSwapUsedGib: null,
+      maxConcurrentBrowser: 0
+    };
+    const { policy } = await worker.request('policy.update', limits);
+    assert.deepEqual(worker.host.data().storage.config, { policy, hosts: {}, automations: {} });
+    for (const [key, value] of Object.entries(limits)) assert.equal(policy[key as keyof typeof limits], value);
+    for (const patch of [
+      { minFreeDiskGib: -1 },
+      { warnFreeDiskGib: -1 },
+      { minMemoryFreePct: 101 },
+      { maxSwapUsedGib: -1 },
+      { maxConcurrentBrowser: 1.5 }
+    ]) {
+      await assert.rejects(worker.request('policy.update', patch));
+    }
+    assert.deepEqual((await worker.request('state.get')).policy, policy);
+    assert.deepEqual(worker.host.data().storage.config, { policy, hosts: {}, automations: {} });
   } finally {
     await worker.deactivate();
   }

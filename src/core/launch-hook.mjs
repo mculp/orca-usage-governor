@@ -120,7 +120,10 @@ export function evaluateLaunchHook({ event, snapshot = {}, policy = {}, workspac
   let action = 'pass';
   let reason = 'no_change';
   let command;
-  if (hostCap != null && local.active >= hostCap) {
+  if (local.healthReason) {
+    action = 'deny';
+    reason = local.healthReason;
+  } else if (hostCap != null && local.active >= hostCap) {
     action = 'deny';
     reason = 'local_host_concurrency_cap';
   } else if (target && paused(target.id, policy)) {

@@ -1,5 +1,13 @@
 export type Redirect = { target: string; effort?: string; reason?: string };
-export type Policy = {
+export type HealthLimits = {
+  minFreeDiskGib: number;
+  warnFreeDiskGib: number;
+  maxSwapUsedPct: number;
+  minMemoryFreePct: number;
+  maxSwapUsedGib: number | null;
+  maxConcurrentBrowser: number;
+};
+export type Policy = HealthLimits & {
   hookMode: 'shadow' | 'enforce' | 'off';
   jevEnabled: boolean;
   modelRedirects: Record<string, Redirect>;
@@ -9,25 +17,13 @@ export type Policy = {
   autoOffloadEnabled: boolean;
   defaultPairedHost: string | null;
   pollIntervalSec: number;
-  minFreeDiskGib?: number;
-  warnFreeDiskGib?: number;
-  maxSwapUsedPct?: number;
-  minMemoryFreePct?: number;
-  maxSwapUsedGib?: number | null;
-  maxConcurrentBrowser?: number;
   allowlistedOverrides: Record<string, (string | null)[]>;
 };
-export type Host = {
+export type Host = Partial<HealthLimits> & {
   maxConcurrent: number;
   autoOffload?: boolean;
   repos?: Record<string, string>;
   retiredRepoIds?: string[];
-  minFreeDiskGib?: number;
-  warnFreeDiskGib?: number;
-  maxSwapUsedPct?: number;
-  minMemoryFreePct?: number;
-  maxSwapUsedGib?: number | null;
-  maxConcurrentBrowser?: number;
 };
 export type Config = { policy: Policy; hosts: Record<string, Host>; automations: Record<string, { id: string }> };
 export type Quota = {
@@ -43,7 +39,7 @@ export type HostStatus = {
   available: boolean;
   activeBrowser?: number;
   maxConcurrentBrowser?: number;
-  healthReason?: string | null;
+  healthReason?: 'host_low_disk' | 'host_low_memory' | 'host_high_swap' | null;
   healthWarning?: 'host_low_disk' | null;
   health?: {
     platform: string;

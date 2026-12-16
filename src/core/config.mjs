@@ -84,7 +84,7 @@ const repo = (value) => typeof value === 'string' && /^(?:id:)?[a-z\d_-]{1,128}$
 
 const gib = (value) => Number.isFinite(value) && value >= 0 && value <= 1_000_000;
 const pct = (value) => Number.isFinite(value) && value >= 0 && value <= 100;
-const LIMITS = {
+export const HEALTH_LIMITS = {
   minFreeDiskGib: gib,
   warnFreeDiskGib: gib,
   maxSwapUsedPct: pct,
@@ -101,15 +101,15 @@ export function normalizeConfig(config = {}, { migrate = false } = {}) {
   const policy = { ...defaults.policy, ...config.policy };
   check(record(hosts) && record(automations));
   for (const [name, host] of Object.entries(hosts)) {
-    keys(host, ['maxConcurrent', 'autoOffload', 'repos', 'retiredRepoIds', ...Object.keys(LIMITS)]);
-    for (const [key, valid] of Object.entries(LIMITS)) check(host[key] === undefined || valid(host[key]));
+    keys(host, ['maxConcurrent', 'autoOffload', 'repos', 'retiredRepoIds', ...Object.keys(HEALTH_LIMITS)]);
+    for (const [key, valid] of Object.entries(HEALTH_LIMITS)) check(host[key] === undefined || valid(host[key]));
     check(safeHost(name) && integer(host.maxConcurrent));
     check(host.autoOffload === undefined || typeof host.autoOffload === 'boolean');
     if (host.repos !== undefined)
       check(record(host.repos) && Object.entries(host.repos).every(([a, b]) => repo(a) && repo(b)));
     if (host.retiredRepoIds !== undefined) check(Array.isArray(host.retiredRepoIds) && host.retiredRepoIds.every(repo));
   }
-  for (const [key, valid] of Object.entries(LIMITS)) check(valid(policy[key]));
+  for (const [key, valid] of Object.entries(HEALTH_LIMITS)) check(valid(policy[key]));
   check(['shadow', 'enforce', 'off'].includes(policy.hookMode));
   check(typeof policy.jevEnabled === 'boolean' && typeof policy.autoOffloadEnabled === 'boolean');
   check(integer(policy.localOffloadThreshold, 1, 20) && integer(policy.pollIntervalSec, 10, 300));

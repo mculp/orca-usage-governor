@@ -22,7 +22,7 @@ import {
   Text,
   type PanelContext
 } from 'orca';
-import type { Host, PanelState, Policy, Quota, Savings } from './protocol';
+import type { Host, HostStatus, PanelState, Policy, Quota, Savings } from './protocol';
 
 const state = atom<PanelState | null>(null);
 const tab = atom('overview');
@@ -36,6 +36,14 @@ const alias = atom('');
 const slots = atom('3');
 const offload = atom(true);
 const secret = atom('');
+const healthFields = [
+  ['minFreeDiskGib', 'Free disk block floor (GiB)'],
+  ['warnFreeDiskGib', 'Free disk warning floor (GiB)'],
+  ['minMemoryFreePct', 'macOS free memory floor (%)'],
+  ['maxSwapUsedGib', 'macOS swap limit (GiB)'],
+  ['maxConcurrentBrowser', 'Maximum browser sessions']
+] as const;
+const healthDraft = atom<Partial<Record<(typeof healthFields)[number][0], string>>>({});
 const fable = 'claude/claude-fable-5-2';
 const opus = 'claude/claude-opus-5-5';
 
@@ -91,6 +99,47 @@ function quotaRow(name: string, quota: Quota | undefined) {
   );
 }
 
+const healthReasons = {
+  host_low_disk: 'Low disk space',
+  host_low_memory: 'Low free memory',
+  host_high_swap: 'High swap usage'
+};
+
+function hostHealth({ health, healthReason, healthWarning, activeBrowser, maxConcurrentBrowser }: HostStatus) {
+  const swap = [
+    health?.swapUsedGib == null ? '' : health.swapUsedGib.toFixed(1) + ' GiB',
+    health?.swapUsedPct == null ? '' : health.swapUsedPct + '%'
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const browser =
+    activeBrowser == null ? '' : activeBrowser + (maxConcurrentBrowser == null ? '' : ' / ' + maxConcurrentBrowser);
+  const metrics = [
+    ['Free disk', health?.freeDiskGib == null ? '' : health.freeDiskGib + ' GiB'],
+    ['Free memory', health?.memoryFreePct == null ? '' : health.memoryFreePct + '%'],
+    ['Swap used', swap],
+    ['Browser slots', browser]
+  ];
+  return (
+    <Stack gap="xs">
+      {(healthReason || healthWarning) && (
+        <Row wrap>
+          {healthReason && <Badge tone="danger">{'Blocked · ' + healthReasons[healthReason]}</Badge>}
+          {healthWarning && <Badge tone="warning">Low disk space</Badge>}
+        </Row>
+      )}
+      {metrics.map(([label, value]) => (
+        <Row key={label} justify="between" wrap>
+          <Text size="sm">{label}</Text>
+          <Text size="sm" muted={!value}>
+            {value || 'Unavailable'}
+          </Text>
+        </Row>
+      ))}
+    </Stack>
+  );
+}
+
 function overview(data: PanelState) {
   const { hosts, refreshedAt } = data.snapshot;
   return (
@@ -122,12 +171,7 @@ function overview(data: PanelState) {
                   : 'Offline'}
               </Badge>
             </Row>
-            {(host.healthWarning === 'host_low_disk' || host.healthReason === 'host_low_disk') && (
-              <Text tone="warning" size="sm">
-                {host.healthReason === 'host_low_disk' ? 'Launches blocked by low disk space' : 'Low disk space'}
-                {host.health?.freeDiskGib != null && ` (${host.health.freeDiskGib} GiB free)`}
-              </Text>
-            )}
+            {hostHealth(host)}
             <Separator />
             {quotaRow('Claude', host.quotas.claude)}
             {quotaRow('Fable', host.quotas.fable)}
@@ -326,6 +370,52 @@ function hostRules({ policy, hosts }: PanelState) {
   );
 }
 
+function healthRules(policy: Policy) {
+  const draft = read(healthDraft);
+  const edits = healthFields.flatMap(([key]) => {
+    const value = draft[key]?.trim();
+    return value === undefined ? [] : [{ key, value }];
+  });
+  const valid = edits.every(({ key, value }) => {
+    if (key === 'maxSwapUsedGib' && value === '') return true;
+    if (key === 'maxConcurrentBrowser') return /^\d+$/.test(value);
+    return /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value);
+  });
+  return (
+    <Card title="Host health and browser limits">
+      <Stack gap="sm">
+        <Text size="sm" muted>
+          Defaults apply to all hosts unless overridden. Clear the macOS swap limit to disable it.
+        </Text>
+        {healthFields.map(([key, label]) => (
+          <Input
+            key={key}
+            label={label}
+            value={draft[key] ?? String(policy[key] ?? '')}
+            disabled={read(busy)}
+            onChange={(value) => set(healthDraft, { ...read(healthDraft), [key]: value })}
+          />
+        ))}
+        <Button
+          disabled={read(busy) || !edits.length || !valid}
+          onPress={() =>
+            perform(async () => {
+              const patch = Object.fromEntries(
+                edits.map(({ key, value }) => [key, value === '' ? null : Number(value)])
+              );
+              const result = await plugin.request('policy.update', patch);
+              set(healthDraft, {});
+              return result;
+            })
+          }
+        >
+          Save health limits
+        </Button>
+      </Stack>
+    </Card>
+  );
+}
+
 function policyTab(data: PanelState) {
   const { policy } = data;
   return (
@@ -341,6 +431,7 @@ function policyTab(data: PanelState) {
         onChange={(value) => change({ hookMode: value as Policy['hookMode'] })}
       />
       {modelRules(policy)}
+      {healthRules(policy)}
       {hostRules(data)}
       <Card title="Jev classification">
         <Stack gap="sm">

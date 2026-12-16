@@ -3,8 +3,8 @@ import * as panel from './panel';
 import * as main from './worker';
 import scenarios from './panel.check.ts';
 
-async function render() {
-  const worker = await mountWorker(main, { host: mockHost(scenarios.noApiKey) });
+async function render(scenario: keyof typeof scenarios = 'noApiKey') {
+  const worker = await mountWorker(main, { host: mockHost(scenarios[scenario]) });
   const host = mockHost({
     requests: {
       'state.get': () => worker.request('state.get'),
@@ -30,13 +30,16 @@ async function render() {
   };
 }
 
-test('refreshes quotas and shows recent decisions and measured savings', async () => {
-  const { view, close } = await render();
+test('refreshes quotas and host health and shows recent decisions and measured savings', async () => {
+  const { view, close } = await render('pairedHostOffload');
   try {
     await view.select({ label: 'Governor' }, 'overview');
     await view.press({ text: 'Refresh' });
     assert(view.find({ text: '2 / 4 active' }));
     assert(view.find({ text: '5h 71% · week 28%' }));
+    assert.equal(view.find({ text: 'Low disk space' })?.props.tone, 'warning');
+    assert.equal(view.find({ text: 'Blocked · Low disk space' })?.props.tone, 'danger');
+    for (const text of ['27 GiB', '34%', '5.5 GiB · 40%', '1 / 2', '8 GiB', '0%']) assert(view.find({ text }));
     await view.select({ label: 'Governor' }, 'decisions');
     assert(view.find({ text: 'codex/gpt-6-luna' }));
     await view.select({ label: 'Governor' }, 'savings');
@@ -65,6 +68,31 @@ test('edits hook settings, model rules and paired host slots', async () => {
     assert.equal(hosts['paired-host'].maxConcurrent, 3);
     await view.press({ text: 'Remove' });
     assert.deepEqual((await worker.request('state.get')).hosts, {});
+  } finally {
+    await close();
+  }
+});
+
+test('edits the default health and browser limits', async () => {
+  const { view, worker, close } = await render();
+  try {
+    await view.select({ label: 'Governor' }, 'policy');
+    assert.equal(view.valueOf({ label: 'Free disk block floor (GiB)' }), '10');
+    assert.equal(view.valueOf({ label: 'Free disk warning floor (GiB)' }), '35');
+    await view.type({ label: 'Maximum browser sessions' }, '1.5', { replace: true });
+    assert.equal(view.find({ text: 'Save health limits' })?.disabled, true);
+    await view.type({ label: 'Free disk block floor (GiB)' }, '12.5', { replace: true });
+    await view.type({ label: 'Free disk warning floor (GiB)' }, '40', { replace: true });
+    await view.type({ label: 'macOS free memory floor (%)' }, '20', { replace: true });
+    await view.type({ label: 'macOS swap limit (GiB)' }, '18', { replace: true });
+    await view.type({ label: 'Maximum browser sessions' }, '2', { replace: true });
+    await view.press({ text: 'Save health limits' });
+    const { policy } = await worker.request('state.get');
+    assert.equal(policy.minFreeDiskGib, 12.5);
+    assert.equal(policy.warnFreeDiskGib, 40);
+    assert.equal(policy.minMemoryFreePct, 20);
+    assert.equal(policy.maxSwapUsedGib, 18);
+    assert.equal(policy.maxConcurrentBrowser, 2);
   } finally {
     await close();
   }

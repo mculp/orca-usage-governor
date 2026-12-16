@@ -1,7 +1,7 @@
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker';
 import type { Config, Decision, PanelState, Policy, Savings, Snapshot } from './protocol';
 import { FABLE } from './core/catalog.mjs';
-import { normalizeConfig, readConfig, runtimePaths, saveConfig } from './core/config.mjs';
+import { HEALTH_LIMITS, normalizeConfig, readConfig, runtimePaths, saveConfig } from './core/config.mjs';
 import { installBridge } from './core/bridge.mjs';
 import { appendTelemetry } from './core/launcher.mjs';
 import { evaluateLaunchHook } from './core/launch-hook.mjs';
@@ -88,8 +88,9 @@ export default async function activate(orca: OrcaWorkerApi) {
       }, config.policy.pollIntervalSec * 1000);
   };
   const persist = async (next: Config, writeFile = true) => {
-    config = normalizeConfig(next) as Config;
-    if (!sample && writeFile) saveConfig(config);
+    const normalized = normalizeConfig(next) as Config;
+    if (!sample && writeFile) saveConfig(normalized);
+    config = normalized;
     await orca.storage.set('config', config);
     const current = await orca.settings.get();
     for (const [name, value] of Object.entries(settingsFor(config.policy))) {
@@ -216,7 +217,11 @@ export default async function activate(orca: OrcaWorkerApi) {
   subscriptions.push(orca.panels.handle('state.get', state));
   subscriptions.push(orca.panels.handle('state.refresh', refresh));
   subscriptions.push(
-    orca.panels.handle('policy.update', (patch) => persist({ ...config, policy: { ...config.policy, ...patch } }))
+    orca.panels.handle('policy.update', async (patch) => {
+      const result = await persist({ ...config, policy: { ...config.policy, ...patch } });
+      if (Object.keys(patch).some((key) => Object.hasOwn(HEALTH_LIMITS, key))) queueRefresh();
+      return result;
+    })
   );
   subscriptions.push(
     orca.panels.handle('host.upsert', async ({ name, host }) => {
