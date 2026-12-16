@@ -5,6 +5,7 @@ import { HEALTH_LIMITS, normalizeConfig, readConfig, runtimePaths, saveConfig } 
 import { installBridge } from './core/bridge.mjs';
 import { appendTelemetry } from './core/launcher.mjs';
 import { evaluateLaunchHook } from './core/launch-hook.mjs';
+import { handleHashes, workspaceRepoId } from './core/fleet.mjs';
 import { background, hasEnvironmentKey, openPanel } from './core/runtime.mjs';
 
 let stop: (() => void) | undefined;
@@ -184,7 +185,13 @@ export default async function activate(orca: OrcaWorkerApi) {
         setTimeout(() => {
           if (!sample) {
             try {
-              appendTelemetry(runtimePaths().logFile, { ...row, selected: decision.selected, launchExecuted: false });
+              appendTelemetry(runtimePaths().logFile, {
+                ...row,
+                origin: 'hook',
+                repoHash: handleHashes(workspaceRepoId(event.workspaceId))[0],
+                selected: decision.selected,
+                launchExecuted: false
+              });
             } catch {
               orca.log('Could not record launch decision');
             }

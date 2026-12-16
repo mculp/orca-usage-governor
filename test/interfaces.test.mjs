@@ -6,10 +6,12 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { rpc, callTool } from '../src/mcp/server.mjs';
 import { askWorker, installBridge } from '../src/core/bridge.mjs';
-import { fixture, legacyConfig, peer, rates } from './fixtures.mjs';
+import { fixture, legacyConfig, peer, rates, success } from './fixtures.mjs';
 import { defaultConfig, readConfig, saveConfig, writeAtomicState } from '../src/core/config.mjs';
 import { NEON, SOL } from '../src/core/catalog.mjs';
-import { status } from '../src/core/status.mjs';
+import { capacity, status } from '../src/core/status.mjs';
+import { hostRef } from '../src/core/privacy.mjs';
+import { runLauncher } from '../src/core/launcher.mjs';
 import { runSavingsReport } from '../src/core/savings.mjs';
 
 const bin = fileURLToPath(new URL('../bin/orca-governor.mjs', import.meta.url));
@@ -38,6 +40,8 @@ console.log(JSON.stringify({ ok: true, result }))
   // Subprocesses read the real machine, so switch the health floors off.
   data.config.policy.minFreeDiskGib = 0;
   data.config.policy.maxSwapUsedPct = 100;
+  data.config.policy.minMemoryFreePct = 0;
+  data.config.policy.maxSwapUsedGib = null;
   saveConfig(data.config, env);
   const run = (args, input) =>
     spawnSync(process.execPath, [bin, ...args], { cwd, env, input, encoding: 'utf8', timeout: 15000 });
@@ -234,6 +238,78 @@ test('status includes configured hosts, live quotas and allowlisted recent field
   assert.equal(report.decisions[0].action, 'launched');
   assert(!JSON.stringify(report).includes('private'));
   assert.deepEqual(report, await status(deps));
+});
+
+test('CLI and MCP resolve multiple configured repos and capacity reports sanitized launches', async (t) => {
+  const { deps, launches, config, logFile } = fixture(t);
+  const localIds = ['00000000-0000-4000-8000-000000000010', '00000000-0000-4000-8000-000000000011'];
+  const remoteIds = ['00000000-0000-4000-8000-000000000012', '00000000-0000-4000-8000-000000000013'];
+  config.hosts[peer].repos = { [localIds[0]]: 'id:' + remoteIds[0], ['id:' + localIds[1]]: remoteIds[1] };
+  config.policy.jevEnabled = false;
+  const row = { kind: 'git', setupState: 'ready', hostId: 'local' };
+  const local = localIds.map((repoId, i) => ({ ...row, repoId, displayName: 'local-' + i, path: '/path/to/repo-' + i }));
+  const remote = remoteIds.map((repoId, i) => ({ ...row, repoId, displayName: 'remote-' + i }));
+  const exec = deps.exec;
+  delete deps.resolveRemoteRepo;
+  deps.exec = (command, args, options) => {
+    if (args[0] !== 'project') return exec(command, args, options);
+    return success({ setups: args.includes('local') ? local : [...remote, { ...row, repoId: 'coincidental', displayName: 'local-0' }] });
+  };
+
+  const auto = await runLauncher([
+    '--launch', '--spec', 'Fixture spec', '--summary', 'Update parser', '--prefer-remote',
+    '--needs-browser', '--worktree', 'new-child', '--name', 'sample-one', '--repo', 'name:local-0'
+  ], deps);
+  assert.equal(auto.result.action, 'launched');
+  assert.equal(auto.result.autoOffloaded, true);
+  const pin = await callTool('governor_launch', {
+    launch: true, spec: 'Fixture spec', worktree: 'new-child', name: 'sample-two',
+    on: peer, repo: 'path:' + local[1].path
+  }, deps);
+  assert.equal(pin.action, 'launched');
+  assert.deepEqual(launches.map(({ args }) => args[args.indexOf('--repo') + 1]), remoteIds.map((id) => 'id:' + id));
+
+  const log = readFileSync(logFile, 'utf8');
+  assert(!log.includes(peer));
+  assert(!log.includes('/path/to/repo'));
+  assert(remoteIds.every((id) => !log.includes(id)));
+  for (const [index, decision] of log.trim().split('\n').map(JSON.parse).entries()) {
+    assert.equal(decision.action, 'launched');
+    assert.equal(decision.action, decision.finalAction);
+    assert.equal(decision.host, hostRef(peer));
+    assert.equal(decision.origin, index === 0 ? 'cli' : 'mcp');
+    assert.match(decision.repoRef, /^[a-f0-9]{64}$/);
+    assert.equal(decision.repoRef, decision.repoHash);
+    assert.equal(decision.model, decision.selected.id);
+    assert.equal(decision.reason, 'orca_worker_started');
+  }
+
+  const report = await capacity(deps);
+  assert.equal(report.activeLeases, 2);
+  assert.equal(report.recentOffloads.remote, 2);
+  assert.equal(report.recentOffloads.autoOffloaded, 1);
+  assert.equal(report.recentOffloads.local, 0);
+  assert.deepEqual(report.hosts[hostRef(peer)].browserSlots, { active: 1, limit: 1, remaining: 0 });
+  assert(!JSON.stringify(report).includes(peer));
+});
+
+test('health aliases the sanitized capacity CLI and counts legacy confirmed launches', (t) => {
+  const { run, env, logFile } = machine(t);
+  mkdirSync(env.ORCA_GOVERNOR_STATE_DIR);
+  const timestamp = new Date().toISOString();
+  writeFileSync(logFile, [
+    { finalAction: 'launched', timestamp, host: 'local', launchExecuted: true },
+    { action: 'launch_unconfirmed', timestamp, host: peer, launchExecuted: true }
+  ].map((row) => JSON.stringify(row) + '\n').join(''));
+  for (const command of ['capacity', 'health']) {
+    const { status, stdout } = run([command, '--dry-run']);
+    assert.equal(status, 0);
+    const report = JSON.parse(stdout);
+    assert.equal(report.recentOffloads.local, 1);
+    assert.equal(report.recentOffloads.remote, 0);
+    assert.equal(report.hosts[hostRef(peer)].health.status, 'unknown');
+    assert(!stdout.includes(peer));
+  }
 });
 
 test('MCP savings returns measured groups and reports missing evidence', async (t) => {

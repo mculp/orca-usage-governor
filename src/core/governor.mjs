@@ -41,7 +41,8 @@ import {
   recursionBlocked,
   safeDispatch,
   taskIdentity,
-  worktreeAgentHashes
+  worktreeAgentHashes,
+  workspaceRepoId
 } from './fleet.mjs';
 
 export * from './fleet.mjs';
@@ -201,6 +202,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
     unavailableHosts: [],
     dedupKey: identity.dedupKey,
     summaryHash: identity.summaryHash,
+    repoHash: handleHashes(request.repo?.replace(/^id:/, '') ?? workspaceRepoId(request.worktree))[0],
     tier: null,
     ...NO_JEV,
     activeRemoteCount: null,
@@ -266,6 +268,10 @@ export async function governWorkers(request = {}, dependencies = {}) {
   const chats = normalizeInventory(chatRead.value, 'worktrees');
   const { rows: workers } = inventory;
   const { rows: worktrees } = chats;
+  if (!base.repoHash && host === 'local' && (request.worktree ?? 'current') === 'current') {
+    const workspace = worktrees.find((row) => row.path === cwd && canonicalHost(row.host ?? row.hostId ?? 'local') === 'local');
+    base.repoHash = handleHashes(workspace?.repoId ?? workspaceRepoId(workspace?.worktreeId ?? workspace?.id))[0];
+  }
   const local = localTier(summary);
   const unavailableHosts = [...new Set([...inventory.unavailableHosts, ...chats.unavailableHosts].map(canonicalHost))];
   base.unavailableHosts = [
@@ -366,6 +372,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
   if (!repo && (newTree(request) || tryRemote)) {
     try {
       repo = await currentRepo();
+      base.repoHash ??= handleHashes(repo?.replace(/^id:/, ''))[0];
     } catch {
       /* Orca can still infer local placement. */
     }
@@ -378,10 +385,11 @@ export async function governWorkers(request = {}, dependencies = {}) {
       return null;
     }
   };
-  if (request.on && newTree(request)) {
+  if (request.on && (newTree(request) || (request.selectOnly && repo))) {
     repo = await remoteRepo(host);
     if (!repo || containsCredential(repo))
       return { leases, decision: blocked('invalid_placement', 'remote_repo_not_ready_on_target') };
+    base.repoHash = handleHashes(repo.replace(/^id:/, ''))[0];
   }
   const jev = override
     ? NO_JEV
@@ -461,6 +469,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
       ? 'remote_unavailable'
       : (capReason(autoHost) ?? (containsCredential(autoHost) ? 'remote_credentials_detected' : null));
     if (dependencies.dryRun) {
+      if (!fallback && !(await remoteRepo(autoHost))) fallback = 'remote_unavailable';
       if (fallback) base.autoOffloadSkippedReason = fallback;
       else base.autoOffloadCandidateHost = autoHost;
     } else {
@@ -473,7 +482,11 @@ export async function governWorkers(request = {}, dependencies = {}) {
         const unhealthy = await healthOn(autoHost);
         const fields = select(autoHost, rates);
         if (!unhealthy && fields.assignments.length) {
-          Object.assign(base, { autoOffloaded: true, activeRemoteCount: countOnHost(autoHost) });
+          Object.assign(base, {
+            autoOffloaded: true,
+            activeRemoteCount: countOnHost(autoHost),
+            repoHash: handleHashes(targetRepo.replace(/^id:/, ''))[0]
+          });
           return allowed(autoHost, targetRepo, fields);
         }
         fallback = unhealthy ?? (rates ? 'remote_provider_unavailable' : 'remote_quota_unavailable');

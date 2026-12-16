@@ -1,4 +1,11 @@
-import { record } from './config.mjs';
+import { createHash } from 'node:crypto';
+import { record, safeHost } from './config.mjs';
+
+export function hostRef(host) {
+  if (!safeHost(host)) return null;
+  if (host === 'local') return host;
+  return 'remote-' + createHash('sha256').update(host).digest('hex');
+}
 
 const isCredentialVariable = (name) =>
   /(?:^|_)(?:API_?KEY|ACCESS_KEY|PRIVATE_KEY|TOKEN|PASSWORD|SECRET|CREDENTIALS?|PAIRING_CODE|REMOTE_PAIRING)(?:_|$)/i.test(

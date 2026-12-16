@@ -38,6 +38,7 @@ export type HostStatus = {
   maxConcurrent: number | null;
   available: boolean;
   activeBrowser?: number;
+  activeLeases?: number;
   maxConcurrentBrowser?: number;
   healthReason?: 'host_low_disk' | 'host_low_memory' | 'host_high_swap' | null;
   healthWarning?: 'host_low_disk' | null;
@@ -66,6 +67,8 @@ export type Snapshot = {
   hosts: Record<string, HostStatus>;
   decisions: Decision[];
   modelCounts: Record<string, number>;
+  activeLeases?: number;
+  recentOffloads?: { local: number; remote: number; autoOffloaded: number };
 };
 export type PanelState = {
   snapshot: Snapshot;

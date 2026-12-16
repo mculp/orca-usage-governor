@@ -141,7 +141,7 @@ function hostHealth({ health, healthReason, healthWarning, activeBrowser, maxCon
 }
 
 function overview(data: PanelState) {
-  const { hosts, refreshedAt } = data.snapshot;
+  const { hosts, refreshedAt, activeLeases, recentOffloads } = data.snapshot;
   return (
     <Stack gap="md">
       <Row justify="between" wrap>
@@ -153,6 +153,11 @@ function overview(data: PanelState) {
           Refresh
         </Button>
       </Row>
+      {activeLeases !== undefined && recentOffloads && (
+        <Text muted size="sm">
+          {activeLeases} active leases · Recent launches: {recentOffloads.local} local, {recentOffloads.remote} remote
+        </Text>
+      )}
       {!Object.keys(hosts).length && <Spinner label="Reading quotas" />}
       {Object.entries(hosts).map(([name, host]) => (
         <Card key={name}>

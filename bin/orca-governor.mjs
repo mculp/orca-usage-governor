@@ -4,7 +4,7 @@ import { runAgentLauncher, runLauncher } from '../src/core/launcher.mjs';
 import { runAutomationGovernor } from '../src/core/automation.mjs';
 import { runSavingsReport } from '../src/core/savings.mjs';
 import { readConfig } from '../src/core/config.mjs';
-import { status } from '../src/core/status.mjs';
+import { capacity, status } from '../src/core/status.mjs';
 import { select, startMcp } from '../src/mcp/server.mjs';
 
 const help = `Usage: orca-governor COMMAND [options]
@@ -17,6 +17,7 @@ const help = `Usage: orca-governor COMMAND [options]
   job      --job NAME [--automation-id ID] [--precheck | --manual --launch]
   savings  [--repo ID] [--host HOST] [--since ISO] [--until ISO] [--json]
   status   Show live quotas, fleet slots, policy and recent decisions
+  capacity [--dry-run]   Show sanitized fleet capacity and health (alias: health)
   config   Show validated configuration, including allowed override efforts
   mcp      Serve JSON-RPC on stdin and stdout
 
@@ -61,12 +62,14 @@ async function main([command, ...args]) {
     await startMcp(deps);
     return 0;
   }
-  if (['config', 'status'].includes(command)) {
+  if (['config', 'status', 'capacity', 'health'].includes(command)) {
     const { values } = parseArgs({
       args: argv,
       options: { json: { type: 'boolean' }, 'dry-run': { type: 'boolean' } }
     });
-    print(command === 'config' ? readConfig(env) : await status({ env, dryRun: values['dry-run'] }));
+    const options = { env, dryRun: values['dry-run'] };
+    if (command === 'config') print(readConfig(env));
+    else print(await (command === 'status' ? status(options) : capacity(options)));
     return 0;
   }
   if (command === 'select') {

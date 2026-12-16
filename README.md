@@ -66,7 +66,10 @@ Edit **Policy** or `~/.config/orca-governor/config.json`. The worker synchronize
     "paired-host": {
       "maxConcurrent": 3,
       "autoOffload": true,
-      "repos": { "00000000-0000-4000-8000-000000000001": "00000000-0000-4000-8000-000000000002" },
+      "repos": {
+        "00000000-0000-4000-8000-000000000001": "00000000-0000-4000-8000-000000000002",
+        "00000000-0000-4000-8000-000000000004": "00000000-0000-4000-8000-000000000005"
+      },
       "retiredRepoIds": []
     }
   },
@@ -84,7 +87,7 @@ Edit **Policy** or `~/.config/orca-governor/config.json`. The worker synchronize
 }
 ```
 
-Pair the host in Orca first. It needs a ready Git setup, Node.js, Orca CLI and a usable subscription. Without a mapping, the governor looks for a unique matching project name or display name and excludes retired IDs. Live checks can open a temporary quota probe terminal on the paired host and close it after use.
+Pair the host in Orca first. It needs a ready Git setup, Node.js, Orca CLI and a usable subscription. Add one local-to-remote ID pair per repo under `hosts.<name>.repos`. A repo selected by its local ID, registered name or registered path uses that mapping for automatic offload and explicit `--on` placement. Without a mapping, the governor looks for a unique matching project name or display name and excludes retired IDs. Live checks can open a temporary quota probe terminal on the paired host and close it after use.
 
 For new worktrees, `--needs-browser`, `--prefer-remote` or reaching the local threshold can trigger offload. Routine GPT work needs a matching Codex subscription on the remote host unless you explicitly prefer remote execution. Offline, full or incompatible hosts fall back to local evaluation. Use `--no-auto-offload` to opt out or `--on paired-host` to require a specific configured host. A pinned host may show unavailable quota during a dry run.
 
@@ -111,6 +114,8 @@ Set defaults under `policy` and override them under `hosts.<name>`, including `h
 Free disk is measured on the file system holding your home directory. Paired hosts report health with their quota probe during live checks. Each guard acts on its available readings. Auto-offload skips an unhealthy or browser-full paired host and records the reason. If the local machine is unhealthy, eligible new-worktree launches try the paired host, and launches that would stay local are refused with `health_blocked`.
 
 The browser cap counts governed leases, so it sees only launches that passed `--needs-browser` and share the same state directory.
+
+Run `bin/orca-governor.mjs capacity` or `bin/orca-governor.mjs health` for JSON with active leases, worker and browser slots, and disk, swap and memory measurements. Remote hosts appear under hashed references. `--dry-run` skips the paired-host probe. The recent counts cover confirmed launches across the last 40 decision rows in the log tail and show automatic offloads as a subset of remote launches.
 
 A paired Codex host signed in with an API key is treated as metered and never used for offload. A host signed in with ChatGPT stays eligible even if `OPENAI_API_KEY` is set there; `CODEX_API_KEY` always counts as metered.
 
@@ -143,6 +148,7 @@ Activation atomically refreshes `~/.orca/usage-governor/mcp-entry.mjs` for the c
 - With Jev enabled and a key available, only a sanitized summary and routing hints (up to 480 characters) go to OpenRouter's `/api/alpha/decisions` endpoint with `typesafe/jev-1.14`. Keep summaries non-sensitive and distinct from specs and prompts. Unsafe responses, including unverified or nonzero upstream completion cost, block routing. Classification itself can incur a charge. Missing credentials, offline service, timeouts or confidence below 0.4 use local rules. Set `policy.jevEnabled` to `false` for local classification only.
 - Remote specs and prompts are scanned locally for credentials. Remote worker specs travel through stdin. Orca takes ad hoc agent and automation prompts through `--prompt`, which may be visible in local process listings. Keep secrets out of these inputs.
 - The governor creates private directories and files (0700 and 0600). Leases, scheduled runs, sanitized decision metadata and optional prospective metrics live under `~/.cache/orca-governor/`. Use `ORCA_GOVERNOR_CONFIG` or `--config` for another config file and `ORCA_GOVERNOR_STATE_DIR` or `--state-dir` for another state directory. Launchers must share state to coordinate reservations.
+- Decision rows include `action`, `host`, `origin`, `repoRef`, `model` and `reason` alongside `finalAction`, `repoHash` and `selected`. Remote host references and repo references are hashes. A missing repo or model is recorded as `null`.
 - **Savings** measures governed production coverage, completed work, Jev calls, latency and cost. Run `bin/orca-governor.mjs savings --json` for the full report. It joins `decisions.jsonl` with read-only Orca SQLite history and local Claude and Codex logs. Filter with `--repo`, `--host`, `--since`, `--until` and `--cutover-at`. Missing observations remain gaps. Optional price estimates are not evidence of avoided spend. See `savings --help` for database locations and pricing inputs.
 
 ## Development

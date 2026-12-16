@@ -5,7 +5,7 @@ import { basename, dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { record, safeHost, writeAtomicState } from './config.mjs';
 import { FABLE, canonicalModel, MODEL_POLICY } from './catalog.mjs';
-import { probeCodexAuth, probeHealth, readLocalHealth } from './health.mjs';
+import { probeCodexAuth, probeHealth, probeMemory, readLocalHealth } from './health.mjs';
 import { withoutCredentials } from './privacy.mjs';
 
 export const DEFAULT_LEASE_TTL_MS = 15 * 60_000;
@@ -54,6 +54,11 @@ export function handleHashes(handle) {
   const session = orcaSessionId(handle);
   if (!/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(session)) return [sha256(handle)];
   return [`orca_session_id:${session}`, session, `structured-agent-session-${session}`].map(sha256);
+}
+
+export function workspaceRepoId(worktreeId) {
+  const boundary = typeof worktreeId === 'string' ? worktreeId.indexOf('::') : -1;
+  return boundary > 0 ? worktreeId.slice(0, boundary).replace(/^id:/, '') : undefined;
 }
 
 const normal = (value) =>
@@ -342,7 +347,7 @@ export function runOrca(
 }
 
 // This function is serialized and runs on the paired host. Keep its output to quota and health fields.
-function quotaProbe(health, codexAuth) {
+function quotaProbe(health, codexAuth, memory) {
   const { execFileSync } = require('node:child_process');
   const env = { ...process.env, ORCA_STRUCTURED_SESSION: '1' };
   for (const key of [
@@ -426,15 +431,21 @@ function quotaProbe(health, codexAuth) {
           : undefined
       };
     }
-    const fs = require('node:fs');
-    result.health = health(fs, require('node:child_process'), process.platform, require('node:os').homedir());
   } catch {
     /* No raw account output or subprocess errors leave the host. */
   }
+  const os = require('node:os');
+  result = {
+    ...result,
+    health: {
+      ...health(require('node:fs'), require('node:child_process'), process.platform, os.homedir()),
+      ...memory(os)
+    }
+  };
   console.log('GOV_QUOTA_' + 'BEGIN\n' + JSON.stringify(result) + '\nGOV_QUOTA_' + 'END');
 }
 
-const probeSource = `(${quotaProbe})(${probeHealth}, ${probeCodexAuth})`;
+const probeSource = `(${quotaProbe})(${probeHealth}, ${probeCodexAuth}, ${probeMemory})`;
 const probeCommand = "node -e '" + probeSource.replace(/\n\s*/g, ' ').replaceAll("'", "'\\''") + "'";
 
 async function readRemoteQuotas(host, readSetups, readJson, timeoutMs, pollMs, healthByHost) {
@@ -491,6 +502,7 @@ async function readRemoteQuotas(host, readSetups, readJson, timeoutMs, pollMs, h
         if (begin === -1) throw new Error('Missing quota probe start marker');
         const snapshot = JSON.parse(terminal.tail.slice(begin + 1, end).join(''));
         const { health, ...rates } = record(snapshot) ? snapshot : {};
+        if (record(health)) healthByHost.set(host, health);
         if (
           !Object.keys(rates).length ||
           !Object.entries(rates).every(
@@ -499,7 +511,6 @@ async function readRemoteQuotas(host, readSetups, readJson, timeoutMs, pollMs, h
         ) {
           throw new Error('Invalid remote quota snapshot');
         }
-        if (record(health)) healthByHost.set(host, health);
         return rates;
       }
       if (terminal.status === 'exited') break;
@@ -554,17 +565,15 @@ const readyGit = (row) =>
   row.hostId === 'local' &&
   typeof row.repoId === 'string' &&
   row.repoId;
+const repoKey = (selector) => {
+  const id = selector.replace(/^id:/, '');
+  return /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id) ? id.toLowerCase() : id;
+};
 const matchesRepo = (row, selector) =>
-  !!selector &&
-  [
-    row.repoId,
-    'id:' + row.repoId,
-    row.displayName,
-    row.name,
-    row.path,
-    ...[row.name, row.displayName].filter(Boolean).map((name) => 'name:' + name),
-    'path:' + row.path
-  ].includes(selector);
+  Boolean(selector) &&
+  (repoKey(row.repoId) === repoKey(selector) ||
+    [row.name, row.displayName].some((name) => name && (selector === name || selector === 'name:' + name)) ||
+    Boolean(row.path && (selector === row.path || selector === 'path:' + row.path)));
 const uniqueRepo = (rows) => (rows.length === 1 ? 'id:' + rows[0].repoId : null);
 const exactRepo = (rows, selector) => uniqueRepo(rows.filter((row) => matchesRepo(row, selector)));
 
@@ -626,7 +635,10 @@ export function createOrcaReaders(options = {}) {
       const retired = options.config?.hosts?.[host]?.retiredRepoIds ?? [];
       setupsByHost.set(
         host,
-        setups.filter((row) => row && !retired.some((id) => id.replace(/^id:/, '') === row.repoId))
+        setups.filter((row) => {
+          const id = typeof row?.repoId === 'string' ? repoKey(row.repoId) : null;
+          return row && !retired.some((item) => repoKey(item) === id);
+        })
       );
     }
     return setupsByHost.get(host);
@@ -654,16 +666,28 @@ export function createOrcaReaders(options = {}) {
       return row?.repoId ? 'id:' + row.repoId : undefined;
     },
     resolveRemoteRepo(selector, host) {
+      if (!selector) return null;
       const target = readSetups(host).filter(readyGit);
-      const mapping = options.config?.hosts?.[host]?.repos ?? {};
-      const id = selector?.replace(/^id:/, '');
-      const mapped = mapping[id] ?? mapping['id:' + id];
-      if (mapped) return exactRepo(target, mapped);
-      if (selector && exactRepo(target, selector)) return exactRepo(target, selector);
-      const local = readSetups('local')
-        .filter(readyGit)
-        .filter((row) => matchesRepo(row, selector));
-      if (local.length !== 1) return null;
+      const mapping = Object.entries(options.config?.hosts?.[host]?.repos ?? {});
+      const targetsFor = (id) =>
+        [...new Set(mapping.filter(([from]) => repoKey(from) === repoKey(id)).map(([, to]) => repoKey(to)))];
+      const mappedRepo = (ids) =>
+        ids.length === 1 ? uniqueRepo(target.filter((row) => repoKey(row.repoId) === ids[0])) : null;
+      const direct = targetsFor(selector);
+      if (direct.length) return mappedRepo(direct);
+      let local;
+      try {
+        local = readSetups('local').filter(readyGit).filter((row) => matchesRepo(row, selector));
+      } catch {
+        return exactRepo(target, selector);
+      }
+      if (local.length > 1) return null;
+      if (local.length === 1) {
+        const mapped = targetsFor(local[0].repoId);
+        if (mapped.length) return mappedRepo(mapped);
+      }
+      const exact = exactRepo(target, selector);
+      if (exact || !local.length) return exact;
       const names = [local[0].displayName, local[0].name].filter(Boolean);
       return uniqueRepo(target.filter((row) => names.includes(row.displayName) || names.includes(row.name)));
     },

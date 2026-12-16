@@ -110,7 +110,7 @@ function parseAutomationArgs(argv, env, config) {
     autoStateFile,
     logFile,
     formatter,
-    provenance: callerProvenance(values, env),
+    provenance: callerProvenance({ ...values, origin: values.origin ?? 'automation' }, env),
     from: values.from,
     scheduledMinute:
       integer(values['scheduled-hour'], registry.scheduleHour ?? 0, 23) * 60 +
@@ -339,6 +339,7 @@ export async function runAutomationGovernor(argv = process.argv.slice(2), depend
     date,
     timestamp: new Date(now()).toISOString(),
     host: 'local',
+    ...(repo ? { repoHash: handleHashes(repo.replace(/^id:/, ''))[0] } : {}),
     mode,
     trigger: manual ? 'manual' : undefined,
     ...provenance,

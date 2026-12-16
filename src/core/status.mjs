@@ -11,10 +11,12 @@ import {
   readGovernorState
 } from './fleet.mjs';
 import { healthReason, hostLimits } from './health.mjs';
-import { hasCredential } from './privacy.mjs';
+import { hasCredential, hostRef } from './privacy.mjs';
 import { evaluateQuotas } from './quotas.mjs';
 
-function recent(file, env) {
+const recentDecisionLimit = 40;
+
+function recent(file) {
   let fd;
   try {
     fd = openSync(file, 'r');
@@ -25,7 +27,7 @@ function recent(file, env) {
       .toString()
       .trim()
       .split('\n')
-      .slice(-40)
+      .slice(-recentDecisionLimit)
       .reverse()
       .flatMap((line) => {
         let row;
@@ -35,22 +37,7 @@ function recent(file, env) {
           return [];
         }
         if (!row || !Number.isFinite(Date.parse(row.timestamp))) return [];
-        const word = (value) =>
-          typeof value === 'string' && /^[a-z_0-9-]{1,80}$/i.test(value) && !hasCredential(value, env) ? value : null;
-        const model = row.selected?.id;
-        return [
-          {
-            timestamp: new Date(row.timestamp).toISOString(),
-            mode: word(row.mode),
-            tier: word(row.tier),
-            host: safeHost(row.host) && !hasCredential(row.host, env) ? row.host : null,
-            action: word(row.finalAction),
-            reason: word(row.reason),
-            model: Object.hasOwn(MODEL_POLICY, model) ? model : null,
-            jevLatencyMs: Number.isFinite(row.jevLatencyMs) ? row.jevLatencyMs : null,
-            jevCostUsd: row.jevCalled && Number.isFinite(row.jevCostUsd) ? row.jevCostUsd : null
-          }
-        ];
+        return [row];
       });
   } catch {
     return [];
@@ -59,7 +46,43 @@ function recent(file, env) {
   }
 }
 
-export async function status(dependencies = {}) {
+function displayedDecisions(rows, env) {
+  const word = (value) =>
+    typeof value === 'string' && /^[a-z_0-9-]{1,80}$/i.test(value) && !hasCredential(value, env) ? value : null;
+  return rows.map((row) => {
+    const model = row.model ?? row.selected?.id;
+    return {
+      timestamp: new Date(row.timestamp).toISOString(),
+      mode: word(row.mode),
+      tier: word(row.tier),
+      host: safeHost(row.host) && !hasCredential(row.host, env) ? row.host : null,
+      action: word(row.action ?? row.finalAction),
+      reason: word(row.reason),
+      model: Object.hasOwn(MODEL_POLICY, model) ? model : null,
+      jevLatencyMs: Number.isFinite(row.jevLatencyMs) ? row.jevLatencyMs : null,
+      jevCostUsd: row.jevCalled && Number.isFinite(row.jevCostUsd) ? row.jevCostUsd : null
+    };
+  });
+}
+
+function offloadCounts(rows) {
+  const counts = { decisionLimit: recentDecisionLimit, decisionsRead: rows.length, local: 0, remote: 0, autoOffloaded: 0 };
+  for (const row of rows) {
+    if (
+      (row.action ?? row.finalAction) !== 'launched' ||
+      row.launchExecuted !== true ||
+      ['dry-run', 'manual-dry-run'].includes(row.mode)
+    ) continue;
+    if (row.host === 'local') counts.local++;
+    else if (safeHost(row.host)) {
+      counts.remote++;
+      if (row.autoOffloaded === true) counts.autoOffloaded++;
+    }
+  }
+  return counts;
+}
+
+async function fleetSnapshot(dependencies, includeQuotas) {
   const { env = process.env, now = Date.now } = dependencies;
   const config = dependencies.config ? normalizeConfig(dependencies.config) : readConfig(env);
   const { stateFile, logFile } = runtimePaths({}, env);
@@ -81,7 +104,7 @@ export async function status(dependencies = {}) {
     const available =
       !missing.includes(canonicalHost(name)) && (name === 'local' || !missing.includes('paired-environments'));
     let rates;
-    if (available || name === 'local') {
+    if (name === 'local' ? includeQuotas : available && !dependencies.dryRun) {
       try {
         rates = await readQuotas(name);
       } catch {
@@ -102,6 +125,7 @@ export async function status(dependencies = {}) {
       reason !== 'host_low_disk' && Number.isFinite(health?.freeDiskGib) && health.freeDiskGib < limits.warnFreeDiskGib;
     hosts[name] = {
       active: activeHostCount(name, workers.rows, chats.rows, leases, canonicalHost),
+      activeLeases: leases.filter((lease) => canonicalHost(lease.host ?? 'local') === canonicalHost(name)).length,
       maxConcurrent: host?.maxConcurrent ?? null,
       activeBrowser: activeBrowserCount(name, leases, canonicalHost),
       ...limits,
@@ -110,9 +134,15 @@ export async function status(dependencies = {}) {
       healthWarning: diskWarning ? 'host_low_disk' : null,
       available,
       autoOffload: host?.autoOffload ?? false,
-      quotas: evaluateQuotas(rates ?? {}, now())
+      ...(includeQuotas ? { quotas: evaluateQuotas(rates ?? {}, now()) } : {})
     };
   }
+  return { config, hosts, workers, chats, leases, canonicalHost, rows: recent(logFile), refreshedAt: now() };
+}
+
+export async function status(dependencies = {}) {
+  const { config, hosts, workers, chats, leases, canonicalHost, rows, refreshedAt } =
+    await fleetSnapshot(dependencies, true);
   const {
     modelRedirects,
     pausedModels,
@@ -124,8 +154,10 @@ export async function status(dependencies = {}) {
     localOffloadThreshold
   } = config.policy;
   return {
-    refreshedAt: now(),
+    refreshedAt,
     hosts,
+    activeLeases: leases.length,
+    recentOffloads: offloadCounts(rows),
     modelCounts: modelCounts(workers.rows, chats.rows, leases, canonicalHost),
     policy: {
       hookMode,
@@ -139,7 +171,53 @@ export async function status(dependencies = {}) {
         Object.entries(modelRedirects).map(([id, { target, effort }]) => [id, effort ? { target, effort } : { target }])
       )
     },
-    decisions: recent(logFile, env)
+    decisions: displayedDecisions(rows, dependencies.env ?? process.env)
+  };
+}
+
+export async function capacity(dependencies = {}) {
+  const { hosts, leases, rows, refreshedAt } = await fleetSnapshot(dependencies, false);
+  const slots = (active, limit, available) => ({
+    active,
+    limit,
+    remaining: available && limit !== null ? Math.max(0, limit - active) : null
+  });
+  const measurement = (value, max = Infinity) =>
+    Number.isFinite(value) && value >= 0 && value <= max ? value : null;
+  const capacityHosts = Object.entries(hosts).map(([name, host]) => {
+    const freeDiskGib = measurement(host.health?.freeDiskGib);
+    const swapUsedPct = measurement(host.health?.swapUsedPct, 100);
+    const swapUsedGib = measurement(host.health?.swapUsedGib);
+    const memoryFreePct = measurement(host.health?.memoryFreePct, 100);
+    const totalMemoryGib = measurement(host.health?.totalMemoryGib);
+    const freeMemoryGib = measurement(host.health?.freeMemoryGib, totalMemoryGib ?? Infinity);
+    const guardReadings = host.health?.platform === 'darwin'
+      ? memoryFreePct !== null && (host.maxSwapUsedGib === null || swapUsedGib !== null)
+      : swapUsedPct !== null;
+    const known = host.available && freeDiskGib !== null && guardReadings;
+    const healthStatus = host.healthReason ? 'unhealthy' : host.healthWarning ? 'warning' : known ? 'healthy' : 'unknown';
+    return [hostRef(name), {
+      available: host.available,
+      workerSlots: slots(host.active, host.maxConcurrent, host.available),
+      browserSlots: slots(host.activeBrowser, host.maxConcurrentBrowser, host.available),
+      activeLeases: host.activeLeases,
+      health: {
+        status: healthStatus,
+        reason: host.healthReason ?? host.healthWarning,
+        freeDiskGib,
+        swapUsedPct,
+        swapUsedGib,
+        memoryFreePct,
+        freeMemoryGib,
+        totalMemoryGib
+      }
+    }];
+  });
+  return {
+    refreshedAt,
+    hosts: Object.fromEntries(capacityHosts),
+    activeLeases: leases.length,
+    recentOffloads: offloadCounts(rows)
   };
 }
 

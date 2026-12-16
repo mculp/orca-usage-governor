@@ -87,7 +87,12 @@ export async function select(argv, dependencies = {}) {
   const { decision } = await governWorkers(request, { ...dependencies, dryRun: values['dry-run'] === true });
   const { logFile } = runtimePaths({ logFile: values['log-file'] }, dependencies.env);
   try {
-    appendTelemetry(logFile, { ...decision, mode: values['dry-run'] ? 'dry-run' : 'select', launchExecuted: false });
+    appendTelemetry(logFile, {
+      ...decision,
+      origin: dependencies.origin ?? 'cli',
+      mode: values['dry-run'] ? 'dry-run' : 'select',
+      launchExecuted: false
+    });
   } catch {
     decision.telemetryWritten = false;
   }
@@ -103,7 +108,7 @@ export async function callTool(name, input = {}, dependencies = {}) {
     const { result } = await runSavingsReport([...toFlags(input), '--json'], dependencies);
     return savingsSummary(result);
   }
-  if (name === 'governor_select') return select(toFlags(input), dependencies);
+  if (name === 'governor_select') return select(toFlags(input), { ...dependencies, origin: 'mcp' });
   const { kind = 'worker', launch = false, dryRun = !launch, ...args } = input;
   if ((kind === 'retry') !== Boolean(args.retryOf)) throw new Error();
   const run = kind === 'agent' ? runAgentLauncher : runLauncher;

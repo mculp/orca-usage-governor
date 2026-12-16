@@ -16,6 +16,7 @@ import {
   governWorkers,
   handleHashes,
   hasCredential,
+  hostRef,
   InvalidPlacement,
   localCredentials,
   parseGovernorArgs,
@@ -30,6 +31,7 @@ import {
   withStateLock,
   writeGovernorState
 } from './governor.mjs';
+import { MODEL_POLICY } from './catalog.mjs';
 
 const ORCA_FLAGS = [
   'task',
@@ -197,7 +199,17 @@ const telemetryFields = [
 
 export function appendTelemetry(file, result) {
   const row = Object.fromEntries(telemetryFields.map((field) => [field, result[field]]));
-  row.finalAction = result.action;
+  if (typeof result.action !== 'string' || !/^[a-z][a-z_]*$/.test(result.action)) {
+    throw new Error('Expected a governor action');
+  }
+  row.action = row.finalAction = result.action;
+  row.reason = result.reason ?? result.action;
+  row.host = hostRef(result.host);
+  row.autoOffloadCandidateHost = hostRef(result.autoOffloadCandidateHost) ?? undefined;
+  row.unavailableHosts = result.unavailableHosts?.map(hostRef).filter(Boolean);
+  row.origin = result.origin === 'hook' || ORIGINS.includes(result.origin) ? result.origin : 'cli';
+  row.repoRef = row.repoHash = /^[a-f0-9]{64}$/.test(result.repoHash) ? result.repoHash : null;
+  row.model = Object.hasOwn(MODEL_POLICY, result.selected?.id) ? result.selected.id : null;
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW, 0o600);
   try {
@@ -369,7 +381,7 @@ async function runGovernedLaunch(request, values, dependencies) {
   if (!Number.isSafeInteger(ttl) || ttl <= 0 || !Number.isSafeInteger(now() + ttl))
     throw new Error('Invalid lease TTL');
   const mode = values['dry-run'] ? 'dry-run' : 'launch';
-  const provenance = callerProvenance(values, env);
+  const provenance = callerProvenance({ ...values, origin: values.origin ?? 'cli' }, env);
   const containsCredential = (value) => hasCredential(value, env);
   if (containsCredential(request.retryOfDispatchId)) throw new Error('Invalid --retry-of dispatch ID');
   const isAgent = request.agentLaunch;
@@ -416,7 +428,6 @@ async function runGovernedLaunch(request, values, dependencies) {
     mode,
     trigger: dependencies.trigger === 'manual' ? 'manual' : undefined,
     ...provenance,
-    repoHash: handleHashes(values.repo?.replace(/^id:/, ''))[0],
     retryOfDispatchId: request.retryOfDispatchId,
     launchExecuted: false,
     dispatchId: null
@@ -468,7 +479,7 @@ async function runGovernedLaunch(request, values, dependencies) {
           const resolved = {
             ...decision,
             ...initial,
-            repoHash: handleHashes(repo?.replace(/^id:/, ''))[0] ?? initial.repoHash
+            repoHash: handleHashes(repo?.replace(/^id:/, ''))[0] ?? decision.repoHash
           };
           if (!decision.launchAllowed) {
             if (leases) writeGovernorState(stateFile, leases);

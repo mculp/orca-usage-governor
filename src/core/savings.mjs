@@ -17,6 +17,7 @@ import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import {
   handleHashes,
+  hostRef,
   localCredentials,
   redactSecrets,
   runOrca,
@@ -1125,6 +1126,10 @@ export function buildSavingsReport({
   repo,
   host
 } = {}) {
+  const hostNames = new Map(
+    Object.keys(config.hosts ?? {}).concat(host ?? []).map((name) => [hostRef(name), name]).filter(([ref]) => ref)
+  );
+  decisions = decisions.map((row) => (hostNames.has(row.host) ? { ...row, host: hostNames.get(row.host) } : row));
   ({ dispatches, decisions } = filterHistory(dispatches, decisions, config, repo, host, credentials));
   const generated = time(generatedAt);
   const start = since == null ? -Infinity : time(since);

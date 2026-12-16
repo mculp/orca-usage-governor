@@ -1,8 +1,8 @@
 import * as childProcess from 'node:child_process';
 import * as fs from 'node:fs';
-import { homedir } from 'node:os';
+import * as os from 'node:os';
 
-// The two probe functions are serialized into the paired-host probe. They take
+// The probe functions are serialized into the paired-host probe. They take
 // their modules as arguments and cannot hold comments or refer to module scope.
 export function probeHealth(fs, childProcess, platform, path) {
   const health = { platform, freeDiskGib: null, swapUsedPct: null, swapUsedGib: null, memoryFreePct: null };
@@ -65,7 +65,17 @@ export function probeCodexAuth(childProcess, account, env) {
   return null;
 }
 
-export const readLocalHealth = () => probeHealth(fs, childProcess, process.platform, homedir());
+export function probeMemory(os) {
+  return {
+    freeMemoryGib: Math.round((os.freemem() / 1024 ** 3) * 10) / 10,
+    totalMemoryGib: Math.round((os.totalmem() / 1024 ** 3) * 10) / 10
+  };
+}
+
+export const readLocalHealth = () => ({
+  ...probeHealth(fs, childProcess, process.platform, os.homedir()),
+  ...probeMemory(os)
+});
 
 export function hostLimits({ hosts, policy }, name) {
   const host = hosts[name];
