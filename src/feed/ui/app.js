@@ -637,13 +637,18 @@
     const summary = sum.text
       ? h('p', { class: 'p-summary', text: sum.text })
       : h('p', { class: 'p-summary is-empty', text: 'No recent changes summarized yet.' });
+    const codexSummary = sum.mode === 'codex' || sum.mode === 'llm';
+    const staleSummary = codexSummary && sum.stale === true;
+    const summaryStatus = staleSummary ? 'Last good summary' : codexSummary ? 'Summary · Codex' : 'Summary';
     const meta = h('div', { class: 'p-meta' },
       has(sum.commitCount) ? h('span', { text: `${fmtInt(sum.commitCount)} commits` }) : null,
       has(sum.filesChanged) ? h('span', { text: `${fmtInt(sum.filesChanged)} files` }) : null,
       has(sum.insertions) || has(sum.deletions)
         ? h('span', null, h('span', { class: 'add', text: `+${fmtInt(sum.insertions)}` }), ' ', h('span', { class: 'del', text: `−${fmtInt(sum.deletions)}` }))
         : null,
-      sum.updatedAt ? h('span', { class: 'mode', dataset: { tip: `Summary mode: ${sum.mode || 'unknown'}` }, text: `${sum.mode === 'llm' ? 'AI summary' : 'Summary'} · ${rel(sum.updatedAt)}` }) : null);
+      sum.updatedAt ? h('span', { class: 'mode', dataset: { tip: fullDate(sum.updatedAt) } },
+        `${summaryStatus} · `, h('time', { datetime: sum.updatedAt, dataset: { ts: sum.updatedAt }, text: rel(sum.updatedAt) }),
+        staleSummary ? ' (stale)' : null) : null);
 
     const mixList = harnessMix(p.harnessMix);
     const mixTotal = mixList.reduce((n, e) => n + e.count, 0);
@@ -840,7 +845,7 @@
     const k = classKey(c);
     let head, text, quiet = false;
     if (isHarnessKey(k)) {
-      head = 'Why this model & harness';
+      head = p.overrideUsed ? 'Model override · governor did not choose' : 'Why this model & harness';
       text = p.reasonText || 'The governor recorded a decision for this commit, but no reason text was saved with it.';
       quiet = !p.reasonText;
     } else if (k === 'manual') {
@@ -870,7 +875,7 @@
       }
       if (p.redirectFrom) chips.push(h('span', { class: 'tchip redirect', dataset: { tip: p.redirectReason || 'Redirected by policy' } }, 'Policy redirect ', h('b', { text: `${p.redirectFrom} → ${p.model || p.modelId || '?'}` })));
       if (p.autoOffloaded) chips.push(h('span', { class: 'tchip offload', dataset: { tip: `Ran on ${c.originHost || 'a paired host'}` } }, icon('offload', 11), 'Auto-offloaded'));
-      if (p.overrideUsed) chips.push(h('span', { class: 'tchip override', text: 'Override' }));
+      if (p.overrideUsed) chips.push(h('span', { class: 'tchip override', text: p.callerActor ? `Override · ${p.callerActor}` : 'Override' }));
       if (p.tier) chips.push(h('span', { class: 'tchip' }, 'Tier ', h('b', { text: String(p.tier) })));
       if (p.downgradeReason) chips.push(h('span', { class: 'tchip redirect', dataset: { tip: p.downgradeReason }, text: 'Downgraded' }));
       if (p.fallbackReason) chips.push(h('span', { class: 'tchip redirect', dataset: { tip: p.fallbackReason }, text: 'Fallback' }));
@@ -1032,7 +1037,10 @@
       if (p.redirectFrom) fact('Redirect', h('span', null, h('span', { text: p.redirectFrom }), h('span', { class: 'arrow', text: '→' }), h('span', { text: p.model || p.modelId || '?' }), p.redirectReason ? h('span', { text: ` · ${p.redirectReason}` }) : null));
       fact('Downgrade', p.downgradeReason);
       fact('Fallback', p.fallbackReason);
-      fact('Override', p.overrideUsed ? 'Yes, owner override applied' : null);
+      if (p.overrideUsed) {
+        fact('Requested by', p.callerActor || 'Not recorded');
+        fact('Override reason', p.overrideReason || 'Not recorded');
+      }
       fact('Offload', p.autoOffloaded ? `Auto-offloaded${c.originHost ? ` to ${c.originHost}` : ''}` : null);
       if (p.jevCalled) {
         fact('Jev', [p.jevModel || 'TypeSafe Jev', p.jevTier && `tier ${p.jevTier}`].filter(Boolean).join(' · '), true);

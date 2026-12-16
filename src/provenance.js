@@ -6,6 +6,7 @@ import {
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { FABLE } from './core/catalog.mjs';
+import { hasCredential, redactSecrets } from './core/privacy.mjs';
 
 const WORKTREE_MAX_AGE_MS = 24 * 60 * 60_000;
 const CLOCK_SKEW_MS = 5 * 60_000;
@@ -13,7 +14,7 @@ const harnessLabels = { codex: 'Codex', claude: 'Claude Code', antigravity: 'Ant
 const origins = {
   builder: 'Builder launch', qa: 'QA launch', automation: 'Scheduled job launch', worker: 'Worker launch',
   agent: 'Agent launch', manual: 'Manual launch', hook: 'Orca launch hook', retry: 'Worker retry',
-  cli: 'Command-line launch', mcp: 'MCP launch'
+  cli: 'Command-line launch', mcp: 'MCP launch', owner: 'Owner launch'
 };
 const fallbackLabels = {
   jev_disabled: 'TypeSafe Jev is disabled',
@@ -55,14 +56,62 @@ function selection(decision) {
   };
 }
 
+function modelDescription({ harness, model, effort }) {
+  const picked = [label(harnessLabels, harness) ?? harness, modelLabel(model)].filter(Boolean).join(' / ');
+  return picked && effort ? `${picked} (${effort})` : picked;
+}
+
 export const generateDecisionId = () => 'dec_' + randomUUID();
 
 export function normalizeSessionId(raw) {
   return text(text(raw)?.replace(/^(?:(?:orca_session_id:|structured-agent-session-)\s*)+/, ''));
 }
 
+export function sanitizeOverrideReason(value, env = process.env) {
+  const reason = text(value)?.normalize('NFKC').replace(/\p{Cf}/gu, '').replace(/\p{Cc}/gu, ' ').replace(/\s+/g, ' ').trim();
+  if (!reason) return null;
+  if (hasCredential(value, env) || hasCredential(reason, env)) return '[redacted]';
+  return redactSecrets(reason, '').slice(0, 200).trimEnd().replace(/[\uD800-\uDBFF]$/, '') || null;
+}
+
+export function sanitizeCallerActor(value, env = process.env) {
+  const actor = text(value);
+  return actor && actor.length <= 120 && !/[\p{Cc}\p{Cf}]/u.test(actor) &&
+    !hasCredential(actor, env) && redactSecrets(actor, '') === actor ? actor : null;
+}
+
 export function formatDecisionReason(decision, hostLabels = {}) {
-  const { harness, model } = selection(decision);
+  const { harness, model, effort } = selection(decision);
+  const host = text(decision.targetHost ?? decision.host ?? decision.placementHost);
+  const destination = host && (label(hostLabels, host) ?? (host === 'local' ? 'the local host' : 'a paired host'));
+  const origin = label(origins, decision.origin);
+  const picked = [label(harnessLabels, harness) ?? harness, modelLabel(model)].filter(Boolean).join(' / ');
+  const action = decision.finalAction ?? decision.action;
+  const denied = ['deny', 'launch_rejected'].includes(action) || (decision.launchAllowed === false &&
+    !['launch_unconfirmed', 'rewrite', 'pass'].includes(action));
+  const code = decision.reasonCode ?? decision.reason;
+  const outcome = denied && ((action === 'script' ? 'Governor recommended a script' : 'Governor did not approve a launch') +
+    (code ? ' (' + (label(fallbackLabels, code) ?? words(code)) + ')' : ''));
+  if (decision.overrideUsed === true) {
+    const actor = sanitizeCallerActor(decision.callerActor);
+    const reason = sanitizeOverrideReason(decision.overrideReason);
+    const who = actor ? 'Override by ' + actor : 'Manual override';
+    const chosen = modelDescription({ harness, model, effort });
+    const requestedModel = modelDescription(selection(decision.overrideRequested
+      ? { selected: decision.overrideRequested } : { modelId: decision.redirectFrom })) || chosen;
+    const requested = requestedModel ? 'requested ' + requestedModel : 'model override requested';
+    const why = reason ?? (actor ? 'no override reason recorded' : 'caller and override reason were not recorded');
+    const summary = `${who} (governor did not choose): ${requested} — ${why}`;
+    const redirect = chosen && requestedModel !== chosen ? 'Policy routed the request to ' + chosen : null;
+    const placement = !denied && destination && `Placed on ${destination}`;
+    const reasonText = [summary, redirect, placement, outcome, origin].filter(Boolean).map((sentence) =>
+      /[.!?]$/.test(sentence) ? sentence : sentence + '.').join(' ');
+    return {
+      reasonText,
+      reasonFactors: [`Requested by ${actor ?? 'an unrecorded caller'}`, `Override reason: ${reason ?? 'Not recorded'}`,
+        redirect, placement, outcome, origin].filter(Boolean)
+    };
+  }
   const factors = [];
   const tier = text(decision.jevTier ?? decision.tier);
   const confidence = decision.jevConfidence;
@@ -73,7 +122,6 @@ export function formatDecisionReason(decision, hostLabels = {}) {
   } else if (decision.tier) {
     factors.push('Governor policy classified the task as ' + words(decision.tier));
   }
-  if (decision.overrideUsed) factors.push('The caller explicitly requested a model override');
   if (decision.downgradeReason === 'model_redirected' || decision.redirectFrom || decision.redirectReason) {
     let redirect = decision.redirectFrom ? 'Policy redirected ' + modelLabel(decision.redirectFrom) : 'Policy redirected the preferred model';
     if (model) redirect += ' to ' + modelLabel(model);
@@ -87,21 +135,13 @@ export function formatDecisionReason(decision, hostLabels = {}) {
   if (decision.fallbackReason) {
     factors.push('Fallback policy applied because ' + (label(fallbackLabels, decision.fallbackReason) ?? words(decision.fallbackReason)));
   }
-  const host = text(decision.targetHost ?? decision.host);
-  if (host) {
-    const destination = label(hostLabels, host) ?? (host === 'local' ? 'the local host' : 'a paired host');
+  if (destination) {
     factors.push((decision.autoOffloaded ? 'Automatically offloaded to ' : 'Placed on ') + destination);
   }
-  const origin = label(origins, decision.origin);
   if (origin) factors.push(origin);
-  const action = decision.finalAction ?? decision.action;
-  const picked = [label(harnessLabels, harness) ?? harness, modelLabel(model)].filter(Boolean).join(' / ');
   let summary = picked ? 'Selected ' + picked : 'Governor evaluated the launch';
-  if (['deny', 'launch_rejected'].includes(action) || (decision.launchAllowed === false &&
-    !['launch_unconfirmed', 'rewrite', 'pass'].includes(action))) {
-    summary = 'Governor ' + (action === 'script' ? 'recommended a script' : 'did not approve a launch');
-    const code = decision.reasonCode ?? decision.reason;
-    if (code) summary += ' (' + (label(fallbackLabels, code) ?? words(code)) + ')';
+  if (denied) {
+    summary = outcome;
   } else if (action === 'pass') {
     summary = picked ? 'Kept ' + picked : 'Kept the requested launch settings';
   }
@@ -209,7 +249,8 @@ export function startProvenanceTracking(options = {}) {
 
 const decisionFields = [
   'decisionId', 'dispatchId', 'tier', 'origin', 'jevCalled', 'jevModel', 'jevTier', 'jevConfidence',
-  'jevLatencyMs', 'jevCostUsd', 'overrideUsed', 'downgradeReason', 'fallbackReason', 'redirectFrom',
+  'jevLatencyMs', 'jevCostUsd', 'overrideUsed', 'overrideRequested', 'callerActor', 'overrideReason',
+  'downgradeReason', 'fallbackReason', 'redirectFrom',
   'redirectReason', 'autoOffloaded', 'reasonText', 'reasonFactors'
 ];
 const bindingFields = [
@@ -218,6 +259,10 @@ const bindingFields = [
 const pick = (source, fields) => Object.fromEntries(fields.map((field) => [field, source[field] ?? null]));
 
 export function recordLaunchBinding(binding, options = {}) {
+  if (binding.overrideUsed === true) {
+    binding = { ...binding, callerActor: sanitizeCallerActor(binding.callerActor, options.env),
+      overrideReason: sanitizeOverrideReason(binding.overrideReason, options.env) };
+  }
   const reason = formatDecisionReason(binding, options.hostLabels);
   const row = {
     ...pick(binding, [...decisionFields, ...bindingFields]),
@@ -228,8 +273,8 @@ export function recordLaunchBinding(binding, options = {}) {
     sessionId: normalizeSessionId(binding.sessionId),
     isIsolatedWorktree: binding.isIsolatedWorktree === true,
     reasonCode: binding.reasonCode ?? binding.reason ?? null,
-    reasonText: binding.reasonText ?? reason.reasonText,
-    reasonFactors: binding.reasonFactors ?? reason.reasonFactors
+    reasonText: binding.overrideUsed ? reason.reasonText : binding.reasonText ?? reason.reasonText,
+    reasonFactors: binding.overrideUsed ? reason.reasonFactors : binding.reasonFactors ?? reason.reasonFactors
   };
   appendPrivate(provenancePaths(options).bindings, [row]);
   return row;
@@ -499,9 +544,16 @@ export function resolveCommitProvenance(commit, store, hostLabels = {}, { orcaFa
           'Ungoverned agent launch — no governor decision recorded.' };
     }
   }
+  if (row?.overrideUsed === true) {
+    const actors = new Set((orcaFacts?.dispatches.get(row.dispatchId) ?? [])
+      .map((fact) => sanitizeCallerActor(fact.creatorActor)).filter(Boolean));
+    row = { ...row, callerActor: sanitizeCallerActor(row.callerActor) ?? (actors.size === 1 ? [...actors][0] : null),
+      overrideReason: sanitizeOverrideReason(row.overrideReason) };
+  }
   const chosen = selection(row ?? {});
   const before = !store.trackingStartedAt || time(commit.committedAt) < time(store.trackingStartedAt);
-  const reason = row ? formatDecisionReason(row, labels) : {
+  const reason = row ? formatDecisionReason(row.overrideUsed === true
+    ? { ...row, targetHost: row.placementHost ?? row.targetHost } : row, labels) : {
     reasonText: before
       ? 'Not recorded — committed before provenance tracking started.'
       : 'Not recorded — no provenance record captured for this commit.',
@@ -520,7 +572,7 @@ export function resolveCommitProvenance(commit, store, hostLabels = {}, { orcaFa
     placementHost,
     matchSource: row?.matchSource ?? null,
     harnessLabel: label(harnessLabels, chosen.harness) ?? chosen.harness,
-    reasonText: withHostLabel(row?.reasonText ?? reason.reasonText),
-    reasonFactors: (row?.reasonFactors ?? reason.reasonFactors).map(withHostLabel)
+    reasonText: withHostLabel(row?.overrideUsed ? reason.reasonText : row?.reasonText ?? reason.reasonText),
+    reasonFactors: (row?.overrideUsed ? reason.reasonFactors : row?.reasonFactors ?? reason.reasonFactors).map(withHostLabel)
   };
 }

@@ -31,10 +31,11 @@ Use job --precheck in place of a scheduled launch. See job --help for exits.
 
 Routing: --summary TEXT [--file-count N] [--needs-browser] [--needs-3d]
   [--is-coordination] [--is-scriptable] [--override AGENT/MODEL[:EFFORT]]
+  [--override-reason TEXT]  Record a short reason for an explicit override.
   [--repo SELECTOR] [--on HOST] [--prefer-remote] [--no-auto-offload]
 Workers: --worktree current|new-child|new-top-level|SELECTOR [--name NAME]
   [--keep-open] [--retry-of DISPATCH] [--from HANDLE] [--ticket ID]
-Launch: --origin manual|cli|mcp|automation|worker|retry|agent|builder|qa
+Launch: --origin manual|cli|mcp|automation|worker|retry|agent|builder|qa|owner|BOT
   [--dedup-key KEY] [--lease-ttl-ms N] [--state-file FILE] [--log-file FILE]
 Global: --config FILE --state-dir DIR. Use a short summary separate from the spec.`;
 

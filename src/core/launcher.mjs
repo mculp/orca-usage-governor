@@ -32,7 +32,8 @@ import {
   writeGovernorState
 } from './governor.mjs';
 import { MODEL_POLICY } from './catalog.mjs';
-import { formatDecisionReason, generateDecisionId } from '../provenance.js';
+import { formatDecisionReason, generateDecisionId, sanitizeCallerActor, sanitizeOverrideReason } from '../provenance.js';
+import { resolveActorOrigin } from '../feed/orca-db.js';
 import { receiptBinding, writeLaunchBinding } from './launch-provenance.mjs';
 
 const ORCA_FLAGS = [
@@ -56,9 +57,8 @@ const ORCA_FLAGS = [
   'deps',
   'comment'
 ];
-const ORIGINS = ['manual', 'automation', 'cli', 'mcp', 'worker', 'agent', 'retry', 'builder', 'qa'];
+const ORIGINS = ['manual', 'automation', 'cli', 'mcp', 'worker', 'agent', 'retry', 'builder', 'qa', 'owner'];
 const LAUNCH_OPTIONS = {
-  origin: { type: 'string' },
   'dry-run': { type: 'boolean' },
   launch: { type: 'boolean' },
   'log-file': { type: 'string' },
@@ -158,6 +158,12 @@ export function callerProvenance(values, env) {
   return { origin, callerSessionHash: handleHashes(from ?? env.ORCA_AGENT_SESSION_ID ?? env.ORCA_TERMINAL_HANDLE)[0] };
 }
 
+export async function launchOrigin(origin, env) {
+  if (ORIGINS.includes(origin)) return origin;
+  if (await resolveActorOrigin(origin, env)) return 'cli';
+  throw new Error('Invalid --origin');
+}
+
 // Never serialize an entire decision. CLI previews include extra arguments,
 // and future request metadata must opt into this list before it reaches disk.
 const telemetryFields = [
@@ -178,6 +184,7 @@ const telemetryFields = [
   'activeFableCount',
   'repoHash',
   'overrideUsed',
+  'overrideRequested',
   'fallbackReason',
   'downgradeReason',
   'reason',
@@ -210,10 +217,14 @@ const hookTelemetryFields = [
   'hookMode', 'sessionId', 'terminalHandle', 'worktreePath', 'workspaceId', 'repoId', 'branch', 'agent', 'effort'
 ];
 
-export function appendTelemetry(file, result) {
+export function appendTelemetry(file, result, env = process.env) {
   const hook = result.origin === 'hook' && result.mode === 'hook';
   const fields = hook ? [...telemetryFields, ...hookTelemetryFields] : telemetryFields;
   const row = Object.fromEntries(fields.map((field) => [field, result[field]]));
+  if (result.overrideUsed === true) {
+    row.callerActor = sanitizeCallerActor(result.callerActor, env);
+    row.overrideReason = sanitizeOverrideReason(result.overrideReason, env) ?? undefined;
+  }
   if (typeof result.action !== 'string' || !/^[a-z][a-z_]*$/.test(result.action)) {
     throw new Error('Expected a governor action');
   }
@@ -409,7 +420,7 @@ async function runGovernedLaunch(request, values, dependencies) {
   if (!Number.isSafeInteger(ttl) || ttl <= 0 || !Number.isSafeInteger(now() + ttl))
     throw new Error('Invalid lease TTL');
   const mode = values['dry-run'] ? 'dry-run' : 'launch';
-  const provenance = callerProvenance({ ...values, origin: values.origin ?? 'cli' }, env);
+  const provenance = callerProvenance({ ...values, origin: await launchOrigin(values.origin ?? 'cli', env) }, env);
   const containsCredential = (value) => hasCredential(value, env);
   if (containsCredential(request.retryOfDispatchId)) throw new Error('Invalid --retry-of dispatch ID');
   const isAgent = request.agentLaunch;
@@ -605,7 +616,7 @@ async function runGovernedLaunch(request, values, dependencies) {
     ...context, target: receiptTarget, runOrca, childEnv: governedChildEnv(env, Boolean(receiptTarget))
   }));
   try {
-    appendTelemetry(logFile, result);
+    appendTelemetry(logFile, result, env);
     result.telemetryWritten = true;
   } catch {
     result.telemetryWritten = false;

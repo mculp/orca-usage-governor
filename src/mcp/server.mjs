@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { parseGovernorArgs, governWorkers, runtimePaths } from '../core/governor.mjs';
-import { appendTelemetry, runAgentLauncher, runLauncher } from '../core/launcher.mjs';
+import { appendTelemetry, launchOrigin, runAgentLauncher, runLauncher } from '../core/launcher.mjs';
 import { runSavingsReport } from '../core/savings.mjs';
 import { status, savingsSummary } from '../core/status.mjs';
 import { record } from '../core/config.mjs';
@@ -19,6 +19,7 @@ const routing = {
   preferRemote: boolean,
   noAutoOffload: boolean,
   override: string,
+  overrideReason: { ...string, description: 'Short, non-sensitive reason for an explicit model override.' },
   on: string,
   repo: string,
   worktree: string,
@@ -86,15 +87,17 @@ function toFlags(input) {
 
 export async function select(argv, dependencies = {}) {
   const { request, values } = parseGovernorArgs(argv, { 'dry-run': boolean, 'log-file': string }, { selectOnly: true });
+  const env = dependencies.env ?? process.env;
+  const origin = await launchOrigin(values.origin ?? dependencies.origin ?? 'cli', env);
   const { decision } = await governWorkers(request, { ...dependencies, dryRun: values['dry-run'] === true });
   const { logFile } = runtimePaths({ logFile: values['log-file'] }, dependencies.env);
   try {
     appendTelemetry(logFile, {
       ...decision,
-      origin: dependencies.origin ?? 'cli',
+      origin,
       mode: values['dry-run'] ? 'dry-run' : 'select',
       launchExecuted: false
-    });
+    }, env);
   } catch {
     decision.telemetryWritten = false;
   }

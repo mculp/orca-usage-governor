@@ -34,7 +34,7 @@ export async function collectorOrcaFacts({ sessionModels, sessionDispatches, dis
       worktreePathHash: fact.worktreePath && digest(fact.worktreePath).toString('hex'),
       isIsolatedWorktree: fact.isIsolatedWorktree && !repos.some((repo) => repo.mainPath === fact.worktreePath),
       createdAt: fact.createdAt, completedAt: fact.completedAt, followUpOf: fact.followUpOf, retryOf: fact.retryOf,
-      reportedShas: fact.reportedShas, resolvedPrefixes
+      reportedShas: fact.reportedShas, resolvedPrefixes, creatorActor: fact.creatorActor ?? null
     }]);
   }
   return {

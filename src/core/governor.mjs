@@ -21,6 +21,8 @@ import {
 import { askJev, NO_JEV, localTier, isUnsafeJevResponse } from './jev.mjs';
 import { healthReason, hostLimits } from './health.mjs';
 import { evaluateQuotas } from './quotas.mjs';
+import { resolveLaunchCaller } from '../feed/orca-db.js';
+import { sanitizeOverrideReason } from '../provenance.js';
 import {
   activeBrowserCount,
   activeHostCount,
@@ -208,6 +210,10 @@ export async function governWorkers(request = {}, dependencies = {}) {
     activeRemoteCount: null,
     activeFableCount: null,
     overrideUsed,
+    ...(overrideUsed && {
+      callerActor: await resolveLaunchCaller({ env, origin: request.origin, workspaceBots: dependencies.workspaceBots }),
+      overrideReason: sanitizeOverrideReason(request.overrideReason, env)
+    }),
     browser: request.task?.needsBrowser === true,
     downgradeReason: null,
     selected: null,
@@ -222,6 +228,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
   }
   const override = resolveOverride(request.override, policy.allowlistedOverrides);
   if (overrideUsed && !override) return { decision: blocked('invalid_override', 'override_outside_allowlist') };
+  if (override) base.overrideRequested = override;
   if (request.on && !Object.hasOwn(hosts, host))
     return { decision: blocked('invalid_placement', 'unknown_paired_host') };
 
@@ -574,6 +581,8 @@ const commonOptions = {
   'dedup-key': { type: 'string' },
   'state-file': { type: 'string' },
   override: { type: 'string' },
+  'override-reason': { type: 'string' },
+  origin: { type: 'string' },
   'override-agent': { type: 'string' },
   'override-model': { type: 'string' },
   'override-effort': { type: 'string' }
@@ -601,6 +610,8 @@ export function parseGovernorArgs(argv, extraOptions = {}, { selectOnly = false 
     preferRemote: values['prefer-remote'],
     noAutoOffload: values['no-auto-offload'],
     override,
+    overrideReason: values['override-reason'],
+    origin: values.origin,
     taskId: values.task,
     ticket: values.ticket,
     worktree,

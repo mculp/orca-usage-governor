@@ -7,11 +7,13 @@ import { runLauncher } from '../src/core/launcher.mjs';
 import { runGitHooks } from '../src/core/git-hooks.mjs';
 import { createOrcaDbReader } from '../src/feed/orca-db.js';
 import { collectorOrcaFacts } from '../src/feed/remote-collector.js';
+import { callTool } from '../src/mcp/server.mjs';
 import {
   formatDecisionReason, generateDecisionId, indexOrcaProvenance, loadProvenanceLaunches, loadProvenanceStore, normalizeSessionId,
   recordCommitProvenance, recordLaunchBinding, recordRewriteProvenance, resolveCommitProvenance, startProvenanceTracking
 } from '../src/provenance.js';
 import { fixture, peer, session, success } from './fixtures.mjs';
+import { SOL } from '../src/core/catalog.mjs';
 
 const originTime = '2026-01-03T05:05:00Z';
 const now = () => Date.parse(originTime);
@@ -20,10 +22,10 @@ const shared = '/path/to/shared-worktree';
 const model = 'claude/claude-opus-5-5';
 
 function setup(t) {
-  const { cwd, env, deps, logFile } = fixture(t);
+  const { cwd, env, deps, launches, logFile } = fixture(t);
   const options = { env, now, configDir: join(cwd, 'config'), stateDir: env.ORCA_GOVERNOR_STATE_DIR };
   return {
-    cwd, env, deps, logFile, options,
+    cwd, env, deps, launches, logFile, options,
     bind: (data) => recordLaunchBinding({ model, decisionId: generateDecisionId(), host: 'local', ...data }, options),
     record: (commitSha, environment = {}, data = {}) => recordCommitProvenance({
       commitSha, worktreePath: isolated, env: environment, committedAt: originTime, ...data
@@ -233,13 +235,12 @@ test('unrecorded commits distinguish pre-tracking history from later gaps', (t) 
 
 test('plain-English reasons explain current and legacy decisions', () => {
   const actual = formatDecisionReason({
-    model, tier: 'fable_complex', jevCalled: true, jevConfidence: 0.926, overrideUsed: true,
+    model, tier: 'fable_complex', jevCalled: true, jevConfidence: 0.926,
     downgradeReason: 'model_redirected', redirectFrom: 'claude/claude-fable-5-2', redirectReason: 'Fable paused',
     targetHost: peer, autoOffloaded: true, origin: 'qa'
   }, { [peer]: 'Build machine' });
   assert.match(actual.reasonText, /Claude Code \/ Opus 5\.5/);
   assert.match(actual.reasonText, /TypeSafe Jev.*93% confidence/);
-  assert.match(actual.reasonText, /explicitly requested a model override/);
   assert.match(actual.reasonText, /redirected Fable 5\.2 to Opus 5\.5 \(Fable paused\)/);
   assert(actual.reasonFactors.includes('Automatically offloaded to Build machine'));
   assert(actual.reasonFactors.includes('QA launch'));
@@ -249,6 +250,110 @@ test('plain-English reasons explain current and legacy decisions', () => {
   });
   assert.match(legacy.reasonText, /insufficient quota.*TypeSafe Jev timed out/);
   assert.match(legacy.reasonText, /Placed on the local host.*Scheduled job launch/);
+});
+
+test('override prose names the caller and reason when recorded', () => {
+  const base = { model, effort: 'high', overrideUsed: true, host: 'local', origin: 'cli' };
+  const suffix = ' Placed on the local host. Command-line launch.';
+  const requested = '(governor did not choose): requested Claude Code / Opus 5.5 (high) — ';
+  const cases = [
+    [{ callerActor: 'Sample Bot', overrideReason: 'Compare compiler output' },
+      `Override by Sample Bot ${requested}Compare compiler output.`, 'Sample Bot', 'Compare compiler output'],
+    [{ callerActor: 'owner' }, `Override by owner ${requested}no override reason recorded.`, 'owner', 'Not recorded'],
+    [{}, `Manual override ${requested}caller and override reason were not recorded.`, 'an unrecorded caller', 'Not recorded'],
+    [{ overrideReason: 'Compare compiler output' }, `Manual override ${requested}Compare compiler output.`,
+      'an unrecorded caller', 'Compare compiler output']
+  ];
+  for (const [input, expected, actor, why] of cases) {
+    const { reasonText, reasonFactors } = formatDecisionReason({ ...base, ...input });
+    assert.equal(reasonText, expected + suffix);
+    assert.doesNotMatch(reasonText, /\bselected\b/i);
+    assert(reasonFactors.includes(`Requested by ${actor}`));
+    assert(reasonFactors.includes(`Override reason: ${why}`));
+  }
+  const redirect = formatDecisionReason({ ...base, redirectFrom: 'claude/claude-fable-5-2' });
+  assert.match(redirect.reasonText, /requested Claude Code \/ Fable 5\.2.*Policy routed the request to Claude Code \/ Opus 5\.5/);
+});
+
+test('CLI override reasons are captured in decisions, bindings and commits', async (t) => {
+  const { env, options, deps, launches, logFile, record, resolve } = setup(t);
+  env.ORCA_BOT_NAME = 'Sample Bot';
+  const args = ['--spec', 'Run the sample', '--override', SOL + ':high'];
+  const { result } = await runLauncher([...args, '--launch', '--override-reason', '  Compare compiler output  '], deps);
+  assert.equal(result.launchExecuted, true);
+  assert.equal(result.bindingWritten, true);
+  const decision = JSON.parse(readFileSync(logFile, 'utf8'));
+  const binding = JSON.parse(readFileSync(join(options.stateDir, 'launch-bindings.jsonl'), 'utf8'));
+  const commit = record('overridden', { ORCA_DISPATCH_ID: result.dispatchId });
+  const resolved = resolve('overridden');
+  for (const row of [decision, binding, commit, resolved]) {
+    assert.equal(row.callerActor, 'Sample Bot');
+    assert.equal(row.overrideReason, 'Compare compiler output');
+    assert.match(row.reasonText, /Override by Sample Bot \(governor did not choose\)/);
+  }
+  assert.equal(launches.length, 1);
+  assert(!launches[0].args.some((arg) => /override-reason|Compare compiler output/.test(arg)));
+  const credential = 'sample credential value';
+  env.TEST_ACCESS_TOKEN = credential;
+  const redacted = await callTool('governor_select', {
+    summary: 'Compare alternatives', override: SOL + ':high', overrideReason: 'Temporary exception ' + credential
+  }, deps);
+  assert.equal(redacted.overrideReason, '[redacted]');
+  assert(!readFileSync(logFile, 'utf8').includes(credential));
+  const capped = await callTool('governor_select', {
+    summary: 'Compare alternatives', override: SOL + ':high', overrideReason: 'keep '.repeat(50)
+  }, deps);
+  assert.equal(capped.overrideReason.length, 199);
+  const help = execFileSync(process.execPath, ['bin/orca-governor.mjs', 'select', '--help'], { encoding: 'utf8' });
+  assert.match(help, /--override-reason TEXT/);
+  const cli = spawnSync(process.execPath, ['bin/orca-governor.mjs', 'select', '--summary', 'Sample',
+    '--origin', 'owner', '--override', SOL + ':high', '--override-reason', '  Temporary exception  '], {
+    env: { HOME: env.HOME, ORCA_GOVERNOR_STATE_DIR: options.stateDir, ORCA_GOVERNOR_DEPTH: '1' }, encoding: 'utf8'
+  });
+  assert.equal(cli.status, 1);
+  const parsed = JSON.parse(cli.stdout);
+  assert.equal(parsed.action, 'recursion_blocked');
+  assert.equal(parsed.callerActor, 'owner');
+  assert.equal(parsed.overrideReason, 'Temporary exception');
+});
+
+test('Orca resolves override callers from creator workspaces before dispatch fallbacks', async (t) => {
+  const { cwd, deps, env, options, bind, record } = setup(t);
+  const sqlite = (file, sql) => execFileSync('sqlite3', [join(cwd, file), sql]);
+  sqlite('agent-session-domain.db', `
+    CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT);
+    INSERT INTO agent_session_records VALUES ('creator', '{"location":{"workspaceId":"folder:sample"}}');`);
+  sqlite('orchestration.db', `
+    CREATE TABLE dispatch_contexts (id TEXT, assignee_orca_session_id TEXT, assignee_handle TEXT,
+      follow_up_of_dispatch_id TEXT, retry_of_dispatch_id TEXT, created_at TEXT, completed_at TEXT, status TEXT,
+      creator_orca_session_id TEXT, creator_handle TEXT, starter_person TEXT, acts_for TEXT);
+    INSERT INTO dispatch_contexts VALUES
+      ('history',NULL,NULL,NULL,NULL,NULL,NULL,'dispatched','orca_session_id:creator','bot:Other Bot','owner',NULL),
+      ('owner',NULL,NULL,NULL,NULL,NULL,NULL,'dispatched',NULL,'peer:fixture','owner',NULL),
+      ('unknown',NULL,NULL,NULL,NULL,NULL,NULL,'dispatched',NULL,'peer:fixture',NULL,'owner');
+    CREATE TABLE remote_dispatches (dispatch_id TEXT, worktree_id TEXT, last_report TEXT, status TEXT,
+      created_at TEXT, updated_at TEXT, creator_orca_session_id TEXT, creator_handle TEXT);
+    INSERT INTO remote_dispatches VALUES ('remote',NULL,NULL,'completed',NULL,NULL,NULL,'bot:Remote Bot');`);
+  const workspaceBots = new Map([['folder:sample', 'Sample Bot']]);
+  const facts = await createOrcaDbReader({ orcaDataDir: cwd, workspaceBots, env })();
+  assert.equal(facts.dispatchMeta.get('history').creatorActor, 'Sample Bot');
+  assert.equal(facts.dispatchMeta.get('owner').creatorActor, 'owner');
+  assert.equal(facts.dispatchMeta.get('unknown').creatorActor, null);
+  assert.equal(facts.dispatchMeta.get('remote').creatorActor, 'Remote Bot');
+  bind({ dispatchId: 'history', overrideUsed: true });
+  record('historical-override', { ORCA_DISPATCH_ID: 'history' });
+  assert.match(loadProvenanceStore(options).commits.get('historical-override').reasonText, /Manual override/);
+  const summary = await collectorOrcaFacts(facts, new Map());
+  const history = indexOrcaProvenance([{ summary, host: 'local' }], loadProvenanceLaunches(options));
+  const resolved = resolveCommitProvenance({ sha: 'historical-override', committedAt: originTime },
+    loadProvenanceStore(options), {}, { orcaFacts: history });
+  assert.equal(resolved.callerActor, 'Sample Bot');
+  assert.match(resolved.reasonText, /Override by Sample Bot \(governor did not choose\)/);
+
+  const launched = await callTool('governor_select', { summary: 'Sample', override: SOL + ':high' }, {
+    ...deps, workspaceBots, env: { ...env, ORCA_DATA_DIR: cwd, ORCA_AGENT_SESSION_ID: 'orca_session_id:creator' }
+  });
+  assert.equal(launched.callerActor, 'Sample Bot');
 });
 
 test('paired worker fallback uses the exact dispatch and keeps raw launch details private', async (t) => {
