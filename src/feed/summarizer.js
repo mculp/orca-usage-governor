@@ -8,39 +8,77 @@ const hash = (value) => createHash('sha256').update(JSON.stringify(value)).diges
 const dayOf = (time) => new Date(time).toISOString().slice(0, 10);
 const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
 const compact = (value, limit) => (value ?? '').trim().replace(/\s+/g, ' ').slice(0, limit);
-const kinds = new Map([
-  ['feat', 'Features'], ['fix', 'Fixes'], ['docs', 'Documentation'], ['test', 'Tests'],
-  ['refactor', 'Refactoring'], ['perf', 'Performance'], ['build', 'Build'], ['ci', 'CI']
+const dateFormat = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+const numbers = new Intl.NumberFormat('en-US');
+const list = new Intl.ListFormat('en-US');
+const weekMs = 7 * 86400e3;
+const quiet = (commits, time) => Date.parse(commits[0]?.committedAt) < time - weekMs;
+const kindActions = new Map([
+  ['feat', 'added'], ['fix', 'fixed'], ['docs', 'documented'], ['test', 'tested'],
+  ['refactor', 'refactored'], ['perf', 'optimized'], ['revert', 'reverted']
 ]);
+const actions = new Map([
+  ['add', 'added'], ['adjust', 'adjusted'], ['allow', 'allowed'], ['build', 'built'], ['clean up', 'cleaned up'],
+  ['document', 'documented'], ['enable', 'enabled'], ['fix', 'fixed'], ['handle', 'handled'],
+  ['improve', 'improved'], ['introduce', 'introduced'], ['merge', 'merged'], ['move', 'moved'],
+  ['optimize', 'optimized'], ['prevent', 'prevented'], ['refactor', 'refactored'], ['release', 'released'],
+  ['remove', 'removed'], ['rename', 'renamed'], ['replace', 'replaced'], ['restore', 'restored'],
+  ['revert', 'reverted'], ['simplify', 'simplified'], ['support', 'supported'], ['test', 'tested'],
+  ['update', 'updated'], ['upgrade', 'upgraded'], ['use', 'used'], ['verify', 'verified']
+].flatMap(([verb, past]) => [[verb, past], [past, past]]));
+
+function commitThemes(commits) {
+  const changes = new Map();
+  const merges = new Map();
+  for (const { subject } of commits) {
+    const clean = compact(subject, 240)
+      .replace(/^(?:(?:\[[^\]]+\]|\([A-Z][A-Z\d]*-\d+\)|[A-Z][A-Z\d]*-\d+:)\s*[-:]?\s*)+/, '')
+      .replace(/[.!?]+$/, '');
+    const conventional = /^(feat|fix|docs|test|refactor|perf|build|ci|chore|style|revert)(?:\([^)]+\))?!?:\s*(.*)$/i.exec(clean);
+    const title = compact(conventional ? conventional[2] : clean, 140);
+    if (!title) continue;
+    const pr = /^Merge pull request #(\d+)\b/i.exec(title);
+    if (pr) {
+      const detail = 'pull request #' + pr[1];
+      merges.set(detail, { title: 'Merged ' + detail, action: 'merged', detail });
+      continue;
+    }
+    const word = /^(clean(?:ed)? up|[a-z]+)\s+(.+)$/i.exec(title);
+    const explicit = actions.get(word?.[1].toLowerCase());
+    const action = explicit ?? kindActions.get(conventional?.[1].toLowerCase());
+    const detail = explicit ? word[2] : title;
+    const key = (action ? action + ' ' + detail : title).toLowerCase();
+    if (!changes.has(key)) changes.set(key, { title, action, detail });
+  }
+  return [...(changes.size ? changes : merges).values()].slice(0, 3);
+}
 
 export function summarizeDeterministically(commits, updatedAt = new Date().toISOString()) {
   const totals = { filesChanged: 0, insertions: 0, deletions: 0 };
-  const groups = new Map();
-  const latest = compact(commits.find(({ subject }) => subject?.trim())?.subject, 140);
   for (const { diffstat } of commits) {
     totals.filesChanged += diffstat?.files ?? 0;
     totals.insertions += diffstat?.insertions ?? 0;
     totals.deletions += diffstat?.deletions ?? 0;
   }
-  for (const commit of commits) {
-    const subject = compact(commit.subject, 140);
-    if (!subject) continue;
-    const conventional = /^(\w+)(?:\([^)]+\))?!?:\s+(.+)$/.exec(subject);
-    const kind = conventional && kinds.get(conventional[1].toLowerCase());
-    const group = groups.get(kind || subject) ?? { kind, subject: kind ? conventional[2] : subject, count: 0 };
-    group.count++;
-    groups.set(kind || subject, group);
+  const themes = commitThemes(commits);
+  const highlights = themes.map(({ title }) => title);
+  let text = 'No commits to summarize.';
+  if (commits.length) {
+    const scale = totals.insertions || totals.deletions
+      ? ` (+${numbers.format(totals.insertions)} / -${numbers.format(totals.deletions)} lines)`
+      : totals.filesChanged ? ` (${plural(totals.filesChanged, 'file change')})` : '';
+    const older = quiet(commits, Date.parse(updatedAt));
+    const lead = older ? `Last updated ${dateFormat.format(new Date(commits[0].committedAt))}. The latest work` : 'Recent work';
+    const groups = new Map();
+    for (const { action, detail } of themes) {
+      const items = groups.get(action) ?? [];
+      items.push(action ? detail : `“${detail}”`);
+      groups.set(action, items);
+    }
+    const clauses = [...groups].map(([action, items]) => `${action ?? 'included'} ${list.format(items)}`);
+    const scope = plural(commits.length, 'commit') + scale;
+    text = clauses.length ? `${lead} ${list.format(clauses)} across ${scope}.` : `${lead} spans ${scope}.`;
   }
-  const highlights = [...groups.values()].slice(0, 3).map(({ kind, subject, count }) =>
-    kind ? kind + (count > 1 ? ' (' + count + ')' : '') + ': ' + subject : subject);
-  if (highlights.length < 2) {
-    highlights.push(totals.filesChanged ? plural(totals.filesChanged, 'file change') + ' across recent commits' : 'No file changes in this window');
-  }
-  if (highlights.length < 2) highlights.push('No recent commits');
-  const text = commits.length
-    ? plural(commits.length, 'recent commit') + ' recorded ' + plural(totals.filesChanged, 'file change') + '.' +
-      (latest ? ' Latest: ' + latest.replace(/[.!?]+$/, '') + '.' : '')
-    : 'No recent commits to summarize.';
   return { mode: 'deterministic', text, highlights, commitCount: commits.length, ...totals, updatedAt };
 }
 
@@ -142,10 +180,11 @@ export function createSummarizer(settings, {
   return {
     summarize(projectKey, commits) {
       const changes = commits.slice(0, 8).map(({ subject, diffstat }) => ({ subject: compact(subject, 140), diffstat }));
-      const fingerprint = hash([model, commits.map(({ sha }) => sha), changes]);
+      const time = now();
+      const fingerprint = hash([model, quiet(commits, time), commits.map(({ sha }) => sha), changes]);
       let entry = entries.get(projectKey);
       if (entry?.fingerprint !== fingerprint) {
-        entry = { fingerprint, summary: summarizeDeterministically(commits, new Date(now()).toISOString()) };
+        entry = { fingerprint, summary: summarizeDeterministically(commits, new Date(time).toISOString()) };
         entries.set(projectKey, entry);
       }
       if (enabled && commits.length && !pending.has(projectKey) && entry.summary.mode !== 'llm' &&

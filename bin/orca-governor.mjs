@@ -85,11 +85,11 @@ async function main([command, ...args]) {
     const options = { env, dryRun: values['dry-run'] };
     if (command === 'config') {
       const config = readConfig(env);
-      if (config.feed) {
-        delete config.feed.collectorKey;
-        for (const remote of config.feed.remoteCollectors) delete remote.key;
+      if (!config.feed) print(config);
+      else {
+        const { collectorKey, remoteCollectors, ...feed } = config.feed;
+        print({ ...config, feed: { ...feed, remoteCollectors: remoteCollectors.map(({ key, ...remote }) => remote) } });
       }
-      print(config);
     }
     else print(await (command === 'status' ? status(options) : capacity(options)));
     return 0;

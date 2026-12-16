@@ -115,10 +115,17 @@ const requestOptions = (key, signal, accept = 'application/json') => ({
   signal
 });
 const endpoint = (remote, route) => remote.url.replace(/\/+$/, '') + '/api/collector/' + route;
+class CollectorError extends Error {}
+const connectionReasons = new Map([
+  ['ECONNREFUSED', 'connection refused'], ['ECONNRESET', 'connection reset'], ['EHOSTUNREACH', 'host unreachable'],
+  ['ENOTFOUND', 'host lookup failed'], ['UND_ERR_CONNECT_TIMEOUT', 'connection timed out']
+]);
+
 const checked = (response, contentType) => {
-  if (!response.ok || !response.headers.get('content-type')?.startsWith(contentType)) {
+  const type = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+  if (!response.ok || type !== contentType) {
     void response.body?.cancel().catch(() => {});
-    throw new Error('Collector response unavailable');
+    throw new CollectorError(!response.ok ? 'HTTP ' + response.status : 'unexpected content type');
   }
   return response;
 };
@@ -136,7 +143,7 @@ async function *parseEvents(body) {
       const data = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart()).join('\n');
       if (type) yield { type, data };
     }
-    if (buffer.length > 32 * 1024 * 1024) throw new Error('Collector event too large');
+    if (buffer.length > 32 * 1024 * 1024) throw new CollectorError('event too large');
   }
 }
 
@@ -155,19 +162,29 @@ export function connectCollector(remote, onUpdate, { fetcher = fetch } = {}) {
   let online = false;
   let lastSeenAt = null;
 
-  function update(data) {
-    if (!validCollectorSnapshot(data)) throw new Error('Invalid collector snapshot');
+  function update(data, acceptOlder = false) {
+    if (!validCollectorSnapshot(data)) throw new CollectorError('invalid snapshot');
     if (controller.signal.aborted) return;
-    if (!snapshot || data.revision >= snapshot.revision) snapshot = data;
+    if (acceptOlder || !snapshot || data.revision >= snapshot.revision) snapshot = data;
     online = true;
     lastSeenAt = new Date().toISOString();
     onUpdate();
   }
 
   const withTimeout = () => AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
-  async function refresh() {
+  async function refresh(acceptOlder = false) {
     const response = checked(await fetcher(endpoint(remote, 'snapshot'), requestOptions(remote.key, withTimeout())), 'application/json');
-    update(await response.json());
+    update(await response.json(), acceptOlder);
+  }
+
+  function reportFailure(route, error) {
+    if (controller.signal.aborted) return;
+    const host = remote.host.replaceAll(remote.key, '[redacted]');
+    let reason = connectionReasons.get(error?.cause?.code) ?? 'connection failed';
+    if (error instanceof CollectorError) reason = error.message;
+    else if (error instanceof SyntaxError) reason = 'invalid JSON';
+    else if (['AbortError', 'TimeoutError'].includes(error?.name)) reason = 'timed out';
+    console.error(`Collector ${host} ${route}: ${reason}`);
   }
 
   async function run() {
@@ -180,8 +197,11 @@ export function connectCollector(remote, onUpdate, { fetcher = fetch } = {}) {
         clearTimeout(watchdog);
         watchdog = setTimeout(() => session.abort(), 45000);
       };
+      let route = 'snapshot';
       try {
-        await refresh();
+        // Reconnecting starts a new revision sequence if the collector restarted.
+        await refresh(true);
+        route = 'events';
         touch();
         const response = checked(await fetcher(endpoint(remote, 'events'),
           requestOptions(remote.key, signal, 'text/event-stream')), 'text/event-stream');
@@ -194,15 +214,28 @@ export function connectCollector(remote, onUpdate, { fetcher = fetch } = {}) {
             onUpdate();
           }
         }
-      } catch {
-        // Keep the last snapshot visible during a network interruption.
+        throw new CollectorError('stream ended');
+      } catch (error) {
+        reportFailure(route, error);
       } finally {
         clearTimeout(watchdog);
         session.abort();
       }
       if (controller.signal.aborted) break;
-      online = false;
-      onUpdate();
+      // A collector can remain reachable even when its event stream is unavailable.
+      let reachable = false;
+      if (route === 'events') {
+        try {
+          await refresh();
+          reachable = true;
+        } catch (error) {
+          reportFailure('snapshot', error);
+        }
+      }
+      if (!reachable && online && !controller.signal.aborted) {
+        online = false;
+        onUpdate();
+      }
       await delay(backoff, undefined, { signal: controller.signal }).catch(() => {});
       backoff = Math.min(backoff * 2, 30000);
     }
@@ -214,7 +247,7 @@ export function connectCollector(remote, onUpdate, { fetcher = fetch } = {}) {
     get snapshot() { return snapshot; },
     get online() { return online; },
     get lastSeenAt() { return lastSeenAt; },
-    refresh,
+    refresh: () => refresh(),
     async getDetails(projectKey, sha) {
       const path = 'commit/' + encodeURIComponent(projectKey) + '/' + sha;
       const response = await fetcher(endpoint(remote, path), requestOptions(remote.key, withTimeout()));

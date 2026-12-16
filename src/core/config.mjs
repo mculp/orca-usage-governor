@@ -121,7 +121,7 @@ function normalizeFeed(feed) {
     check(feedText(extra.path) && [extra.name, extra.displayName].every((v) => v === undefined || feedText(v)));
   }
   const remoteHosts = new Set(['local']);
-  for (const remote of remoteCollectors) {
+  normalized.remoteCollectors = remoteCollectors.map((remote) => {
     keys(remote, ['host', 'label', 'url', 'key']);
     check(safeHost(remote.host) && !remoteHosts.has(remote.host) && feedKey(remote.key));
     remoteHosts.add(remote.host);
@@ -129,7 +129,9 @@ function normalizeFeed(feed) {
     check(URL.canParse(remote.url));
     const url = new URL(remote.url);
     check(['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash);
-  }
+    const { host, label, key } = remote;
+    return { host, ...(label === undefined ? {} : { label }), url: remote.url, key };
+  });
   if (feed.summarizer !== undefined) {
     keys(feed.summarizer, ['mode', 'openRouterModel', 'maxDailyCostUsd', 'minRefreshIntervalMs']);
   }

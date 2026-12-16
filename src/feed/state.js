@@ -1,10 +1,11 @@
-import { createHash } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { runtimePaths } from '../core/config.mjs';
 import { readLocalHealth } from '../core/health.mjs';
+import { hostRef } from '../core/privacy.mjs';
+import { capacity } from '../core/status.mjs';
 import { loadProvenanceStore, resolveCommitProvenance } from '../provenance.js';
-import { byRecency, getCommitDetails, scanRepo, watchFeed } from './git-scanner.js';
+import { byRecency, getCommitDetails, isCheckpointSubject, scanRepo, watchFeed } from './git-scanner.js';
 import { discoverProjects, githubProjectKey } from './projects.js';
 import { joinRemoteProvenance, loadLaunchBindings } from './remote-collector.js';
 
@@ -14,7 +15,7 @@ export const commitKey = ({ projectKey, sha }) => projectKey + ':' + sha;
 const statuses = new Set(['governed', 'manual', 'ungoverned_agent']);
 const entryKey = ({ projectKey, commitSha }) => commitKey({ projectKey, sha: commitSha });
 
-export function createLocalFeed(config, { env, now, onUpdate, readHealth = readLocalHealth }) {
+export function createLocalFeed(config, { env, now, onUpdate, readHealth = readLocalHealth, readCapacity = capacity }) {
   const { dir } = runtimePaths({}, env);
   let repos = [];
   let scans = new Map();
@@ -25,8 +26,10 @@ export function createLocalFeed(config, { env, now, onUpdate, readHealth = readL
   let serialized;
   let refreshAt = -Infinity;
   let healthAt = -Infinity;
+  let capacityAt = -Infinity;
   let provenanceSig;
   let health = {};
+  let fleetHosts = {};
   let closed = false;
   let running;
 
@@ -94,14 +97,26 @@ export function createLocalFeed(config, { env, now, onUpdate, readHealth = readL
       });
     }
     if (now() >= healthAt) {
-      health = readHealth();
+      health = readHealth() ?? {};
       healthAt = now() + 15000;
+    }
+    if (now() >= capacityAt) {
+      try {
+        const fleet = await readCapacity({ config, env, now, dryRun: true, readHealth: () => null, timeout: 2000 });
+        fleetHosts = fleet?.hosts ?? {};
+      } catch {
+        fleetHosts = {};
+      }
+      capacityAt = now() + 30000;
     }
     scans = nextScans;
     pathsByCommit = nextPaths;
     if (closed) return;
     const data = {
-      host: { ...publicHealth(health), id: 'local', label: config.feed.hostLabels.local ?? 'Local', online: true },
+      host: {
+        ...publicHealth(health), id: 'local', label: config.feed.hostLabels.local ?? 'Local', online: true,
+        workerSlots: publicSlots(fleetHosts.local?.available ? fleetHosts.local.workerSlots : null)
+      },
       trackingStartedAt: store.trackingStartedAt,
       projects: [...projects.values()],
       commits: ordered,
@@ -127,6 +142,7 @@ export function createLocalFeed(config, { env, now, onUpdate, readHealth = readL
   return {
     get snapshot() { return snapshot; },
     get bindings() { return bindings; },
+    get fleetHosts() { return fleetHosts; },
     refresh,
     async getDetails(projectKey, sha) {
       for (const repo of pathsByCommit.get(commitKey({ projectKey, sha })) ?? []) {
@@ -144,6 +160,16 @@ function publicHealth(host) {
   return {
     platform, freeDiskGib, swapUsedGib, swapUsedPct,
     memoryFreePct: memoryFreePct ?? (totalMemoryGib > 0 ? freeMemoryGib / totalMemoryGib * 100 : null)
+  };
+}
+
+function publicSlots(slots) {
+  const valid = (value) => Number.isSafeInteger(value) && value >= 0;
+  if (!valid(slots?.active)) return null;
+  return {
+    active: slots.active,
+    limit: valid(slots.limit) ? slots.limit : null,
+    remaining: valid(slots.remaining) ? slots.remaining : null
   };
 }
 
@@ -191,7 +217,7 @@ function activity(project, commits, summarizer, now) {
     activeBranches: new Set(week.flatMap(({ branches }) => branches)).size,
     sparkline7d,
     harnessMix: harnessMix(commits),
-    summary: summarizer.summarize(project.key, week.slice(0, 12))
+    summary: summarizer.summarize(project.key, week.length ? week : commits.slice(0, 12))
   };
 }
 
@@ -213,8 +239,7 @@ function statsFor(commits, now) {
 function recordedOrigin(row, source, labels) {
   if (!row.host || row.host === 'local') return source.label;
   for (const [id, label] of Object.entries(labels)) {
-    const ref = 'remote-' + createHash('sha256').update(id).digest('hex');
-    if (row.host === id || row.host === ref) return label;
+    if (row.host === id || row.host === hostRef(id)) return label;
   }
   return null;
 }
@@ -245,7 +270,7 @@ export function buildSnapshot(local, bridges, config, summarizer, now) {
       projects.set(key, p);
     }
     for (const commit of source.snapshot.commits) {
-      if (!projects.has(commit.projectKey)) continue;
+      if (!projects.has(commit.projectKey) || isCheckpointSubject(commit.subject)) continue;
       const key = commitKey(commit);
       const prior = merged.get(key);
       const item = prior ?? { commit, sources: new Set(), records: [] };
@@ -273,30 +298,41 @@ export function buildSnapshot(local, bridges, config, summarizer, now) {
     const record = sameDecision ? first : null;
     const origins = new Set((record ? candidates : []).map(({ row, source }) => recordedOrigin(row, source, labels)).filter(Boolean));
     const project = projects.get(commit.projectKey);
+    const sourceHosts = [...available];
+    const provenance = resolveCommitProvenance(commit, {
+      trackingStartedAt,
+      commits: record ? new Map([[commit.sha, record.row]]) : new Map()
+    }, labels);
     grouped.get(commit.projectKey).push({
       ...commit, projectName: project.displayName ?? project.name,
-      sourceHosts: [...available], originHost: origins.size === 1 ? [...origins][0] : null,
-      provenance: resolveCommitProvenance(commit, {
-        trackingStartedAt,
-        commits: record ? new Map([[commit.sha, record.row]]) : new Map()
-      }, labels)
+      sourceHosts, provenance,
+      originHost: origins.size === 1 ? [...origins][0] :
+        provenance.status === 'not_recorded' ? sourceHosts[0] ?? null : null
     });
   }
-  const commits = [];
+  const latest = [];
+  const rest = [];
   const cards = [];
+  // Reserve one timeline entry for each project before filling the remaining slots.
   for (const [key, group] of grouped) {
-    const recent = group.sort(byRecency).slice(0, config.feed.maxCommitsPerRepo);
-    commits.push(...recent);
-    cards.push(activity(projects.get(key), recent, summarizer, now));
+    group.sort(byRecency);
+    if (group.length) latest.push(group[0]);
+    rest.push(...group.slice(1, config.feed.maxCommitsPerRepo));
+    cards.push(activity(projects.get(key), group, summarizer, now));
   }
-  const visible = commits.sort(byRecency).slice(0, config.feed.maxTotalCommits);
+  const remaining = Math.max(0, config.feed.maxTotalCommits - latest.length);
+  const visible = [...latest, ...rest.sort(byRecency).slice(0, remaining)].sort(byRecency);
   return {
     generatedAt: new Date(now).toISOString(),
     trackingStartedAt,
-    hosts: sources.map(({ id, label, online, lastSeenAt, snapshot }) => ({
-      ...publicHealth(snapshot?.host ?? {}), id, label, online,
-      lastSeenAt: lastSeenAt ?? snapshot?.generatedAt ?? null
-    })),
+    hosts: sources.map(({ id, label, online, lastSeenAt, snapshot }) => {
+      const fleetHost = local.fleetHosts?.[hostRef(id)];
+      return {
+        ...publicHealth(snapshot?.host ?? {}), id, label, online,
+        lastSeenAt: lastSeenAt ?? snapshot?.generatedAt ?? null,
+        workerSlots: publicSlots(fleetHost?.available ? fleetHost.workerSlots : online ? snapshot?.host.workerSlots : null)
+      };
+    }),
     projects: cards, commits: visible, stats: statsFor(visible, now)
   };
 }

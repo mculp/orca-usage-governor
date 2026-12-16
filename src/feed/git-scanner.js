@@ -7,7 +7,9 @@ const exec = promisify(execFile);
 const diffFlags = ['--no-ext-diff', '--no-textconv'];
 const refFormat = '%(refname)%09%(objectname)%09%(symref)';
 const branchRefs = ['refs/heads', 'refs/remotes'];
+const checkpointRefs = 'refs/orca/';
 export const isCommitSha = (value) => typeof value === 'string' && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(value);
+export const isCheckpointSubject = (subject) => subject.startsWith('orca checkpoint ref=');
 export const byRecency = (a, b) => Date.parse(b.committedAt) - Date.parse(a.committedAt);
 
 export async function readGit(path, args) {
@@ -55,22 +57,29 @@ export async function scanRepo(path, limit, previous) {
     readGit(path, ['for-each-ref', '--format=' + refFormat]),
     readGit(path, ['worktree', 'list', '--porcelain', '-z'])
   ]);
-  const signature = limit + '\0' + refs + '\0' + worktrees;
+  const publicRefs = refs.trimEnd().split('\n').filter((line) => !line.startsWith(checkpointRefs));
+  const signature = limit + '\0' + publicRefs.join('\n') + '\0' + worktrees;
   if (signature === previous?.signature) return previous;
-  const branches = refs.trimEnd().split('\n').map((line) => line.split('\t'))
+  const branches = publicRefs.map((line) => line.split('\t'))
     .filter(([ref]) => branchRefs.some((prefix) => ref.startsWith(prefix + '/')));
   const originDefault = branches.find(([ref]) => ref === 'refs/remotes/origin/HEAD')?.[2];
-  const currentBranch = worktrees.split('\0').find((item) => item.startsWith('branch '))?.slice(7);
+  const currentBranch = worktrees.split('\0').find((item) => item.startsWith('branch refs/heads/'))?.slice(7);
   const defaultRef = originDefault ?? ['main', 'master', 'trunk']
     .flatMap((name) => ['refs/heads/' + name, 'refs/remotes/origin/' + name])
     .find((ref) => branches.some(([branch]) => branch === ref)) ?? currentBranch;
   const defaultBranch = defaultRef ? branchName(defaultRef) : null;
-  const raw = await readGit(path, [
-    'log', '--all', '--date-order', '-n', String(limit), '-z', '--format=%H%x00%h%x00%s%x00%b%x00%an%x00%cI',
-    '--no-color', '--no-notes', '--no-show-signature', '--diff-merges=first-parent',
-    '--numstat', '-M', ...diffFlags
-  ]);
-  const commits = parseLog(raw);
+  let commits;
+  // Backfill if a checkpoint is reachable through a regular branch or worktree HEAD.
+  for (let count = limit; ; count *= 2) {
+    const raw = await readGit(path, [
+      'log', '--exclude=' + checkpointRefs + '*', '--all', '--date-order', '-n', String(count), '-z',
+      '--format=%H%x00%h%x00%s%x00%b%x00%an%x00%cI', '--no-color', '--no-notes', '--no-show-signature',
+      '--diff-merges=first-parent', '--numstat', '-M', ...diffFlags
+    ]);
+    const parsed = parseLog(raw);
+    commits = parsed.filter(({ subject }) => !isCheckpointSubject(subject)).slice(0, limit);
+    if (commits.length === limit || parsed.length < count) break;
+  }
   // Resolve branch membership for each visible commit, including ancestors.
   // Batches bound subprocess concurrency even in repositories with many refs.
   for (let i = 0; i < commits.length; i += 8) {

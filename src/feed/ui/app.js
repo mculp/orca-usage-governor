@@ -352,10 +352,11 @@
     for (const host of S.hosts) {
       const label = host.label || host.id || 'host';
       const slots = host.workerSlots;
+      const slotCount = slots && Number.isFinite(slots.limit) ? `${slots.active}/${slots.limit}` : slots?.active;
       const lines = [
         `${label} · ${host.online ? 'online' : 'offline'}`,
         host.lastSeenAt ? `Last seen ${rel(host.lastSeenAt)}` : null,
-        slots ? `Worker slots ${slots.active}/${slots.limit} active · ${slots.remaining} free` : null,
+        slots ? `Worker slots ${slotCount} active${Number.isFinite(slots.remaining) ? ` · ${slots.remaining} free` : ''}` : null,
         [
           Number.isFinite(host.freeDiskGib) ? `Disk ${Math.round(host.freeDiskGib)} GiB free` : null,
           Number.isFinite(host.memoryFreePct) ? `Mem ${Math.round(host.memoryFreePct)}% free` : null,
@@ -373,7 +374,8 @@
       },
       h('span', { class: 'dot', 'aria-hidden': 'true' }),
       h('span', { text: label }),
-      slots ? h('span', { class: 'slots' }, h('b', { text: String(slots.active) }), `/${slots.limit}`) : null));
+      slots ? h('span', { class: 'slots' }, h('b', { text: String(slots.active) }),
+        Number.isFinite(slots.limit) ? `/${slots.limit}` : null) : null));
     }
     $.hosts.replaceChildren(...frag);
   }

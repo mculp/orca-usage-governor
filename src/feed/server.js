@@ -47,16 +47,8 @@ function detailRoute(path, root) {
   }
 }
 
-function collectorSnapshot(snapshot, limit) {
-  const commits = snapshot.commits.slice(0, limit);
-  const keys = new Set(commits.map(commitKey));
-  const provenance = snapshot.provenance.filter(({ projectKey, commitSha }) =>
-    keys.has(commitKey({ projectKey, sha: commitSha })));
-  return { ...snapshot, commits, provenance };
-}
-
 export async function startFeedServer(config = {}, {
-  collector = false, env = process.env, now = Date.now, port, fetcher = fetch, readHealth
+  collector = false, env = process.env, now = Date.now, port, fetcher = fetch, readHealth, readCapacity
 } = {}) {
   config = normalizeConfig({ ...config, feed: config.feed ?? {} });
   const { feed } = config;
@@ -74,7 +66,7 @@ export async function startFeedServer(config = {}, {
     stateDir: runtimePaths({}, env).dir, env, fetcher, now, onUpdate: publish
   });
   const local = createLocalFeed(config, {
-    env, now, readHealth,
+    env, now, readHealth, readCapacity,
     onUpdate(changed) {
       if (collector && !changed) return;
       publish();
@@ -84,7 +76,7 @@ export async function startFeedServer(config = {}, {
   function publish() {
     if (closed || !local.snapshot) return;
     if (collector) {
-      snapshot = collectorSnapshot(local.snapshot, feed.maxTotalCommits);
+      snapshot = local.snapshot;
       indexed = new Map(snapshot.commits.map((c) => [commitKey(c), c]));
       events.publish('snapshot', snapshot);
       return;

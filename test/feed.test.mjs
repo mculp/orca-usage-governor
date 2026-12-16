@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { normalizeConfig } from '../src/core/config.mjs';
+import { normalizeConfig, readConfig, saveConfig } from '../src/core/config.mjs';
+import { hostRef } from '../src/core/privacy.mjs';
 import { getCommitDetails, scanRepo } from '../src/feed/git-scanner.js';
 import { discoverProjects, githubProjectKey } from '../src/feed/projects.js';
 import { joinRemoteProvenance } from '../src/feed/remote-collector.js';
@@ -13,9 +14,10 @@ import { startFeedServer } from '../src/feed/server.js';
 import { createSummarizer, summarizeDeterministically } from '../src/feed/summarizer.js';
 import { recordCommitProvenance, recordLaunchBinding } from '../src/provenance.js';
 
-const git = (path, ...args) => execFileSync('git', ['-C', path, '-c', 'commit.gpgsign=false',
+const gitWithEnv = (env, path, ...args) => execFileSync('git', ['-C', path, '-c', 'commit.gpgsign=false',
   '-c', 'user.name=Fixture Author', '-c', 'user.email=fixture@example.test', ...args],
-{ encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+{ env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+const git = (...args) => gitWithEnv(process.env, ...args);
 const noHealth = () => ({ freeDiskGib: 48, memoryFreePct: 52, swapUsedGib: 0 });
 
 async function fixture(t) {
@@ -29,15 +31,17 @@ async function fixture(t) {
   return { root, repo };
 }
 
-async function commit(repo, subject, filename = 'sample.txt') {
+async function commit(repo, subject, filename = 'sample.txt', date) {
   await writeFile(join(repo, filename), subject + '\n');
   git(repo, 'add', '--', filename);
-  git(repo, 'commit', '-m', subject, '-m', 'Fixture commit body');
+  const env = date ? { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } : process.env;
+  gitWithEnv(env, repo, 'commit', '-m', subject, '-m', 'Fixture commit body');
   return git(repo, 'rev-parse', 'HEAD');
 }
 
 const envAt = (root, name) => ({
-  ...process.env, ORCA_CLI_COMMAND: join(root, 'orca-missing-in-fixture'), ORCA_GOVERNOR_STATE_DIR: join(root, name)
+  ...process.env, ORCA_CLI_COMMAND: join(root, 'orca-missing-in-fixture'), ORCA_GOVERNOR_STATE_DIR: join(root, name),
+  ORCA_GOVERNOR_CONFIG: join(root, name + '.json')
 });
 
 function start(t, config, env, options = {}) {
@@ -178,6 +182,18 @@ test('remote provenance joins exact dispatch, normalized session and host-scoped
   assert.equal(joinRemoteProvenance(conflict, [a], 'paired'), conflict);
 });
 
+test('scanner excludes checkpoint refs and fills the limit past reachable checkpoints', async (t) => {
+  const { repo } = await fixture(t);
+  const first = await commit(repo, 'Add export');
+  const hidden = git(repo, 'commit-tree', first + '^{tree}', '-p', first, '-m', 'Hidden checkpoint content');
+  git(repo, 'update-ref', 'refs/orca/checkpoints/fixture', hidden);
+  await commit(repo, 'orca checkpoint ref=refs/orca/checkpoints/fixture');
+  const next = await commit(repo, 'Fix export');
+  const scan = await scanRepo(repo, 2);
+  assert.deepEqual(scan.commits.map(({ sha }) => sha), [next, first]);
+  for (const { branches } of scan.commits) assert.deepEqual(branches, ['main']);
+});
+
 test('main serves the dashboard and streams Git and provenance updates with bounded history', async (t) => {
   const { root, repo } = await fixture(t);
   const first = await commit(repo, 'Initial commit');
@@ -195,6 +211,8 @@ test('main serves the dashboard and streams Git and provenance updates with boun
   const initial = await snapshot();
   assert.equal(initial.commits[0].provenance.status, 'not_recorded');
   assert.equal(initial.commits[0].provenance.model, null);
+  assert.equal(initial.commits[0].originHost, 'Local');
+  assert.equal(initial.hosts[0].workerSlots, null);
   assert.equal(initial.projects[0].sparkline7d.length, 7);
   const route = '/api/commit/' + encodeURIComponent(initial.projects[0].key) + '/';
   assert.equal((await fetch(feed.url + route + first).then((res) => res.json())).files[0].path, 'sample.txt');
@@ -214,6 +232,38 @@ test('main serves the dashboard and streams Git and provenance updates with boun
   const updated = await stream.next(({ type, data }) => type === 'commit' && data.commit.provenance.status === 'governed');
   assert.equal(updated.data.commit.provenance.model, 'fixture-model');
   assert.equal((await fetch(feed.url + '/api/refresh', { method: 'POST' })).status, 200);
+});
+
+test('active and quiet projects keep their own stats and a timeline commit under a global cap', async (t) => {
+  const { root, repo } = await fixture(t);
+  const quietRepo = join(root, 'quiet-repo');
+  await mkdir(quietRepo);
+  git(quietRepo, 'init', '-b', 'main');
+  git(quietRepo, 'config', 'core.hooksPath', join(root, 'no-hooks'));
+  await commit(quietRepo, '[OPS-15] Add hourly catch-up', 'sample.txt', '2026-11-07T12:00:00Z');
+  const quietLatest = await commit(quietRepo, '(OPS-16) Verify scheduled runs', 'sample.txt', '2026-11-08T12:00:00Z');
+  for (const hour of ['10', '11', '12']) {
+    await commit(repo, `Update export at ${hour}`, 'sample.txt', `2026-11-29T${hour}:00:00Z`);
+  }
+  const feed = await start(t, {
+    feed: { extraRepos: [{ path: repo }, { path: quietRepo }], maxTotalCommits: 2 }
+  }, envAt(root, 'timeline-state'), { now: () => Date.parse('2026-11-29T13:00:00Z') });
+  const snapshot = await fetch(feed.url + '/api/snapshot').then((r) => r.json());
+  assert.equal(snapshot.commits.length, 2);
+  assert.equal(snapshot.commits[1].sha, quietLatest);
+  assert.equal(snapshot.stats.totalCommitsLoaded, 2);
+  const quiet = snapshot.projects.find(({ name }) => name === 'quiet-repo');
+  assert.equal(quiet.commits24h, 0);
+  assert.equal(quiet.commits7d, 0);
+  assert.equal(Date.parse(quiet.lastCommitAt), Date.parse('2026-11-08T12:00:00Z'));
+  assert.deepEqual(quiet.sparkline7d, Array(7).fill(0));
+  assert.deepEqual(quiet.harnessMix, [{ key: 'not_recorded', label: 'Not Recorded', count: 2 }]);
+  assert.match(quiet.summary.text, /Last updated Nov 8.*verified scheduled runs.*added hourly catch-up.*across 2 commits/);
+  const active = snapshot.projects.find(({ name }) => name === 'sample-repo');
+  assert.equal(active.commits24h, 3);
+  assert.equal(active.commits7d, 3);
+  assert.equal(active.sparkline7d.reduce((sum, count) => sum + count, 0), 3);
+  assert.equal(active.summary.commitCount, 3);
 });
 
 test('collector authenticates all routes and bridges remote-only details, duplicates and presence', async (t) => {
@@ -242,8 +292,11 @@ test('collector authenticates all routes and bridges remote-only details, duplic
   assert.equal(joinRemoteProvenance(observed, [pathBinding], 'paired').matchSource, 'isolated_worktree');
   const key = 'fixture-shared-value';
   await assert.rejects(startFeedServer({ feed: {} }, { collector: true, env: collectorEnv }), /collectorKey/);
-  const collector = await start(t, { feed: { collectorKey: key, extraRepos: [{ path: remoteRepo }], pollIntervalMs: 150 } },
-    collectorEnv, { collector: true });
+  saveConfig({ feed: { collectorKey: key, extraRepos: [{ path: remoteRepo }], maxTotalCommits: 1, pollIntervalMs: 150 } }, collectorEnv);
+  const collector = await start(t, readConfig(collectorEnv), collectorEnv, {
+    collector: true,
+    readCapacity: () => ({ hosts: { local: { available: true, workerSlots: { active: 1, limit: 3, remaining: 2 } } } })
+  });
   const collectorApi = collector.url + '/api/collector/';
   const project = encodeURIComponent('github:example/sample-repo');
   for (const path of ['snapshot', 'events', 'commit/' + project + '/' + remoteOnly]) {
@@ -260,14 +313,31 @@ test('collector authenticates all routes and bridges remote-only details, duplic
   assert.equal((await collectorEvents.next()).type, 'connected');
   assert.equal((await collectorEvents.next()).type, 'snapshot');
 
-  const main = await start(t, {
+  saveConfig({
     feed: {
       extraRepos: [{ path: repo }], hostLabels: { local: 'Primary' },
       remoteCollectors: [{ host: 'paired', label: 'Paired', url: collector.url, key }], pollIntervalMs: 150
     }
   }, localEnv);
+  const config = readConfig(localEnv);
+  assert.equal(config.feed.remoteCollectors[0].key, key);
+  for (const env of [localEnv, collectorEnv]) {
+    const displayed = execFileSync(process.execPath, ['bin/orca-governor.mjs', 'config'], { env, encoding: 'utf8' });
+    assert(!displayed.includes(key));
+  }
+  const main = await start(t, config, localEnv, {
+    readCapacity: () => ({ hosts: {
+      local: { available: true, workerSlots: { active: 2, limit: 4, remaining: 2 } },
+      [hostRef('paired')]: { available: false, workerSlots: { active: 0, limit: 3, remaining: null } }
+    } })
+  });
   const snapshot = () => fetch(main.url + '/api/snapshot').then((r) => r.json());
   const merged = await until(snapshot, (data) => data.commits?.length === 2);
+  const paired = merged.hosts.find(({ id }) => id === 'paired');
+  assert.equal(paired.online, true);
+  assert.ok(paired.lastSeenAt);
+  assert.deepEqual(paired.workerSlots, { active: 1, limit: 3, remaining: 2 });
+  assert.deepEqual(merged.hosts[0].workerSlots, { active: 2, limit: 4, remaining: 2 });
   assert.equal(merged.projects.length, 1);
   assert.deepEqual(merged.projects[0].hosts, ['Primary', 'Paired']);
   assert.deepEqual(merged.commits.find((c) => c.sha === common).sourceHosts, ['Primary', 'Paired']);
@@ -294,14 +364,57 @@ test('collector authenticates all routes and bridges remote-only details, duplic
   assert.equal(reconnected.hosts.find(({ id }) => id === 'paired').online, true);
 });
 
+test('a failing event stream keeps authenticated collectors online while snapshots are reachable', async (t) => {
+  const { root, repo } = await fixture(t);
+  const sha = await commit(repo, 'Add remote reporting');
+  const key = 'fixture-collector-key';
+  const collector = await start(t, { feed: { collectorKey: key, extraRepos: [{ path: repo }] } },
+    envAt(root, 'stream-collector'), { collector: true });
+  const log = t.mock.method(console, 'error', () => {});
+  let snapshots = 0;
+  const main = await start(t, {
+    feed: { remoteCollectors: [
+      { host: 'paired', url: collector.url, key },
+      { host: 'unauthorized', url: collector.url, key: 'fixture-wrong-key' }
+    ] }
+  }, envAt(root, 'stream-main'), {
+    async fetcher(url, options) {
+      if (url.endsWith('/events')) throw new Error('Fixture failure mentioning ' + key);
+      const response = await fetch(url, options);
+      if (response.ok) snapshots++;
+      return response;
+    }
+  });
+  await until(() => log.mock.calls.map(({ arguments: args }) => args.join(' ')), (lines) =>
+    lines.some((line) => /paired events: connection failed/.test(line)) &&
+    lines.some((line) => /unauthorized snapshot: HTTP 401/.test(line)) && snapshots >= 2);
+  const data = await fetch(main.url + '/api/snapshot').then((r) => r.json());
+  assert.equal(data.hosts.find(({ id }) => id === 'paired').online, true);
+  assert.equal(data.hosts.find(({ id }) => id === 'unauthorized').online, false);
+  assert.equal(data.commits[0].sha, sha);
+  assert.equal(data.commits[0].originHost, 'paired');
+  assert(!JSON.stringify(log.mock.calls.map(({ arguments: args }) => args)).includes(key));
+});
+
 test('summaries are deterministic by default and optional LLM summaries cache, cool down and honor spend', async (t) => {
   const { root } = await fixture(t);
   const commits = [{ sha: 'a'.repeat(40), subject: 'Fix export', diffstat: { files: 2, insertions: 4, deletions: 1 } }];
   const summary = summarizeDeterministically(commits, 'fixture-date');
   assert.equal(summary.mode, 'deterministic');
   assert.equal(summary.filesChanged, 2);
-  assert.equal(summary.highlights.length, 2);
-  assert.match(summary.text, /Fix export/);
+  assert.deepEqual(summary.highlights, ['Fix export']);
+  assert.match(summary.text, /fixed export across 1 commit \(\+4 \/ -1 lines\)/);
+  const themes = summarizeDeterministically([
+    { subject: 'Merge pull request #41 from example/feature' },
+    { subject: '[PRJ-29] Add a live feed', diffstat: { files: 2, insertions: 15669, deletions: 190 } },
+    { subject: '(PRJ-30) Add provenance tracking' },
+    { subject: 'PRJ-31: fix(ui): favicon' },
+    { subject: 'Fix favicon.' }
+  ]);
+  assert.deepEqual(themes.highlights, ['Add a live feed', 'Add provenance tracking', 'favicon']);
+  assert.match(themes.text, /added a live feed and provenance tracking,? and fixed favicon across 5 commits \(\+15,669 \/ -190 lines\)/);
+  assert.match(summarizeDeterministically([{ subject: 'Merge pull request #41 from example/feature' }]).text,
+    /merged pull request #41 across 1 commit/);
   const settings = { mode: 'openrouter', openRouterModel: 'example/model', minRefreshIntervalMs: 120000, maxDailyCostUsd: 0.01 };
   let calls = 0;
   const opts = {
