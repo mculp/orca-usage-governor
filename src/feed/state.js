@@ -57,7 +57,7 @@ async function repositoryIdentities(repos, setups) {
 
 export function createLocalFeed(config, { env, now, onUpdate, readHealth = readLocalHealth, readCapacity = capacity }) {
   const { dir } = runtimePaths({}, env);
-  const readOrcaFacts = createOrcaDbReader({ orcaDataDir: env.ORCA_DATA_DIR ?? env.ORCA_USER_DATA_PATH });
+  const readOrcaFacts = createOrcaDbReader({ env });
   let repos = [];
   let reposById = new Map();
   let lastOrcaFacts;

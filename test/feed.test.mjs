@@ -439,6 +439,7 @@ test('collector joins paired Orca session facts with primary decisions and verif
   const prefix = historical.slice(0, Math.max(7, historical.search(/[a-f]/) + 1));
   const routed = await commit(repo, 'Late tracked change', 'routed.txt', date);
   const direct = await commit(repo, 'Direct agent change', 'direct.txt', date);
+  const override = await commit(repo, 'Paired override change', 'override.txt', date);
   const collectorEnv = envAt(root, 'collector');
   const localEnv = envAt(root, 'primary');
   await writeFile(collectorEnv.ORCA_CLI_COMMAND, '#!/usr/bin/env node\nconsole.log(' + JSON.stringify(JSON.stringify({
@@ -458,7 +459,8 @@ test('collector joins paired Orca session facts with primary decisions and verif
       created_at TEXT, updated_at TEXT, status TEXT);
     CREATE TABLE messages (type TEXT, payload TEXT, subject TEXT, body TEXT, created_at TEXT);
     INSERT INTO dispatch_contexts VALUES
-      ('paired-launch','routed-session',NULL,NULL,NULL,'2026-01-03T05:00:00Z','2026-01-03T05:08:00Z','completed');
+      ('paired-launch','routed-session',NULL,NULL,NULL,'2026-01-03T05:00:00Z','2026-01-03T05:08:00Z','completed'),
+      ('paired-override',NULL,NULL,NULL,NULL,'2026-01-03T05:00:00Z','2026-01-03T05:08:00Z','completed');
     INSERT INTO worker_dispatches VALUES
       ('paired-launch','repo-fixture::${repo.replaceAll("'", "''")}','[]','2026-01-03T05:00:00Z','2026-01-03T05:08:00Z');
     INSERT INTO messages VALUES
@@ -467,6 +469,18 @@ test('collector joins paired Orca session facts with primary decisions and verif
   for (const [commitSha, sessionId] of [[routed, 'routed-session'], [direct, 'direct-session']]) {
     recordCommitProvenance({ commitSha, committedAt: date, env: { ORCA_AGENT_SESSION_ID: sessionId } }, { env: collectorEnv });
   }
+  recordLaunchBinding({ dispatchId: 'paired-override', decisionId: 'override-decision', host: 'local',
+    harness: 'codex', model: 'fixture-model', effort: 'high', overrideUsed: true }, { env: collectorEnv });
+  const exact = recordCommitProvenance({ commitSha: override, committedAt: date, host: 'local',
+    env: { ORCA_DISPATCH_ID: 'paired-override' } }, { env: collectorEnv });
+  assert.equal(exact.provenanceStatus, 'governed');
+  assert.equal(exact.callerActor, null);
+  assert.equal(exact.placementHost, 'local');
+  await mkdir(localEnv.ORCA_DATA_DIR);
+  execFileSync('sqlite3', [join(localEnv.ORCA_DATA_DIR, 'orchestration.db'), `
+    CREATE TABLE remote_dispatches (dispatch_id TEXT PRIMARY KEY, worktree_id TEXT, last_report TEXT,
+      created_at TEXT, updated_at TEXT, status TEXT, creator_handle TEXT);
+    INSERT INTO remote_dispatches VALUES ('paired-override',NULL,NULL,NULL,NULL,'completed','bot:bot-alpha');`]);
   await mkdir(localEnv.ORCA_GOVERNOR_STATE_DIR);
   await writeFile(join(localEnv.ORCA_GOVERNOR_STATE_DIR, 'decisions.jsonl'), JSON.stringify({
     action: 'launched', dispatchId: 'paired-launch', decisionId: 'paired-decision', host: 'paired',
@@ -482,24 +496,32 @@ test('collector joins paired Orca session facts with primary decisions and verif
   assert(!JSON.stringify(raw.orcaFacts).includes('sentinel'));
   assert(!JSON.stringify(raw.orcaFacts).includes(repo));
   assert.equal(raw.orcaFacts.dispatchWorktrees['paired-launch'].resolvedPrefixes[prefix], historical);
-  const config = normalizeConfig({ feed: { remoteCollectors: [{ host: 'paired', url: collector.url, key }] } });
+  assert.equal(raw.orcaFacts.dispatchWorktrees['paired-override'].creatorActor, null);
+  const config = normalizeConfig({ feed: { hostLabels: { local: 'Primary', paired: 'Paired runner' },
+    remoteCollectors: [{ host: 'paired', url: collector.url, key }] } });
   const primary = await start(t, config, localEnv);
   const snapshot = await until(() => fetch(primary.url + '/api/snapshot').then((response) => response.json()),
     ({ commits }) => commits?.some(({ sha, provenance }) =>
       sha === historical && provenance.matchSource === 'historical_worker_report') &&
       commits.some(({ sha, provenance }) => sha === routed && provenance.matchSource === 'orca_session_dispatch') &&
       commits.some(({ sha, provenance }) => sha === direct && provenance.model === 'gemini-fixture'));
-  assert.equal(snapshot.commits.length, 3);
-  for (const { sourceHosts } of snapshot.commits) assert.deepEqual(sourceHosts, ['paired']);
+  assert.equal(snapshot.commits.length, 4);
+  for (const { sourceHosts } of snapshot.commits) assert.deepEqual(sourceHosts, ['Paired runner']);
   const commits = new Map(snapshot.commits.map((row) => [row.sha, row.provenance]));
   assert.equal(commits.get(historical).matchSource, 'historical_worker_report');
   assert.equal(commits.get(historical).placementHost, hostRef('paired'));
   assert.equal(commits.get(routed).matchSource, 'orca_session_dispatch');
   assert.equal(commits.get(routed).model, 'claude-opus-5-5');
+  const resolved = commits.get(override);
+  assert.equal(resolved.status, 'governed');
+  assert.equal(resolved.matchSource, 'dispatch_id');
+  assert.equal(resolved.callerActor, 'bot-alpha');
+  assert.equal(resolved.placementHost, hostRef('paired'));
+  assert.equal(resolved.reasonText, 'Override by bot-alpha (governor did not choose): requested Codex / fixture-model (high) — no override reason recorded. Placed on Paired runner.');
   assert.deepEqual([commits.get(direct).status, commits.get(direct).harness, commits.get(direct).model, commits.get(direct).effort],
     ['ungoverned_agent', 'antigravity', 'gemini-fixture', 'high']);
-  assert.equal(snapshot.stats.governedCount, 2);
-  assert.equal(snapshot.stats.offloadedCount, 2);
+  assert.equal(snapshot.stats.governedCount, 3);
+  assert.equal(snapshot.stats.offloadedCount, 3);
   assert.equal(snapshot.stats.ungovernedAgentCount, 1);
   assert.deepEqual(snapshot.stats.harnessBreakdown.find(({ key }) => key === 'ungoverned_agent'),
     { key: 'ungoverned_agent', label: 'Ungoverned Agent', count: 1 });

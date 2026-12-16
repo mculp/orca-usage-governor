@@ -37,9 +37,9 @@ function parseLog(raw) {
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     if (isCommitSha(token)) {
-      const [shortSha, subject, body, authorName, committedAt] = tokens.slice(i + 1, i + 6);
-      i += 5;
-      current = { sha: token, shortSha, subject, body: body.trimEnd(), authorName, committedAt,
+      const [shortSha, subject, body, authorName, committedAt, parents] = tokens.slice(i + 1, i + 7);
+      i += 6;
+      current = { sha: token, shortSha, subject, body: body.trimEnd(), authorName, committedAt, isMerge: parents.includes(' '),
         files: [], diffstat: { files: 0, insertions: 0, deletions: 0 } };
       commits.push(current);
     } else {
@@ -83,7 +83,7 @@ export async function scanRepo(path, limit, previous) {
   for (let count = limit; ; count *= 2) {
     const raw = await readGit(path, [
       'log', '--exclude=' + checkpointRefs + '*', '--all', '--date-order', '-n', String(count), '-z',
-      '--format=%H%x00%h%x00%s%x00%b%x00%an%x00%cI', '--no-color', '--no-notes', '--no-show-signature',
+      '--format=%H%x00%h%x00%s%x00%b%x00%an%x00%cI%x00%P', '--no-color', '--no-notes', '--no-show-signature',
       '--diff-merges=first-parent', '--numstat', '-M', ...diffFlags
     ]);
     const parsed = parseLog(raw);

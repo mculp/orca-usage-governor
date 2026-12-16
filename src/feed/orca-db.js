@@ -171,6 +171,10 @@ export function createOrcaDbReader({
     const profiles = hasCreators ? await readBotProfiles(env) : [];
     const bots = workspaceBots ?? (hasCreators ? await readWorkspaceBots(env, profiles) : new Map());
     const sessionModels = new Map();
+    const workspaceActor = (sessionId) => {
+      const workspaceId = sessionModels.get(normalizeSessionId(sessionId))?.workspaceId;
+      return typeof workspaceId === 'string' ? sanitizeCallerActor(bots.get(workspaceId.replace(/^id:/, '')), env) : null;
+    };
     const sessionDispatches = new Map();
     const dispatchMeta = new Map();
     const contextsById = new Map(contexts.map((row) => [row.dispatchId, row]));
@@ -209,13 +213,10 @@ export function createOrcaDbReader({
       const reportedShas = [...new Set([...(shasById.get(dispatchId) ?? []), ...reportShas(remote?.lastReport)])].sort();
       const followUpOf = context?.followUpOf ?? null;
       const retryOf = context?.retryOf ?? null;
-      const creatorSessionId = normalizeSessionId(context?.creatorSessionId) ?? normalizeSessionId(remote?.creatorSessionId);
-      const creatorWorkspaceId = sessionModels.get(creatorSessionId)?.workspaceId;
       const creatorHandle = context?.creatorHandle || remote?.creatorHandle;
       const starterPerson = context?.starterPerson ?? remote?.starterPerson;
       const handleBot = typeof creatorHandle === 'string' && creatorHandle.startsWith('bot:') ? creatorHandle.slice(4) : null;
-      const workspaceActor = typeof creatorWorkspaceId === 'string' && bots.get(creatorWorkspaceId.replace(/^id:/, ''));
-      const creatorActor = sanitizeCallerActor(workspaceActor, env) ??
+      const creatorActor = workspaceActor(context?.creatorSessionId) ?? workspaceActor(remote?.creatorSessionId) ??
         botDisplay(handleBot, profiles) ?? sanitizeCallerActor(handleBot, env) ??
         (starterPerson === 'owner' ? 'owner' : null);
       dispatchMeta.set(dispatchId, {

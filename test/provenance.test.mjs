@@ -330,16 +330,17 @@ test('Orca resolves override callers from creator workspaces before dispatch fal
     INSERT INTO dispatch_contexts VALUES
       ('history',NULL,NULL,NULL,NULL,NULL,NULL,'dispatched','orca_session_id:creator','bot:Other Bot','owner',NULL),
       ('owner',NULL,NULL,NULL,NULL,NULL,NULL,'dispatched',NULL,'peer:fixture','owner',NULL),
-      ('unknown',NULL,NULL,NULL,NULL,NULL,NULL,'dispatched',NULL,'peer:fixture',NULL,'owner');
+      ('unknown',NULL,NULL,NULL,NULL,NULL,NULL,'dispatched',NULL,'peer:fixture',NULL,'owner'),
+      ('remote',NULL,NULL,NULL,NULL,NULL,NULL,'dispatched','unknown-creator',NULL,NULL,NULL);
     CREATE TABLE remote_dispatches (dispatch_id TEXT, worktree_id TEXT, last_report TEXT, status TEXT,
       created_at TEXT, updated_at TEXT, creator_orca_session_id TEXT, creator_handle TEXT);
-    INSERT INTO remote_dispatches VALUES ('remote',NULL,NULL,'completed',NULL,NULL,NULL,'bot:Remote Bot');`);
+    INSERT INTO remote_dispatches VALUES ('remote',NULL,NULL,'completed',NULL,NULL,'orca_session_id:creator','bot:Remote Bot');`);
   const workspaceBots = new Map([['folder:sample', 'Sample Bot']]);
   const facts = await createOrcaDbReader({ orcaDataDir: cwd, workspaceBots, env })();
   assert.equal(facts.dispatchMeta.get('history').creatorActor, 'Sample Bot');
   assert.equal(facts.dispatchMeta.get('owner').creatorActor, 'owner');
   assert.equal(facts.dispatchMeta.get('unknown').creatorActor, null);
-  assert.equal(facts.dispatchMeta.get('remote').creatorActor, 'Remote Bot');
+  assert.equal(facts.dispatchMeta.get('remote').creatorActor, 'Sample Bot');
   bind({ dispatchId: 'history', overrideUsed: true });
   record('historical-override', { ORCA_DISPATCH_ID: 'history' });
   assert.match(loadProvenanceStore(options).commits.get('historical-override').reasonText, /Manual override/);
@@ -354,6 +355,29 @@ test('Orca resolves override callers from creator workspaces before dispatch fal
     ...deps, workspaceBots, env: { ...env, ORCA_DATA_DIR: cwd, ORCA_AGENT_SESSION_ID: 'orca_session_id:creator' }
   });
   assert.equal(launched.callerActor, 'Sample Bot');
+});
+
+test('governed rewrites inherit missing override attribution from the root dispatch and binding', (t) => {
+  const { options, bind, record } = setup(t);
+  bind({ dispatchId: 'root', overrideUsed: true, overrideReason: 'Compare compiler output' });
+  bind({ dispatchId: 'follow-up', overrideUsed: true });
+  record('original', { ORCA_DISPATCH_ID: 'follow-up' }, { host: 'local' });
+  recordRewriteProvenance([{ oldSha: 'original', newSha: 'rewritten' }], {}, options);
+  const store = loadProvenanceStore(options);
+  assert.match(store.commits.get('rewritten').reasonText, /caller and override reason were not recorded/);
+  const facts = indexOrcaProvenance([
+    { host: 'local', summary: { dispatchWorktrees: { root: { creatorActor: 'bot-alpha' } } } },
+    { host: 'paired', summary: { dispatchWorktrees: {
+      root: { creatorActor: null }, 'follow-up': { followUpOf: 'root', creatorActor: null }
+    } } }
+  ], loadProvenanceLaunches(options));
+  const resolved = resolveCommitProvenance({ sha: 'rewritten', committedAt: originTime }, store,
+    { local: 'Primary', paired: 'Paired runner' }, { orcaFacts: facts, sourceHost: 'paired' });
+  assert.equal(resolved.matchSource, 'rewrite_chain');
+  assert.equal(resolved.dispatchId, 'follow-up');
+  assert.equal(resolved.callerActor, 'bot-alpha');
+  assert.equal(resolved.overrideReason, 'Compare compiler output');
+  assert.match(resolved.reasonText, /^Override by bot-alpha .*Compare compiler output\. Placed on Paired runner\.$/);
 });
 
 test('paired worker fallback uses the exact dispatch and keeps raw launch details private', async (t) => {

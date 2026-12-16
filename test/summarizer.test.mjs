@@ -106,30 +106,30 @@ async function codexFixture(t, settings = {}, options = {}) {
   return { open, file };
 }
 
-test('persists Codex summaries, reuses the top 30 SHA fingerprint, and refreshes after cooldown', async (t) => {
+test('persists Codex summaries, reuses the top 60 non-merge SHA fingerprint, and refreshes after cooldown', async (t) => {
   let time = now;
   let calls = 0;
   const { open, file } = await codexFixture(t, { minRefreshIntervalMs: 180000 }, {
     now: () => time, runCodex: () => ++calls === 1 ? JSON.stringify(report) : JSON.stringify(filter)
   });
-  const commits = Array.from({ length: 31 }, (_, i) => row(String(i)));
+  const commits = Array.from({ length: 61 }, (_, i) => row(String(i)));
   const summarizer = open();
   assert.equal(summarizer.summarize('repo', commits).mode, 'deterministic');
   assert.equal(calls, 0);
   await flush();
   const first = summarizer.summarize('repo', commits);
   assert.deepEqual(first, { ...report, mode: 'codex', model: 'gpt-6-luna', stale: false, staleReason: null,
-    updatedAt: new Date(now).toISOString(), commitCount: 30, filesChanged: 30, insertions: 360, deletions: 60 });
+    updatedAt: new Date(now).toISOString(), commitCount: 60, filesChanged: 60, insertions: 720, deletions: 120 });
   const { repo: entry } = JSON.parse(await readFile(file, 'utf8'));
-  assert.equal(entry.fingerprint, createHash('sha256').update(commits.slice(0, 30).map(({ sha }) => sha).join(',')).digest('hex'));
+  assert.equal(entry.fingerprint, createHash('sha256').update(commits.slice(0, 60).map(({ sha }) => sha).join(',')).digest('hex'));
   assert.equal(entry.stale, false);
   assert.equal((await stat(file)).mode & 0o777, 0o600);
   summarizer.close();
 
   const restarted = open();
   const sameShas = commits.map((item) => ({ ...item, subject: 'Changed display metadata' }));
-  assert.deepEqual(restarted.summarize('repo', [...sameShas.slice(0, 30), row('older')]), first);
-  const changed = [row('new', 'Add date filters to calendar reports'), ...commits];
+  assert.deepEqual(restarted.summarize('repo', [row('merge', 'Merge pull request #1'), ...sameShas.slice(0, 60), row('older')]), first);
+  const changed = commits.with(44, row('new', 'Add date filters to calendar reports'));
   time += 179999;
   const stale = { ...first, stale: true, staleReason: 'refreshing' };
   assert.deepEqual(restarted.summarize('repo', changed), stale);
@@ -144,6 +144,26 @@ test('persists Codex summaries, reuses the top 30 SHA fingerprint, and refreshes
   assert.equal(fresh.stale, false);
   assert.equal(fresh.updatedAt, new Date(time).toISOString());
   assert.equal(JSON.parse(await readFile(file, 'utf8')).repo.updatedAt, fresh.updatedAt);
+});
+
+test('Codex sees the 45th non-merge commit and receives body snippets for the latest 25', async (t) => {
+  let prompt;
+  const { open } = await codexFixture(t, {}, { runCodex: (input) => { prompt = input; return report; } });
+  const commits = Array.from({ length: 74 }, (_, i) => ({
+    ...row(String(i + 1), `Feature ${i + 1}`),
+    body: `Details for feature ${i + 1}`,
+    committedAt: new Date(now - i * 60000).toISOString()
+  }));
+  commits.unshift({ ...row('merge', 'Integrate feature branch'), isMerge: true });
+  open().summarize('repo', commits);
+  await flush();
+  assert.match(prompt, /across the entire recent window/);
+  const rows = JSON.parse(prompt.split('Commit excerpts (newest first):\n')[1]);
+  assert.equal(rows.length, 60);
+  assert.deepEqual(rows[24], ['2026-12-16', 'Feature 25', 'Details for feature 25']);
+  assert.deepEqual(rows[25], ['2026-12-16', 'Feature 26']);
+  assert.deepEqual(rows[44], ['2026-12-16', 'Feature 45']);
+  assert.deepEqual(rows.at(-1), ['2026-12-16', 'Feature 60']);
 });
 
 test('unavailable Codex and invalid results preserve the last good summary and its timestamp', async (t) => {
@@ -227,8 +247,7 @@ test('prompts for quiet projects use dated, cleaned and bounded commit evidence'
   assert.match(prompt, /latest commit was Nov 8, 2026/);
   assert.doesNotMatch(prompt, /TICKET-123|Co-authored-by|example\/topic/);
   const rows = JSON.parse(prompt.split('Commit excerpts (newest first):\n')[1]);
-  assert.equal(rows.length, 14);
-  assert.equal(rows[0].subject, 'Allow sharing reports');
-  assert.deepEqual(rows[1], { date: 'Nov 8, 2026', subject: 'Add export option 0', body: 'Opens a file picker.', filesChanged: 1 });
-  assert.equal(rows.at(-1).subject, 'Add export option 12');
+  assert.equal(rows.length, 15);
+  assert.deepEqual(rows[0], ['2026-11-08', 'Add export option 0', 'Opens a file picker.']);
+  assert.deepEqual(rows.at(-1), ['2026-11-08', 'Add export option 14']);
 });

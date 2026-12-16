@@ -384,6 +384,7 @@ export function indexOrcaProvenance(sources, launchDecisions, now = Date.now(), 
   const sessionModels = new Map();
   const sessionDispatches = new Map();
   const dispatches = new Map();
+  const dispatchActors = new Map();
   const worktrees = new Map();
   const reports = new Map();
   const decisions = new Map();
@@ -405,12 +406,15 @@ export function indexOrcaProvenance(sources, launchDecisions, now = Date.now(), 
     for (const [dispatchId, dispatch] of Object.entries(summary?.dispatchWorktrees ?? {})) {
       const fact = { ...dispatch, dispatchId, host };
       addFact(dispatches, dispatchId, fact);
+      // Sources are primary-first. Keep the first usable creator while retaining host-specific evidence.
+      const actor = sanitizeCallerActor(dispatch.creatorActor);
+      if (actor && !dispatchActors.has(dispatchId)) dispatchActors.set(dispatchId, actor);
       if (!decisions.get(dispatchId)?.some((row) => row.log)) continue;
       if (dispatch.isIsolatedWorktree && dispatch.worktreePathHash) addFact(worktrees, dispatch.worktreePathHash, fact);
       for (const sha of dispatch.reportedShas ?? []) addFact(reports, sha, fact);
     }
   }
-  return { sessionModels, sessionDispatches, dispatches, worktrees, reports, decisions, now, projectShas };
+  return { sessionModels, sessionDispatches, dispatches, dispatchActors, worktrees, reports, decisions, now, projectShas };
 }
 
 function addFact(index, key, value) {
@@ -432,7 +436,7 @@ function launchFor(decisions, id, logOnly = false) {
   return binding ? { ...binding, ...Object.fromEntries(Object.entries(first).filter(([, value]) => value != null)) } : first;
 }
 
-function uniqueLaunch(matches) {
+function uniqueMatch(matches) {
   return matches.size === 1 ? matches.values().next().value : null;
 }
 
@@ -457,7 +461,7 @@ function sessionLaunch(sessionId, committed, facts) {
       }
     }
   }
-  return uniqueLaunch(matches);
+  return uniqueMatch(matches);
 }
 
 function historicalLaunch(commit, sha, committed, facts) {
@@ -477,7 +481,7 @@ function historicalLaunch(commit, sha, committed, facts) {
       if (committed >= lower && committed <= upper) matches.set(dispatchId, launchFor(facts.decisions, dispatchId, true));
     }
   }
-  return uniqueLaunch(matches);
+  return uniqueMatch(matches);
 }
 
 function resolveOrcaDecision(commit, row, facts, sourceHost) {
@@ -496,7 +500,7 @@ function resolveOrcaDecision(commit, row, facts, sourceHost) {
       matches.set(dispatch.dispatchId, launchFor(facts.decisions, dispatch.dispatchId, true));
     }
   }
-  const decision = uniqueLaunch(matches);
+  const decision = uniqueMatch(matches);
   return decision && { decision, matchSource: 'orca_worktree_dispatch' };
 }
 
@@ -515,13 +519,35 @@ export function recordRewriteProvenance(pairs, _context = {}, options = {}) {
   return rewritten;
 }
 
+function overrideAttribution(row, facts) {
+  let callerActor = sanitizeCallerActor(row.callerActor);
+  let overrideReason = sanitizeOverrideReason(row.overrideReason);
+  let ids = [row.dispatchId ?? row.observedDispatchId].filter(Boolean);
+  const visited = new Set();
+  while (facts && ids.length && (!callerActor || !overrideReason)) {
+    const launches = ids.flatMap((id) => {
+      if (!visited.size && row.decisionId) {
+        return (facts.decisions.get(id) ?? []).filter((launch) => launch.decisionId === row.decisionId);
+      }
+      return launchFor(facts.decisions, id) ?? [];
+    });
+    callerActor ??= uniqueMatch(new Set(launches.map((launch) => sanitizeCallerActor(launch.callerActor)).filter(Boolean))) ??
+      uniqueMatch(new Set(ids.map((id) => facts.dispatchActors.get(id)).filter(Boolean)));
+    overrideReason ??= uniqueMatch(new Set(launches.map((launch) => sanitizeOverrideReason(launch.overrideReason)).filter(Boolean)));
+    for (const id of ids) visited.add(id);
+    const parents = ids.flatMap((id) => (facts.dispatches.get(id) ?? []).flatMap(dispatchParents));
+    ids = [...new Set(parents.filter((id) => !visited.has(id)))];
+  }
+  return { callerActor, overrideReason };
+}
+
 export function resolveCommitProvenance(commit, store, hostLabels = {}, { orcaFacts, sourceHost, bindingFallback } = {}) {
   let row = store.commits.get(commit.sha ?? commit.commitSha);
   const labels = { ...hostLabels, ...Object.fromEntries(Object.entries(hostLabels).map(([id, name]) => [hostRef(id), name])) };
   if (row?.provenanceStatus !== 'governed' && orcaFacts) {
     const match = resolveOrcaDecision(commit, row, orcaFacts, sourceHost);
     if (match) {
-      row = { ...match.decision, ...formatDecisionReason(match.decision, labels),
+      row = { ...match.decision,
         placementHost: match.decision.host, provenanceStatus: 'governed', matchSource: match.matchSource };
     }
   }
@@ -544,27 +570,36 @@ export function resolveCommitProvenance(commit, store, hostLabels = {}, { orcaFa
           'Ungoverned agent launch — no governor decision recorded.' };
     }
   }
+  const pairedHost = sourceHost && sourceHost !== 'local' ? sourceHost : null;
+  let placement = row?.placementHost ?? row?.targetHost;
+  const pairedLocalPlacement = pairedHost && row?.provenanceStatus === 'governed' && (placement ?? row.host) === 'local';
+  if (pairedLocalPlacement) placement = pairedHost;
+  if (pairedHost && row?.host === 'local') row = { ...row, host: pairedHost };
   if (row?.overrideUsed === true) {
-    const actors = new Set((orcaFacts?.dispatches.get(row.dispatchId) ?? [])
-      .map((fact) => sanitizeCallerActor(fact.creatorActor)).filter(Boolean));
-    row = { ...row, callerActor: sanitizeCallerActor(row.callerActor) ?? (actors.size === 1 ? [...actors][0] : null),
-      overrideReason: sanitizeOverrideReason(row.overrideReason) };
+    row = { ...row, ...overrideAttribution(row, orcaFacts) };
   }
   const chosen = selection(row ?? {});
   const before = !store.trackingStartedAt || time(commit.committedAt) < time(store.trackingStartedAt);
-  const reason = row ? formatDecisionReason(row.overrideUsed === true
-    ? { ...row, targetHost: row.placementHost ?? row.targetHost } : row, labels) : {
+  const reason = row ? formatDecisionReason({ ...row, targetHost: placement }, labels) : {
     reasonText: before
       ? 'Not recorded — committed before provenance tracking started.'
       : 'Not recorded — no provenance record captured for this commit.',
     reasonFactors: []
   };
-  const placement = row?.placementHost ?? row?.targetHost;
   const placementHost = /^remote-[a-f0-9]{64}$/.test(placement) ? placement : hostRef(placement);
   const hostLabel = placementHost && label(labels, placementHost);
-  const withHostLabel = (value) => hostLabel && typeof value === 'string'
-    ? value.replace(/(Placed on |Automatically offloaded to )(a paired host|the local host)/g, (_, lead) => lead + hostLabel)
-    : value;
+  // Keep the recorded decision details while replacing collector-local placement wording.
+  const withHostLabel = (value) => {
+    if (!hostLabel || typeof value !== 'string') return value;
+    const hosts = ['a paired host', 'the local host', ...(pairedLocalPlacement ? ['Local', labels.local] : [])];
+    for (const host of new Set(hosts.filter(Boolean))) {
+      for (const lead of ['Placed on ', 'Automatically offloaded to ']) {
+        if (value === lead + host) return lead + hostLabel;
+        value = value.replaceAll(lead + host + '.', () => lead + hostLabel + '.');
+      }
+    }
+    return value;
+  };
   return {
     ...pick(row ?? {}, decisionFields),
     ...chosen,
@@ -572,7 +607,7 @@ export function resolveCommitProvenance(commit, store, hostLabels = {}, { orcaFa
     placementHost,
     matchSource: row?.matchSource ?? null,
     harnessLabel: label(harnessLabels, chosen.harness) ?? chosen.harness,
-    reasonText: withHostLabel(row?.overrideUsed ? reason.reasonText : row?.reasonText ?? reason.reasonText),
-    reasonFactors: (row?.overrideUsed ? reason.reasonFactors : row?.reasonFactors ?? reason.reasonFactors).map(withHostLabel)
+    reasonText: row?.overrideUsed || row?.reasonText == null ? reason.reasonText : withHostLabel(row.reasonText),
+    reasonFactors: row?.overrideUsed || row?.reasonFactors == null ? reason.reasonFactors : row.reasonFactors.map(withHostLabel)
   };
 }
