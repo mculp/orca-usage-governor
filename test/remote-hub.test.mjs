@@ -395,9 +395,10 @@ test('Vercel proxy forwards only read routes, streams without buffering and keep
   const requested = [];
   let controller;
   const res = await handleProxyRequest(makeRequest('events'), proxyEnv, async (url, params) => {
-    requested.push(url.pathname);
+    requested.push(new URL(url).pathname);
     assert.deepEqual(params.headers, { 'x-swarm-read-key': env.SWARM_READ_KEY });
-    assert.equal(params.redirect, 'error');
+    assert.equal(typeof url, 'string');
+    assert.equal(params.redirect, 'manual');
     return new Response(new ReadableStream({ start(value) { controller = value; } }), { headers: {
       'content-type': 'text/event-stream', 'x-swarm-read-key': env.SWARM_READ_KEY
     } });
@@ -408,10 +409,15 @@ test('Vercel proxy forwards only read routes, streams without buffering and keep
   controller.enqueue(new TextEncoder().encode('event: heartbeat\n\n'));
   assert.match(new TextDecoder().decode((await reader.read()).value), /heartbeat/);
   await reader.cancel();
+  for (const status of [302, 307]) {
+    const redirected = await handleProxyRequest(makeRequest('snapshot'), proxyEnv,
+      async () => new Response(null, { status, headers: { location: 'https://other.example/' } }));
+    assert.equal(redirected.status, 502);
+  }
   for (const [path, method] of [['snapshot', 'GET'], ['commits/' + shaFor(1), 'GET'],
     ['projects/' + encodeURIComponent(projectKey), 'GET'], ['refresh', 'POST']]) {
     const response = await handleProxyRequest(makeRequest(path, method), proxyEnv, async (url, params) => {
-      requested.push(url.pathname);
+      requested.push(new URL(url).pathname);
       assert.equal(params.method, method);
       return Response.json({ ok: true });
     });
