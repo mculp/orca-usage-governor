@@ -151,6 +151,10 @@ Activation atomically refreshes `~/.orca/usage-governor/mcp-entry.mjs` for the c
 - Decision rows include `action`, `host`, `origin`, `repoRef`, `model` and `reason` alongside `finalAction`, `repoHash` and `selected`. Remote host references and repo references are hashes. A missing repo or model is recorded as `null`.
 - **Savings** measures governed production coverage, completed work, Jev calls, latency and cost. Run `bin/orca-governor.mjs savings --json` for the full report. It joins `decisions.jsonl` with read-only Orca SQLite history and local Claude and Codex logs. Filter with `--repo`, `--host`, `--since`, `--until` and `--cutover-at`. Missing observations remain gaps. Optional price estimates are not evidence of avoided spend. See `savings --help` for database locations and pricing inputs.
 
+## Hosted Commit Pulse
+
+Commit Pulse can publish an allowlisted public view to a Cloudflare SQLite hub and serve it through Vercel. See the [hosting guide](deploy/README.md) for configuration and deployment.
+
 ## Development
 
 ```sh

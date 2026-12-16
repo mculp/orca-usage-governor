@@ -28,9 +28,10 @@ test('every element id the script grabs exists in the page', () => {
 test('script uses the shared feed API contract', () => {
   assert.match(js, /\$\{API\}\/snapshot/);
   assert.match(js, /new EventSource\(`\$\{API\}\/events`\)/);
-  assert.match(js, /\$\{API\}\/commit\/\$\{encodeURIComponent\(c\.projectKey\)\}\/\$\{encodeURIComponent\(c\.sha\)\}/);
+  assert.match(js, /`commit\/\$\{encodeURIComponent\(c\.projectKey\)\}\/\$\{encodeURIComponent\(c\.sha\)\}/);
+  assert.match(js, /`commits\/\$\{encodeURIComponent\(c\.sha\)\}/);
   assert.match(js, /\$\{API\}\/refresh`, \{ method: 'POST' \}/);
-  for (const event of ['connected', 'commit', 'commit_updated', 'project_updated', 'hosts_updated', 'heartbeat']) {
+  for (const event of ['connected', 'commit', 'commit_updated', 'project_updated', 'hosts_updated', 'snapshot', 'heartbeat']) {
     assert.match(js, new RegExp(`on\\('${event}'`), `missing SSE handler for ${event}`);
   }
 });
@@ -93,26 +94,32 @@ class TestElement {
   get textContent() { return this.children.map((node) => node instanceof TestElement ? node.textContent : node).join(' '); }
 }
 
-test('live PR updates render all contributor badges and reasons, keep the drawer open, and enable secondary filters', async () => {
+function browser(fetch) {
   const fields = new Proxy({}, { get: (target, key) => target[key] ??= new TestElement('div') });
   const context = {
     fields, document: { documentElement: new TestElement('html'), createElement: (tag) => new TestElement(tag),
       createElementNS: (_, tag) => new TestElement(tag) },
     window: { matchMedia: () => ({ matches: true }) }, Node: TestElement, Element: TestElement,
     EventSource: class {
+      static CLOSED = 2;
       listeners = new Map();
       addEventListener(name, handler) { this.listeners.set(name, handler); }
+      close() { this.readyState = 2; }
     },
-    clearTimeout, requestAnimationFrame: () => {}, console
+    clearTimeout, requestAnimationFrame: () => {}, console, fetch
   };
   const script = js.slice(0, js.lastIndexOf("  if (document.readyState === 'loading')")) + `
     $ = fields;
     renderTimeline = () => {};
     renderProjects = () => {};
-    globalThis.ui = { S, buildCommit, matches, toggleDrawer, upsertCommit, connect, keyOf };
+    globalThis.ui = { S, buildCommit, matches, toggleDrawer, upsertCommit, connect, keyOf, applySnapshot };
   })();`;
   new Script(script).runInNewContext(context);
-  const { S, buildCommit, matches, toggleDrawer, upsertCommit, connect, keyOf } = context.ui;
+  return { ...context.ui, fields };
+}
+
+test('live PR updates render all contributor badges and reasons, keep the drawer open, and enable secondary filters', async () => {
+  const { fields, S, buildCommit, matches, toggleDrawer, upsertCommit, connect, keyOf } = browser();
   const base = { sha: 'a'.repeat(40), projectKey: 'github:example/sample', subject: 'Squashed change (#507)',
     committedAt: '2026-01-03T05:05:00Z', provenance: { status: 'not_recorded' } };
   const key = keyOf(base);
@@ -155,4 +162,63 @@ test('live PR updates render all contributor badges and reasons, keep the drawer
   assert.equal(matches(commit), true);
   S.filters.q = 'missing-dispatch';
   assert.equal(matches(commit), false);
+});
+
+const hostedCommit = {
+  sha: 'e'.repeat(40), projectKey: 'github:example/ship', subject: 'Public change',
+  committedAt: '2026-01-03T05:05:00Z', originHost: 'paired', sourceHosts: ['primary', 'paired'],
+  provenance: { status: 'governed', harness: 'codex', model: 'sample-codex', effort: 'high',
+    jevTier: 2, jevConfidence: 0.86, reasonText: 'Selected for the build.' }
+};
+const hostedSnapshot = {
+  revision: 1, hubStale: false, publicView: { enabled: true }, commits: [hostedCommit],
+  hosts: [{ id: 'primary', label: 'Primary build', online: true }, { id: 'paired', label: 'Paired build', online: false }]
+};
+
+test('hosted view renders host pills and a governor trace without slot or internal fields', async () => {
+  const requests = [];
+  const { applySnapshot, buildCommit, fields, toggleDrawer } = browser(async (url) => {
+    requests.push(url);
+    return Response.json({ ...hostedCommit, files: [{ path: 'src/app.js', status: 'M' }] });
+  });
+  applySnapshot(hostedSnapshot);
+  assert.deepEqual(fields.hosts.children.map((pill) => pill.textContent.trim()), ['Primary build', 'Paired build']);
+  assert.equal(fields.hosts.children[0].attrs.get('class'), 'host-pill is-online');
+  assert.equal(fields.hosts.children[1].attrs.get('class'), 'host-pill');
+  assert.ok(fields.hosts.children.every((pill) => pill.querySelector('.dot') && !pill.querySelector('.slots')));
+  const entry = buildCommit(hostedCommit);
+  assert.match(entry.li.textContent, /Paired build/);
+  toggleDrawer(entry);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(requests, ['/api/commits/' + hostedCommit.sha]);
+  assert.match(entry.drawerBody.textContent, /sample-codex.*Jev.*Confidence.*86%/);
+  assert.equal(entry.drawerBody.querySelector('.fpath').attrs.get('title'), 'src/app.js');
+  const rows = entry.drawerBody.querySelectorAll('dt').map((row) => row.textContent);
+  for (const name of ['Decision', 'Dispatch', 'Latency', 'Jev cost']) assert.ok(!rows.includes(name));
+});
+
+test('hosted SSE reconnect loads the current snapshot and keeps the feed visible during a failed reconciliation', async () => {
+  const requests = [];
+  let failure = true;
+  const newer = { ...hostedSnapshot, revision: 2, commits: [{ ...hostedCommit, subject: 'Missed during rotation' }] };
+  const { S, applySnapshot, connect, fields, keyOf } = browser(async (url) => {
+    requests.push(url);
+    if (failure) throw new Error('temporary network failure');
+    return Response.json(newer);
+  });
+  applySnapshot(hostedSnapshot);
+  connect();
+  S.es.onopen();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(fields.live.dataset.state, 'live');
+  assert.equal(fields.stream.querySelector('.err-panel'), undefined);
+  assert.equal(S.commits.get(keyOf(hostedCommit)).subject, hostedCommit.subject);
+  failure = false;
+  S.es.onerror();
+  S.es.onopen();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(requests, ['/api/snapshot', '/api/snapshot']);
+  assert.equal(S.commits.get(keyOf(hostedCommit)).subject, 'Missed during rotation');
+  assert.equal(fields.live.dataset.state, 'live');
+  assert.equal(fields.stream.querySelector('.err-panel'), undefined);
 });

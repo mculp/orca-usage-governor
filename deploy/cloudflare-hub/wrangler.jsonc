@@ -1,0 +1,10 @@
+{
+  "name": "orca-swarm-pulse",
+  "main": "src/worker.mjs",
+  "compatibility_date": "2026-12-16",
+  "observability": { "enabled": true, "traces": { "enabled": true } },
+  "durable_objects": {
+    "bindings": [{ "name": "FEED_HUB", "class_name": "FeedHub" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["FeedHub"] }]
+}

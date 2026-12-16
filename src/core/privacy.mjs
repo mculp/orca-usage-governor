@@ -34,9 +34,9 @@ export function withoutCredentials(env) {
   );
 }
 
-export function redactSecrets(value, key = process.env.OPENROUTER_API_KEY) {
+export function redactSecrets(value, key = process.env.OPENROUTER_API_KEY, { redactOpaque = true } = {}) {
   if (key) value = value.replaceAll(key, '[redacted]');
-  return value
+  const redacted = value
     .replace(/(?<![-\w])[A-Z_][A-Z0-9_]*\s*=\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '[redacted]')
     .replace(/\b(?:authorization\s*:\s*)?bearer\s+[^\s,;"']+/gi, '[redacted]')
     .replace(
@@ -50,8 +50,8 @@ export function redactSecrets(value, key = process.env.OPENROUTER_API_KEY) {
       /\b(?:sk|or[-]|ghp|gho|ghu|ghs|ghr|github_pat|xo[x][a-z]|hf|lin[_]api|AI[z]a|AKIA|ASIA)[-_]?[a-z0-9_-]{12,}\b/gi,
       '[redacted]'
     )
-    .replace(/\beyJ[a-z\d_-]+\.[a-z\d_-]+(?:\.[a-z\d_-]+)?\b/gi, '[redacted]')
-    .replace(/\b[a-z\d_+/=-]{32,}\b/gi, '[redacted]');
+    .replace(/\beyJ[a-z\d_-]+\.[a-z\d_-]+(?:\.[a-z\d_-]+)?\b/gi, '[redacted]');
+  return redactOpaque ? redacted.replace(/\b[a-z\d_+/=-]{32,}\b/gi, '[redacted]') : redacted;
 }
 
 function cleanText(value) {

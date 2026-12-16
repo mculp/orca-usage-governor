@@ -1,10 +1,13 @@
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { hostname } from 'node:os';
 import { normalizeConfig, runtimePaths } from '../core/config.mjs';
+import { localCredentials } from '../core/privacy.mjs';
 import { resolveCommitProvenance } from '../provenance.js';
 import { isCommitSha } from './git-scanner.js';
 import { collectorAuth, connectCollector, createEventStream } from './remote-collector.js';
+import { RemoteFeedPublisher } from './remote-publisher.js';
 import { createSummarizer } from './summarizer.js';
 import { buildSnapshot, commitKey, createLocalFeed, createPrMergeQueue } from './state.js';
 
@@ -62,6 +65,7 @@ export async function startFeedServer(config = {}, {
   let indexed = new Map();
   let closed = false;
   let ready;
+  let publisher;
   const stateDir = runtimePaths({}, env).dir;
   const prMerges = collector ? null : createPrMergeQueue({ stateDir, env, now, execGh, onUpdate: () => publish(false) });
   const summarizer = !collector && createSummarizer(feed.summarizer, {
@@ -90,6 +94,7 @@ export async function startFeedServer(config = {}, {
     snapshot.revision = revision;
     const priorIndex = indexed;
     indexed = new Map(snapshot.commits.map((c) => [commitKey(c), c]));
+    publisher?.update(snapshot);
     if (!previous) return;
     const oldProjects = new Map(previous.projects.map((project) => [project.key, project]));
     const projects = new Map(snapshot.projects.map((project) => [project.key, project]));
@@ -201,6 +206,7 @@ export async function startFeedServer(config = {}, {
   function stop() {
     if (closed) return;
     closed = true;
+    publisher?.stop();
     events.close();
     local.close();
     prMerges?.close();
@@ -216,6 +222,18 @@ export async function startFeedServer(config = {}, {
     if (!collector) {
       for (const remote of feed.remoteCollectors) bridges.push(connectCollector(remote, publish, { fetcher }));
       publish();
+      if (feed.remotePublish?.enabled) {
+        publisher = new RemoteFeedPublisher(feed.remotePublish, {
+          getCommitDetail: details,
+          fetchImpl: fetcher,
+          now,
+          internalHostNames: [hostname(), ...Object.keys(config.hosts).filter((id) => id !== 'local'),
+            ...Object.entries(feed.hostLabels).filter(([id]) => id !== 'local').flat(), config.policy.defaultPairedHost],
+          primaryHostNames: [feed.host, feed.hostLabels.local],
+          sensitiveValues: [...localCredentials(env), feed.collectorKey, ...feed.remoteCollectors.map((remote) => remote.key)]
+        });
+        publisher.start(snapshot);
+      }
     }
   } catch (error) {
     stop();

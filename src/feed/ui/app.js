@@ -71,6 +71,8 @@
     unseen: 0,
     hiddenArrivals: 0,
     loaded: false,
+    hosted: false,
+    publicView: false,
     es: null,
     backoff: 1000,
     retryTimer: 0,
@@ -225,6 +227,7 @@
   const provenancesOf = (c) => c.provenance?.contributors ?? [c.provenance || {}];
   const labelFor = (k, fallback) => (k === 'other' && fallback) ? fallback : (HARNESS[k] ? HARNESS[k].label : (fallback || k));
   const projectName = (p) => (p && (p.displayName || p.name || p.key)) || 'Unknown project';
+  const hostLabel = (id) => S.publicView ? (S.hosts.find((host) => host.id === id)?.label || id) : id;
   const hostsOf = (c) => {
     const set = new Set();
     if (c.originHost) set.add(c.originHost);
@@ -360,7 +363,7 @@
     const frag = [];
     for (const host of S.hosts) {
       const label = host.label || host.id || 'host';
-      const slots = host.workerSlots;
+      const slots = Number.isFinite(host.workerSlots?.active) ? host.workerSlots : null;
       const slotCount = slots && Number.isFinite(slots.limit) ? `${slots.active}/${slots.limit}` : slots?.active;
       const lines = [
         `${label} · ${host.online ? 'online' : 'offline'}`,
@@ -373,13 +376,14 @@
         ].filter(Boolean).join(' · ') || null,
         'Click to filter commits by this host',
       ].filter(Boolean);
-      const pressed = S.filters.host.has(label);
+      const filterKey = S.publicView ? host.id : label;
+      const pressed = S.filters.host.has(filterKey);
       frag.push(h('button', {
         type: 'button',
         class: `host-pill${host.online ? ' is-online' : ''}${slots && slots.remaining === 0 ? ' is-full' : ''}`,
         'aria-pressed': String(pressed),
         dataset: { tip: lines.join('\n') },
-        onclick: () => toggleSet(S.filters.host, label),
+        onclick: () => toggleSet(S.filters.host, filterKey),
       },
       h('span', { class: 'dot', 'aria-hidden': 'true' }),
       h('span', { text: label }),
@@ -625,7 +629,7 @@
       h('div', { class: 'p-title' },
         h('h3', { class: 'p-name', text: projectName(p) }),
         h('div', { class: 'p-sub' },
-          ...(p.hosts || []).slice(0, 3).map((hl) => h('span', { class: 'mini-pill' }, icon('server', 11), h('span', { text: hl }))),
+          ...(p.hosts || []).slice(0, 3).map((hl) => h('span', { class: 'mini-pill' }, icon('server', 11), h('span', { text: hostLabel(hl) }))),
           p.defaultBranch ? h('span', { class: 'mini-pill branch', text: p.defaultBranch }) : null,
           Number(p.activeBranches) > 1 ? h('span', { class: 'mini-pill', text: `${p.activeBranches} branches` }) : null)),
       h('time', { class: `p-recency${hot ? ' is-hot' : ''}`, datetime: p.lastCommitAt || '', dataset: { ts: p.lastCommitAt || '', tip: fullDate(p.lastCommitAt) }, text: rel(p.lastCommitAt) }));
@@ -750,7 +754,7 @@
     const all = [...S.commits.values()];
     const counts = { all: all.length, governed: 0, manual: 0, ungoverned_agent: 0, not_recorded: 0 };
     const harnessCounts = new Map();
-    const hostSet = new Set(S.hosts.map((x) => x.label).filter(Boolean));
+    const hostSet = new Set(S.hosts.map((x) => S.publicView ? x.id : x.label).filter(Boolean));
     for (const c of all) {
       const k = classKey(c);
       if (isHarnessKey(k)) counts.governed++;
@@ -777,7 +781,7 @@
     $.hostFilter.replaceChildren(...(hosts.length > 1 || S.filters.host.size ? hosts.map((x) => h('button', {
       type: 'button', class: 'fpill', 'aria-pressed': String(S.filters.host.has(x)),
       onclick: () => toggleSet(S.filters.host, x),
-    }, s('svg', { class: 'host-ico', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, s('path', { d: ICONS.server, fill: 'none', stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round' })), h('span', { text: x }))) : []));
+    }, s('svg', { class: 'host-ico', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, s('path', { d: ICONS.server, fill: 'none', stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round' })), h('span', { text: hostLabel(x) }))) : []));
   }
 
   function renderFocus() {
@@ -868,7 +872,7 @@
     return h('ul', { class: 'contributors' }, ...contributors.map((p) => h('li', null,
       h('div', { class: 'contributor-head' },
         p.status === 'governed' || p.model || p.modelId ? modelBadge(p) : statusBadge(p.status),
-        h('span', { class: 'contributor-count', text: commitCountLabel(p.commitCount) })),
+        Number.isFinite(p.commitCount) ? h('span', { class: 'contributor-count', text: commitCountLabel(p.commitCount) }) : null),
       h('p', { class: 'why-text', text: p.reasonText }))));
   }
 
@@ -971,7 +975,8 @@
     const branches = (c.branches || []).filter(Boolean);
     const branch = c.isMain ? (branches.find((b) => b === 'main' || b === 'master') || branches[0] || 'main') : branches[0];
     const project = S.projects.get(c.projectKey);
-    const hostTip = [c.originHost && `Origin: ${c.originHost}`, (c.sourceHosts || []).length && `Seen on: ${c.sourceHosts.join(', ')}`, p.autoOffloaded && 'Auto-offloaded to a paired host'].filter(Boolean).join('\n');
+    const origin = hostLabel(c.originHost);
+    const hostTip = [origin && `Origin: ${origin}`, (c.sourceHosts || []).length && `Seen on: ${c.sourceHosts.map(hostLabel).join(', ')}`, p.autoOffloaded && 'Auto-offloaded to a paired host'].filter(Boolean).join('\n');
 
     const inspect = h('button', { type: 'button', class: 'inspect', 'aria-expanded': 'false', 'aria-controls': drawerId },
       icon('chevron', 14), h('span', { text: 'Inspect trace & files' }), h('span', { class: 'hint', text: fullDate(c.committedAt) }));
@@ -985,7 +990,7 @@
       h('div', { class: 'c-top' },
         ...provenanceBadges(c),
         p.mergedPr ? h('span', { class: 'chip merge-pill', text: mergedPrLabel(p.mergedPr) }) : null,
-        c.originHost ? h('span', { class: 'chip host', dataset: { tip: hostTip } }, icon('server', 12), h('span', { text: c.originHost }), p.autoOffloaded ? h('span', { class: 'off', text: '↗' }) : null) : null,
+        origin ? h('span', { class: 'chip host', dataset: { tip: hostTip } }, icon('server', 12), h('span', { text: origin }), p.autoOffloaded ? h('span', { class: 'off', text: '↗' }) : null) : null,
         h('button', {
           type: 'button', class: 'chip project', dataset: { tip: 'Focus this project' },
           onclick: (e) => { e.stopPropagation(); focusProject(c.projectKey); },
@@ -1050,7 +1055,9 @@
   function getDetail(c) {
     const key = keyOf(c);
     if (!S.detail.has(key)) {
-      const req = fetchJSON(`${API}/commit/${encodeURIComponent(c.projectKey)}/${encodeURIComponent(c.sha)}`);
+      const path = S.hosted ? `commits/${encodeURIComponent(c.sha)}`
+        : `commit/${encodeURIComponent(c.projectKey)}/${encodeURIComponent(c.sha)}`;
+      const req = fetchJSON(`${API}/${path}`);
       S.detail.set(key, req);
       req.catch(() => S.detail.delete(key));
     }
@@ -1080,16 +1087,16 @@
         fact('Override reason', p.overrideReason || 'Not recorded');
       }
       fact('Offload', p.autoOffloaded ? `Auto-offloaded${c.originHost ? ` to ${c.originHost}` : ''}` : null);
-      if (p.jevCalled) {
+      if (p.jevCalled || (S.publicView && (p.jevTier != null || p.jevConfidence != null))) {
         fact('Jev', [p.jevModel || 'TypeSafe Jev', p.jevTier && `tier ${p.jevTier}`].filter(Boolean).join(' · '), true);
-        const cp = confPct(p.jevConfidence);
+        const cp = p.jevConfidence == null ? null : confPct(p.jevConfidence);
         if (cp != null) {
           fact('Confidence', h('span', { class: 'conf' },
             h('span', { class: 'conf-bar', role: 'meter', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(cp), 'aria-label': 'Jev confidence' }, h('span', { dataset: { w: `${cp}%` } })),
             h('b', { class: 'mono', text: `${cp}%` })));
         }
-        fact('Latency', fmtMs(p.jevLatencyMs), true);
-        fact('Jev cost', fmtUsd(p.jevCostUsd), true);
+        if (p.jevLatencyMs != null) fact('Latency', fmtMs(p.jevLatencyMs), true);
+        if (p.jevCostUsd != null) fact('Jev cost', fmtUsd(p.jevCostUsd), true);
       }
       fact('Decision', p.decisionId, true);
       fact('Dispatch', p.dispatchId, true);
@@ -1285,12 +1292,15 @@
   function upsertCommit(c) {
     if (!c || !c.sha || !c.projectKey) return false;
     const key = keyOf(c);
-    const known = S.commits.has(key);
+    const previous = S.commits.get(key);
+    const known = Boolean(previous);
     S.commits.set(key, c);
     if (known) {
+      const changed = JSON.stringify(previous) !== JSON.stringify(c);
+      if (S.hosted && changed) S.detail.delete(key);
       // Data refresh for a known commit: rebuild its card so badges stay truthful.
       const entry = S.cards.get(key);
-      if (entry && JSON.stringify(entry.c) !== JSON.stringify(c)) {
+      if (entry && changed) {
         const wasOpen = entry.open;
         S.cards.delete(key);
         const fresh = buildCommit(c);
@@ -1307,6 +1317,8 @@
   function applySnapshot(snap, { animateNew = false } = {}) {
     if (snap.revision < S.revision) return;
     S.revision = snap.revision || S.revision;
+    S.hosted = 'hubStale' in snap;
+    S.publicView = snap.publicView?.enabled === true;
     S.generatedAt = snap.generatedAt || new Date().toISOString();
     if ('trackingStartedAt' in snap) S.tracking = snap.trackingStartedAt;
     S.hosts = Array.isArray(snap.hosts) ? snap.hosts : S.hosts;
@@ -1364,7 +1376,13 @@
     let es;
     try { es = new EventSource(`${API}/events`); } catch { scheduleReconnect(); return; }
     S.es = es;
-    es.onopen = () => { S.backoff = 1000; S.lastBeat = Date.now(); setLive('live'); };
+    es.onopen = () => {
+      if (es !== S.es) return;
+      S.backoff = 1000;
+      S.lastBeat = Date.now();
+      setLive('live');
+      if (S.hosted && S.loaded) loadSnapshot({ animateNew: true }).catch(() => {});
+    };
     es.onerror = () => {
       if (es !== S.es) return;
       if (es.readyState === EventSource.CLOSED) scheduleReconnect();
@@ -1388,6 +1406,7 @@
     });
     on('commit', onCommit);
     on('commit_updated', onCommit);
+    on('snapshot', (snapshot) => applySnapshot(snapshot, { animateNew: true }));
     on('project_updated', (d) => {
       if (d.project) upsertProject(d.project);
       if (d.stats) S.stats = d.stats;
@@ -1402,7 +1421,17 @@
       renderKpis();
       renderFilters();
     });
-    on('heartbeat', () => {});
+    on('heartbeat', (d) => {
+      if (!('hubStale' in d)) return;
+      S.connectedOnce = true;
+      if (!S.loaded) {
+        loadSnapshot().catch(() => {});
+      } else if (Array.isArray(d.hosts) && JSON.stringify(d.hosts) !== JSON.stringify(S.hosts)) {
+        S.hosts = d.hosts;
+        renderHosts();
+        renderFilters();
+      }
+    });
   }
 
   function scheduleReconnect() {
@@ -1454,7 +1483,7 @@
     try {
       await fetchJSON(`${API}/refresh`, { method: 'POST' });
       await loadSnapshot({ animateNew: true });
-      toast('Rescanned. Feed is up to date.');
+      toast(S.hosted ? 'Feed refreshed.' : 'Rescanned. Feed is up to date.');
     } catch (err) {
       toast(`Refresh failed: ${err && err.message ? err.message : 'network error'}`, 'error');
     } finally {

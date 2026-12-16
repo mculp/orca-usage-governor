@@ -97,7 +97,7 @@ export const feedSummarizerDefaults = Object.freeze({
 function normalizeFeed(feed) {
   keys(feed, [
     'port', 'host', 'collectorPort', 'collectorKey', 'hostLabels', 'extraRepos', 'remoteCollectors',
-    'pollIntervalMs', 'maxCommitsPerRepo', 'maxTotalCommits', 'summarizer'
+    'pollIntervalMs', 'maxCommitsPerRepo', 'maxTotalCommits', 'summarizer', 'remotePublish'
   ]);
   const normalized = {
     port: 4177,
@@ -148,6 +148,31 @@ function normalizeFeed(feed) {
   check(integer(summarizer.codexTimeoutMs, 1, 2147483647));
   check(integer(summarizer.minRefreshIntervalMs, 0, 2147483647));
   if (summarizer.openRouterModel !== undefined) check(feedText(summarizer.openRouterModel));
+  if (feed.remotePublish !== undefined) normalized.remotePublish = normalizeRemotePublish(feed.remotePublish);
+  return normalized;
+}
+
+function normalizeRemotePublish(settings) {
+  keys(settings, ['enabled', 'url', 'key', 'publicSafe', 'publicProjects', 'publicHostLabels',
+    'heartbeatIntervalMs', 'minPushIntervalMs']);
+  const normalized = {
+    enabled: false, publicSafe: true, publicProjects: [], publicHostLabels: {},
+    heartbeatIntervalMs: 30000, minPushIntervalMs: 1000, ...settings
+  };
+  const { enabled, publicSafe, publicProjects, publicHostLabels, url, key } = normalized;
+  check(typeof enabled === 'boolean' && typeof publicSafe === 'boolean');
+  check(Array.isArray(publicProjects) && publicProjects.every(feedText));
+  check(record(publicHostLabels) && Object.values(publicHostLabels).every(feedText));
+  check(integer(normalized.heartbeatIntervalMs, 1, 2147483647));
+  check(integer(normalized.minPushIntervalMs, 0, 2147483647));
+  if (enabled || key !== undefined) check(feedKey(key));
+  if (enabled || url !== undefined) {
+    check(feedText(url) && URL.canParse(url));
+    const target = new URL(url);
+    const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(target.hostname);
+    check((target.protocol === 'https:' || (loopback && target.protocol === 'http:')) &&
+      !target.username && !target.password && !target.search && !target.hash);
+  }
   return normalized;
 }
 

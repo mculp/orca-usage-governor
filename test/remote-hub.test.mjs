@@ -1,0 +1,531 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { test } from 'node:test';
+import { authorizeHubRequest, createFeedHub, createSqliteStore, keyMatches } from '../deploy/cloudflare-hub/src/hub-core.mjs';
+import { handleProxyRequest } from '../deploy/vercel-swarm/api/proxy.js';
+import { normalizeConfig } from '../src/core/config.mjs';
+import { hostRef } from '../src/core/privacy.mjs';
+import { sanitizePublicCommit, sanitizePublicCommitDetail, sanitizePublicEvent, sanitizePublicSnapshot, scrubPublicText } from '../src/feed/public-filter.js';
+import { RemoteFeedPublisher } from '../src/feed/remote-publisher.js';
+import { startFeedServer } from '../src/feed/server.js';
+
+const projectKey = 'github:example/ship';
+const hiddenKey = 'github:example/closed';
+const primaryHost = 'builder-echo.test';
+const pairedHost = 'builder-delta.test';
+const lan = [192, 168, 100, 200].join('.');
+const path = ['','Users', 'fixture', 'Library', 'local.txt'].join('/');
+const email = 'fixture@example.test';
+const token = ['sk', 'fixture-token'].join('-');
+const secret = 'fixture-custom-key';
+const traceId = 'trace-fixture-identifier';
+const date = '2026-01-03T05:05:00.000Z';
+const shaFor = (i) => i.toString(16).padStart(7, '0') + 'f'.repeat(33);
+const publicOptions = { publicProjects: [projectKey], internalHostNames: [primaryHost, pairedHost],
+  publicHostLabels: { paired: 'Remote build' }, sensitiveValues: [secret] };
+
+const message = [primaryHost, pairedHost, lan, path, email, token, secret, traceId].join(' · ');
+const provenance = {
+  status: 'governed', harness: 'codex', harnessLabel: 'Codex', model: 'sample-model', modelId: 'sample-model',
+  effort: 'high', tier: 'green', jevTier: 2, jevConfidence: 0.86, overrideUsed: true,
+  callerActor: 'release', overrideReason: message, autoOffloaded: true, matchSource: 'orca_session_dispatch',
+  placementHost: hostRef(pairedHost), decisionId: traceId, dispatchId: 'dispatch_fixture', jevLatencyMs: 32,
+  jevCostUsd: 2, jevModel: 'classifier', sessionId: 'session_fixture', terminalHandle: 'terminal_fixture',
+  callerSessionHash: 'hash_fixture', reasonText: message, reasonFactors: [message]
+};
+
+const commit = (i, options = {}) => ({
+  sha: shaFor(i), projectKey, committedAt: date, subject: 'Public change', files: ['src/app.js'],
+  originHost: pairedHost, sourceHosts: [primaryHost, pairedHost], provenance, ...options
+});
+const project = {
+  key: projectKey, name: 'Ship', hosts: [primaryHost, pairedHost], commits7d: 1,
+  summary: { text: message, highlights: ['Public UI'], mode: 'codex', model: 'sample-model', commitCount: 1 }
+};
+const snapshot = (commits = [commit(1)], projects = [project]) => ({
+  revision: Date.parse(date), generatedAt: date, trackingStartedAt: date,
+  hosts: [
+    { id: 'local', label: primaryHost, online: true, lastSeenAt: date, workerSlots: { active: 1, limit: 2 },
+      platform: 'fixture', freeDiskGib: 32, swapUsedGib: 1, swapUsedPct: 12, memoryFreePct: 65 },
+    { id: pairedHost, label: pairedHost, online: true, lastSeenAt: date }
+  ],
+  commits, projects, stats: { totalCommitsLoaded: 999, governedCount: 999 }
+});
+const privateCommit = commit(2, { projectKey: hiddenKey, subject: 'Hidden change' });
+const privateProject = { key: hiddenKey, name: 'Closed', summary: { text: 'Hidden change' } };
+const contaminated = commit(1, {
+  body: message, authorEmail: email, repoPath: path, localPath: path, worktreePath: path,
+  files: ['src/app.js', path, 'src/../hidden.js', `folder/${token}`],
+  provenance: { ...provenance, contributors: [provenance, { status: 'manual', decisionId: traceId }],
+    mergedPr: { number: 21, commitCount: 2, kind: 'github_pr', extra: path } }
+});
+const mixed = snapshot([contaminated, privateCommit], [project, privateProject]);
+
+function assertPublic(data) {
+  const serialized = JSON.stringify(data);
+  for (const hidden of [hiddenKey, privateCommit.subject, primaryHost, pairedHost, lan, path, email, token, secret, traceId,
+    'decisionId', 'dispatchId', 'jevCostUsd', 'jevLatencyMs', 'workerSlots', 'authorEmail', 'repoPath', 'worktreePath', 'localPath']) {
+    assert.equal(serialized.includes(hidden), false, `unexpected field or value: ${hidden}`);
+  }
+}
+
+test('public snapshots preserve model and summary attribution and recompute every aggregate from public commits', () => {
+  const safe = sanitizePublicSnapshot(mixed, publicOptions);
+  assertPublic(safe);
+  assert.deepEqual(safe.projects.map((item) => item.key), [projectKey]);
+  assert.deepEqual(safe.commits.map((item) => item.sha), [contaminated.sha]);
+  assert.deepEqual(safe.stats, {
+    totalCommitsLoaded: 1, commits24h: 1, commits7d: 1, activeProjects24h: 1, governedCount: 1,
+    manualCount: 0, ungovernedAgentCount: 0, notRecordedCount: 0, overrideCount: 1, offloadedCount: 1,
+    harnessBreakdown: [{ key: 'codex', label: 'Codex', count: 1 }]
+  });
+  assert.deepEqual(safe.hosts, [
+    { id: 'primary', label: 'primary host', online: true, lastSeenAt: date },
+    { id: 'paired', label: 'Remote build', online: true, lastSeenAt: date }
+  ]);
+  assert.deepEqual(safe.commits[0].sourceHosts, ['primary', 'paired']);
+  assert.equal(safe.commits[0].originHost, 'paired');
+  assert.deepEqual(safe.commits[0].files, ['src/app.js']);
+  assert.equal(safe.commits[0].provenance.placement, 'paired');
+  assert.equal(safe.commits[0].provenance.contributors[0].placement, 'paired');
+  assert.equal(safe.commits[0].provenance.contributors[0].model, 'sample-model');
+  assert.equal(safe.projects[0].summary.mode, 'codex');
+  assert.equal(safe.publicView.enabled, true);
+  assert.equal(safe.publicView.omittedFields.length, 4);
+  assert.deepEqual(sanitizePublicSnapshot(mixed, publicOptions), safe);
+});
+
+test('absent or empty allowlists omit repositories, commits, details and their events', () => {
+  for (const options of [{}, { publicProjects: [] }]) {
+    const safe = sanitizePublicSnapshot(mixed, options);
+    assert.deepEqual(safe.projects, []);
+    assert.deepEqual(safe.commits, []);
+    for (const value of Object.values(safe.stats)) assert.deepEqual(value, Array.isArray(value) ? [] : 0);
+    assert.equal(sanitizePublicCommit(contaminated, options), null);
+    assert.equal(sanitizePublicCommitDetail(contaminated, options), null);
+    assert.equal(sanitizePublicEvent({ type: 'commit', data: { commit: contaminated } }, options), null);
+    assert.equal(sanitizePublicEvent({ type: 'project_updated', data: { project } }, options), null);
+  }
+  assert.equal(sanitizePublicCommitDetail(privateCommit, publicOptions), null);
+  assert.equal(sanitizePublicEvent({ type: 'commit_updated', data: { commit: privateCommit } }, publicOptions), null);
+  assert.equal(sanitizePublicEvent({ type: 'project_updated', data: { project: privateProject } }, publicOptions), null);
+});
+
+test('public details and delta events scrub nested values and keep relative file stats', () => {
+  const detail = sanitizePublicCommitDetail({ ...contaminated, files: [
+    { path: 'src/app.js', status: 'M', insertions: 2, deletions: 1, localPath: path },
+    { path: `C:\\${path}` }, { path }, { path: 'src/../../hidden' }
+  ] }, publicOptions);
+  assertPublic(detail);
+  assert.deepEqual(detail.files, [{ path: 'src/app.js', status: 'M', insertions: 2, deletions: 1 }]);
+  for (const event of [
+    { type: 'project_updated', data: { project, stats: mixed.stats } },
+    { type: 'commit', data: { commit: contaminated, project, stats: mixed.stats } },
+    { type: 'hosts', data: { hosts: mixed.hosts, stats: mixed.stats } },
+    { type: 'snapshot', data: mixed }
+  ]) {
+    const safe = sanitizePublicEvent(event, { ...publicOptions, snapshot: mixed });
+    assertPublic(safe);
+    assert.doesNotMatch(JSON.stringify(safe), /999/);
+  }
+  const secrets = [token, ['gh', 'p_fixture'].join(''), ['github', '_pat_fixture'].join(''),
+    ['xox', 'b-fixture'].join(''), ['AK', 'IA', 'FIXTURE123456789'].join(''), email,
+    [10, 2, 3, 4].join('.'), [172, 31, 3, 4].join('.'), [127, 0, 0, 1].join('.'), 'fd12::34',
+    '"' + ['', 'home', 'fixture', 'with spaces', 'secret'].join('/') + '"'];
+  const clean = scrubPublicText([primaryHost, pairedHost, ...secrets].join(' '), publicOptions);
+  assert.match(clean, /^primary host paired host /);
+  for (const value of secrets) assert.ok(!clean.includes(value));
+});
+
+test('feed config defaults to a disabled, fail-closed remote publisher and keeps configured keys intact', () => {
+  const settings = normalizeConfig({ feed: { remotePublish: {} } }).feed.remotePublish;
+  assert.deepEqual(settings, { enabled: false, publicSafe: true, publicProjects: [], publicHostLabels: {},
+    heartbeatIntervalMs: 30000, minPushIntervalMs: 1000 });
+  assert.equal(normalizeConfig({ feed: { remotePublish: {
+    enabled: true, url: 'https://hub.example.test', key: secret, publicProjects: [projectKey]
+  } } }).feed.remotePublish.key, secret);
+  assert.throws(() => normalizeConfig({ feed: { remotePublish: { enabled: true } } }), /Invalid governor configuration/);
+  assert.throws(() => normalizeConfig({ feed: { remotePublish: { publicProjects: projectKey } } }), /Invalid governor configuration/);
+});
+
+class TestClock {
+  time = Date.parse(date);
+  id = 0;
+  tasks = new Map();
+  now = () => this.time;
+  add(callback, delay, repeat) {
+    const id = ++this.id;
+    this.tasks.set(id, { callback, time: this.time + delay, repeat });
+    return id;
+  }
+  setTimeout = (callback, delay) => this.add(callback, delay, 0);
+  setInterval = (callback, delay) => this.add(callback, delay, delay);
+  clearTimeout = (id) => this.tasks.delete(id);
+  clearInterval = this.clearTimeout;
+  async tick(ms) {
+    const end = this.time + ms;
+    for (;;) {
+      const next = [...this.tasks].sort((a, b) => a[1].time - b[1].time)[0];
+      if (!next || next[1].time > end) break;
+      const [id, task] = next;
+      this.time = task.time;
+      if (task.repeat) task.time += task.repeat;
+      else this.tasks.delete(id);
+      task.callback();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    this.time = end;
+  }
+}
+
+test('publisher starts with details, ignores private changes, coalesces deltas, heartbeats and stops', async () => {
+  const clock = new TestClock();
+  const sent = [], requested = [];
+  let source = mixed;
+  const publisher = new RemoteFeedPublisher({ ...publicOptions, url: 'https://hub.example.test/', key: secret }, {
+    ...publicOptions, now: clock.now, timers: clock,
+    getCommitDetail: async (key, sha) => {
+      requested.push([key, sha]);
+      return source.commits.find((item) => item.sha === sha && item.projectKey === key);
+    },
+    fetchImpl: async (url, params) => {
+      assert.equal(url, 'https://hub.example.test/internal/publish');
+      assert.equal(params.headers['x-swarm-publish-key'], secret);
+      sent.push(JSON.parse(params.body));
+      return new Response(null, { status: 204 });
+    }
+  });
+  publisher.start(source);
+  assert.equal(sent.length, 0);
+  await clock.tick(0);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].events[0].type, 'snapshot');
+  assert.deepEqual(requested, [[projectKey, contaminated.sha]]);
+  assertPublic(sent[0]);
+  assert.equal(sent[0].commitDetails.length, 1);
+  source = snapshot([contaminated, { ...privateCommit, subject: 'Private mutation' }], [project, privateProject]);
+  publisher.update(source);
+  await clock.tick(1000);
+  assert.equal(sent.length, 1);
+
+  source = snapshot([contaminated, commit(3)]);
+  publisher.update(source);
+  source = snapshot([contaminated, commit(3, { subject: 'Coalesced' }), commit(4)]);
+  publisher.update(source);
+  assert.equal(sent.length, 1);
+  await clock.tick(0);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1].events.filter(({ type }) => type === 'commit').map(({ data }) => data.commit.subject),
+    ['Coalesced', 'Public change']);
+  assert.deepEqual(sent[1].commitDetails.map(({ sha }) => sha), [shaFor(3), shaFor(4)]);
+  await clock.tick(29000);
+  assert.equal(sent.length, 3);
+  assert.deepEqual(sent[2].events, []);
+  assert.deepEqual(sent[2].commitDetails, []);
+
+  source = snapshot([...source.commits, ...Array.from({ length: 51 }, (_, i) => commit(i + 10))]);
+  publisher.update(source);
+  await clock.tick(1000);
+  assert.deepEqual(sent[3].events.map(({ type }) => type), ['snapshot']);
+  publisher.stop();
+  await clock.tick(60000);
+  assert.equal(sent.length, 4);
+  assert.equal(clock.tasks.size, 0);
+});
+
+test('publisher limits startup details, retries failed writes at 2/5/15/30 seconds and aborts on stop', async () => {
+  const clock = new TestClock();
+  const start = clock.now();
+  const attempts = [];
+  const commits = Array.from({ length: 251 }, (_, i) => commit(i + 1));
+  const input = snapshot(commits);
+  let signal;
+  const publisher = new RemoteFeedPublisher({ ...publicOptions, url: 'https://hub.example.test', key: secret }, {
+    ...publicOptions, now: clock.now, timers: clock,
+    getCommitDetail: async (_, sha) => commits.find((item) => item.sha === sha),
+    fetchImpl: async (_, params) => {
+      attempts.push(clock.now() - start);
+      const body = JSON.parse(params.body);
+      if (attempts.length <= 5) assert.equal(body.commitDetails.length, 250);
+      if (attempts.length < 5) return new Response(null, { status: 503 });
+      if (attempts.length === 5) return new Response(null, { status: 204 });
+      signal = params.signal;
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    }
+  });
+  publisher.start(input);
+  await clock.tick(51999);
+  assert.deepEqual(attempts, [0, 2000, 7000, 22000]);
+  await clock.tick(1);
+  assert.deepEqual(attempts, [0, 2000, 7000, 22000, 52000]);
+  await clock.tick(8000);
+  assert.equal(attempts.length, 6);
+  publisher.stop();
+  await clock.tick(0);
+  assert.equal(signal.aborted, true);
+  assert.equal(clock.tasks.size, 0);
+});
+
+const env = { SWARM_PUBLISH_KEY: 'fixture-publish-value', SWARM_READ_KEY: 'fixture-read-value' };
+const hubUrl = 'https://hub.example.test';
+const request = (pathname, options) => new Request(hubUrl + pathname, options);
+const read = (pathname, options = {}) => request(pathname, { ...options, headers: { 'x-swarm-read-key': env.SWARM_READ_KEY } });
+const write = (snapshot, events = [], commitDetails = []) => request('/internal/publish', {
+  method: 'POST', headers: { 'x-swarm-publish-key': env.SWARM_PUBLISH_KEY },
+  body: JSON.stringify({ snapshot, events, commitDetails, publishedAt: date })
+});
+const routeThrough = (hub, request, keys = env) => authorizeHubRequest(request, keys, (r, route) => hub.fetch(r, route));
+
+test('hub authenticates both routes with distinct digest-checked keys and exposes no data on rejection', async () => {
+  assert.equal(await keyMatches('same-size', 'same-size'), true);
+  assert.equal(await keyMatches('same-size', 'same-sizf'), false);
+  assert.equal(await keyMatches('x', 'same-size'), false);
+  for (const [req, keys] of [
+    [request('/api/snapshot'), env], [read('/api/snapshot'), {}],
+    [request('/api/events', { headers: { 'x-swarm-read-key': env.SWARM_PUBLISH_KEY } }), env],
+    [request('/internal/publish', { method: 'POST' }), env],
+    [write(snapshot()), {}],
+    [request('/internal/publish', { method: 'POST', headers: { 'x-swarm-publish-key': env.SWARM_READ_KEY } }), env]
+  ]) {
+    const res = await authorizeHubRequest(req, keys, () => assert.fail('unauthorized request reached storage'));
+    assert.equal(res.status, 401);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.deepEqual(await res.json(), { error: 'Unauthorized' });
+  }
+});
+
+const Sqlite = await import('node:sqlite').catch(() => null);
+
+function sqliteStorage(t) {
+  const db = new Sqlite.DatabaseSync(':memory:');
+  t.after(() => db.close());
+  return {
+    sql: { exec(query, ...values) { return db.prepare(query).all(...values); } },
+    transactionSync(callback) {
+      db.exec('BEGIN');
+      try { callback(); db.exec('COMMIT'); } catch (error) { db.exec('ROLLBACK'); throw error; }
+    }
+  };
+}
+
+test('SQLite persists oversized snapshots, prunes to 400 details, supports prefixes and keeps stale data browsable',
+  { skip: !Sqlite && 'Requires Node with the SQLite built-in' }, async (t) => {
+    const storage = sqliteStorage(t);
+    const store = createSqliteStore(storage);
+    const clock = new TestClock();
+    const hub = createFeedHub(store, { now: clock.now, timers: clock });
+    const commits = Array.from({ length: 401 }, (_, i) => commit(i + 1, { body: '💡'.repeat(i === 0 ? 125001 : 0) }));
+    const input = snapshot(commits);
+    const details = commits.map((item) => ({ ...item, files: [{ path: 'src/detail.js' }] }));
+    assert.equal((await routeThrough(hub, write(input, [], details))).status, 200);
+    assert.equal([...storage.sql.exec('SELECT count(*) AS count FROM commit_details')][0].count, 400);
+    const reopened = createFeedHub(createSqliteStore(storage), { now: clock.now, timers: clock });
+    const send = (req) => routeThrough(reopened, req);
+    assert.equal((await (await send(read('/api/snapshot'))).json()).commits[0].body, input.commits[0].body);
+    assert.equal((await (await send(read('/api/commits/' + shaFor(1).slice(0, 7)))).json()).files[0].path, 'src/detail.js');
+    assert.equal((await (await send(read('/api/commits/' + shaFor(401)))).json()).files[0].path, 'src/app.js');
+    assert.equal((await (await send(read('/api/projects/' + encodeURIComponent(projectKey)))).json()).key, projectKey);
+    await clock.tick(120001);
+    const stale = await (await send(read('/api/snapshot'))).json();
+    assert.equal(stale.hubStale, true);
+    assert.equal(stale.lastPublishedAt, date);
+    assert.ok(stale.hosts.every((host) => !host.online));
+    assert.equal(stale.commits.length, 401);
+    assert.equal((await send(read('/api/commits/' + shaFor(1)))).status, 200);
+    assert.equal((await send(read('/api/refresh', { method: 'POST' }))).status, 200);
+    await routeThrough(reopened, write(snapshot([commit(401)])));
+    assert.equal((await (await send(read('/api/commits/' + shaFor(1).slice(0, 7)))).json()).files[0].path, 'src/detail.js');
+    await routeThrough(reopened, write(snapshot([], [])));
+    assert.equal((await send(read('/api/commits/' + shaFor(1)))).status, 404);
+    const publicOnly = sanitizePublicSnapshot(snapshot([commit(1)]), publicOptions);
+    await routeThrough(reopened, write(publicOnly));
+    assert.equal((await send(read('/api/commits/' + shaFor(401)))).status, 404);
+    assert.equal(store.detail(shaFor(1)), null);
+  });
+
+test('hub SSE persists before fanout, sends heartbeats, rotates at 240 seconds and cleans up canceled clients', async () => {
+  let stored = null;
+  const clock = new TestClock();
+  const hub = createFeedHub({ read: () => stored, write: (value) => { stored = value; } },
+    { now: clock.now, timers: clock });
+  const open = () => routeThrough(hub, read('/api/events'));
+  const res = await open();
+  assert.equal(res.headers.get('x-accel-buffering'), 'no');
+  const stream = res.body.getReader();
+  const decode = async () => new TextDecoder().decode((await stream.read()).value);
+  assert.match(await decode(), /retry: 1500/);
+  assert.match(await decode(), /event: heartbeat/);
+  assert.equal(hub.clientCount, 1);
+  const second = await open();
+  await second.body.cancel();
+  assert.equal(hub.clientCount, 1);
+  const abort = new AbortController();
+  const third = await routeThrough(hub, read('/api/events', { signal: abort.signal }));
+  abort.abort();
+  assert.equal(hub.clientCount, 1);
+  await third.body.cancel();
+
+  const initial = snapshot();
+  const event = { type: 'commit', data: { commit: initial.commits[0] } };
+  const published = await routeThrough(hub, write(initial, [event]));
+  assert.equal(published.status, 200);
+  assert.deepEqual(stored.snapshot.commits, initial.commits);
+  assert.match(await decode(), /event: commit\n/);
+  assert.match(await decode(), /event: hosts_updated\n/);
+  await clock.tick(15000);
+  assert.match(await decode(), /event: heartbeat\n/);
+  await clock.tick(225000);
+  for (let i = 0; i < 14; i++) assert.match(await decode(), /event: heartbeat\n/);
+  // At the rotation boundary, both callbacks are ready. The interval runs first.
+  assert.match(await decode(), /event: heartbeat\n/);
+  assert.equal((await stream.read()).done, true);
+  assert.equal(hub.clientCount, 0);
+  assert.equal(clock.tasks.size, 0);
+});
+
+test('Vercel proxy forwards only read routes, streams without buffering and keeps the read key server-side', async () => {
+  const proxyEnv = { SWARM_HUB_URL: hubUrl, SWARM_READ_KEY: env.SWARM_READ_KEY };
+  const makeRequest = (path, method = 'GET') => new Request('https://pulse.example.test/api/proxy?' +
+    new URLSearchParams({ path }), { method, headers: { 'x-swarm-read-key': 'untrusted', 'x-swarm-publish-key': 'untrusted' } });
+  const requested = [];
+  let controller;
+  const res = await handleProxyRequest(makeRequest('events'), proxyEnv, async (url, params) => {
+    requested.push(url.pathname);
+    assert.deepEqual(params.headers, { 'x-swarm-read-key': env.SWARM_READ_KEY });
+    assert.equal(params.redirect, 'error');
+    return new Response(new ReadableStream({ start(value) { controller = value; } }), { headers: {
+      'content-type': 'text/event-stream', 'x-swarm-read-key': env.SWARM_READ_KEY
+    } });
+  });
+  assert.equal(res.headers.get('x-swarm-read-key'), null);
+  assert.equal(res.headers.get('cache-control'), 'no-cache, no-store, no-transform');
+  const reader = res.body.getReader();
+  controller.enqueue(new TextEncoder().encode('event: heartbeat\n\n'));
+  assert.match(new TextDecoder().decode((await reader.read()).value), /heartbeat/);
+  await reader.cancel();
+  for (const [path, method] of [['snapshot', 'GET'], ['commits/' + shaFor(1), 'GET'],
+    ['projects/' + encodeURIComponent(projectKey), 'GET'], ['refresh', 'POST']]) {
+    const response = await handleProxyRequest(makeRequest(path, method), proxyEnv, async (url, params) => {
+      requested.push(url.pathname);
+      assert.equal(params.method, method);
+      return Response.json({ ok: true });
+    });
+    assert.equal(response.status, 200);
+  }
+  assert.deepEqual(requested, ['/api/events', '/api/snapshot', '/api/commits/' + shaFor(1),
+    '/api/projects/' + encodeURIComponent(projectKey), '/api/refresh']);
+  for (const path of ['internal/publish', '../snapshot', 'projects/..', 'projects/%2e%2e%2finternal',
+    'projects/github%3Aowner%2F..', 'commits/123456', 'unknown']) {
+    assert.equal((await handleProxyRequest(makeRequest(path), proxyEnv, () => assert.fail('forwarded unknown route'))).status, 404);
+  }
+  assert.equal((await handleProxyRequest(makeRequest('refresh'), proxyEnv)).status, 405);
+  assert.equal((await handleProxyRequest(makeRequest('snapshot'), {})).status, 503);
+});
+
+test('Vercel dry-run stages only generic deploy assets', () => {
+  const config = JSON.parse(readFileSync(new URL('../deploy/vercel-swarm/vercel.json', import.meta.url)));
+  assert.ok(config.rewrites.some(({ source, destination }) => source.startsWith('/api/') && destination.startsWith('/api/proxy?')));
+  const result = spawnSync(process.execPath, ['scripts/deploy-vercel-swarm.mjs', '--project', 'example',
+    '--scope', 'example', '--mode', 'private', '--prod', '--dry-run'], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Staged 7 files for a private production deployment/);
+});
+
+test('Vercel deployment checks protection before upload and removes its staging tree on success or rejection',
+  { skip: process.platform === 'win32' }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'swarm-vercel-test-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const report = join(root, 'commands.jsonl');
+    await writeFile(join(root, 'vercel'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.TEST_VERCEL_REPORT, JSON.stringify({ args, cwd: process.cwd() }) + '\\n');
+if (args[0] === 'project') {
+  console.log(JSON.stringify({ projectId: 'fixture-project', ssoProtection: JSON.parse(process.env.TEST_VERCEL_SSO) }));
+} else if (args[0] === 'deploy') {
+  if (!fs.existsSync('api/proxy.js') || !fs.existsSync('index.html') || fs.existsSync('.git')) process.exit(1);
+  console.log('https://deployment.example.test');
+} else process.exit(1);
+`, { mode: 0o700 });
+    for (const [mode, sso, canDeploy] of [
+      ['public', { deploymentType: 'all' }, false], ['private', null, false],
+      ['public', null, true], ['private', { deploymentType: 'all' }, true]
+    ]) {
+      await writeFile(report, '');
+      const run = spawnSync(process.execPath, ['scripts/deploy-vercel-swarm.mjs', '--project', 'example',
+        '--scope', 'example', '--mode', mode, '--prod'], {
+        encoding: 'utf8', env: { ...process.env, PATH: root + delimiter + process.env.PATH,
+          TEST_VERCEL_REPORT: report, TEST_VERCEL_SSO: JSON.stringify(sso) }
+      });
+      assert.equal(run.status, canDeploy ? 0 : 1, run.stderr);
+      const commands = readFileSync(report, 'utf8').trim().split('\n').map(JSON.parse);
+      assert.deepEqual(commands[0].args, ['project', 'protection', 'example', '--json', '--scope', 'example']);
+      assert.equal(commands.length, canDeploy ? 2 : 1);
+      assert.equal(existsSync(commands[0].cwd), false);
+      if (canDeploy) assert.deepEqual(commands[1].args,
+        ['deploy', '--project', 'fixture-project', '--yes', '--prod', '--scope', 'example']);
+    }
+  });
+
+test('the local feed serves both repositories while the publisher and hosted proxy serve only the allowlisted one',
+  { timeout: 8000 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'swarm-publish-test-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const repos = [];
+    for (const key of [projectKey, hiddenKey]) {
+      const path = join(root, key.split('/').at(-1));
+      const git = (...args) => {
+        const result = spawnSync('git', ['-C', path, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+          '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { encoding: 'utf8' });
+        assert.equal(result.status, 0, result.stderr);
+      };
+      await mkdir(path);
+      git('init', '-b', 'main');
+      git('remote', 'add', 'origin', 'https://github.com/' + key.slice('github:'.length));
+      await writeFile(join(path, 'hello.txt'), 'Hello');
+      git('add', 'hello.txt');
+      git('commit', '-m', 'Fixture commit for ' + key);
+      repos.push({ path });
+    }
+    let cached;
+    let details = [];
+    const hub = createFeedHub({ read: () => cached, write: (data, files) => { cached = data; details = files; },
+      detail: (sha) => details.find((item) => item.sha === sha),
+      detailPrefix: (prefix) => details.filter((item) => item.sha.startsWith(prefix)) });
+    let complete;
+    const publication = new Promise((resolve) => { complete = resolve; });
+    const feed = await startFeedServer({ feed: { extraRepos: repos, remotePublish: {
+      enabled: true, url: hubUrl, key: env.SWARM_PUBLISH_KEY, publicProjects: [projectKey]
+    } } }, {
+      port: 0, env: { ...process.env, ORCA_CLI_COMMAND: join(root, 'unused-cli'),
+        ORCA_GOVERNOR_STATE_DIR: join(root, 'state'), ORCA_DATA_DIR: join(root, 'orca') },
+      readHealth: () => ({ freeDiskGib: 40 }), readCapacity: async () => ({ hosts: {} }),
+      fetcher: async (url, options) => {
+        const res = await routeThrough(hub, new Request(url, options));
+        complete(res.status);
+        return res;
+      }
+    });
+    t.after(() => feed.close());
+    assert.equal(await publication, 200);
+    const local = await (await fetch(`http://${feed.address.address}:${feed.address.port}/api/snapshot`)).json();
+    assert.equal(local.commits.length, 2);
+    assert.equal(local.hosts[0].freeDiskGib, 40);
+    const proxy = (path) => handleProxyRequest(new Request('https://pulse.example.test/api/proxy?' +
+      new URLSearchParams({ path })), { SWARM_HUB_URL: hubUrl, SWARM_READ_KEY: env.SWARM_READ_KEY },
+    (url, options) => routeThrough(hub, new Request(url, options)));
+    const hosted = await (await proxy('snapshot')).json();
+    assert.deepEqual(hosted.projects.map((item) => item.key), [projectKey]);
+    assert.equal(hosted.commits.length, 1);
+    assert.equal(hosted.stats.totalCommitsLoaded, 1);
+    assert.equal(hosted.hosts[0].freeDiskGib, undefined);
+    assert.equal((await proxy('commits/' + local.commits.find((item) => item.projectKey === hiddenKey).sha)).status, 404);
+    const detail = await (await proxy('commits/' + hosted.commits[0].sha)).json();
+    assert.equal(detail.files[0].path, 'hello.txt');
+    assert.equal(detail.files[0].insertions, 1);
+  });
