@@ -251,7 +251,7 @@ function age(commits, since) {
   return commits.filter((commit) => Date.parse(commit.committedAt) >= since);
 }
 
-function activity(project, commits, summarizer, now) {
+function activity(project, commits, summarizer, now, summaryMode) {
   const sparkline7d = Array(7).fill(0);
   const today = new Date(now);
   today.setHours(0, 0, 0, 0);
@@ -265,6 +265,10 @@ function activity(project, commits, summarizer, now) {
     if (day >= 0) sparkline7d[day]++;
   }
   const week = age(commits, now - DAY * 7);
+  // Keep the SHA order stable across hosts even when commits share a timestamp or age out of the week.
+  const summaryCommits = summaryMode === 'codex'
+    ? commits.toSorted((a, b) => byRecency(a, b) || a.sha.localeCompare(b.sha))
+    : (week.length ? week : commits.slice(0, 12));
   return {
     ...project,
     commits24h: age(week, now - DAY).length,
@@ -273,7 +277,7 @@ function activity(project, commits, summarizer, now) {
     activeBranches: new Set(week.flatMap(({ branches }) => branches)).size,
     sparkline7d,
     harnessMix: harnessMix(commits),
-    summary: summarizer.summarize(project.key, week.length ? week : commits.slice(0, 12))
+    summary: summarizer.summarize(project.key, summaryCommits)
   };
 }
 
@@ -396,7 +400,7 @@ export function buildSnapshot(local, bridges, config, summarizer, now) {
     group.sort(byRecency);
     if (group.length) latest.push(group[0]);
     rest.push(...group.slice(1, config.feed.maxCommitsPerRepo));
-    cards.push(activity(projects.get(key), group, summarizer, now));
+    cards.push(activity(projects.get(key), group, summarizer, now, config.feed.summarizer.mode));
   }
   const remaining = Math.max(0, config.feed.maxTotalCommits - latest.length);
   const visible = [...latest, ...rest.sort(byRecency).slice(0, remaining)].sort(byRecency);

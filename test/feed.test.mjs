@@ -103,12 +103,17 @@ test('feed config remains optional, receives defaults, and rejects invalid colle
   assert.equal(feed.maxCommitsPerRepo, 60);
   assert.equal(feed.maxTotalCommits, 250);
   assert.equal(feed.summarizer.maxDailyCostUsd, 0.05);
-  assert.equal(feed.summarizer.minRefreshIntervalMs, 120000);
+  assert.equal(feed.summarizer.mode, 'deterministic');
+  assert.equal(feed.summarizer.codexModel, 'gpt-6-luna');
+  assert.equal(feed.summarizer.codexEffort, 'low');
+  assert.equal(feed.summarizer.codexTimeoutMs, 35000);
+  assert.equal(feed.summarizer.minRefreshIntervalMs, 180000);
   assert.throws(() => normalizeConfig({ feed: { collectorKey: 'key with whitespace' } }));
   assert.throws(() => normalizeConfig({ feed: { remoteCollectors: [
     { host: 'paired', url: 'file:///fixture', key: 'fixture-token' }
   ] } }));
   assert.throws(() => normalizeConfig({ feed: { summarizer: { mode: 'other' } } }));
+  assert.throws(() => normalizeConfig({ feed: { summarizer: { codexTimeoutMs: 0 } } }));
 });
 
 test('discovery keeps Git folder setups and linked worktrees, skips retired and ordinary folders', async (t) => {
@@ -250,6 +255,48 @@ test('main serves the dashboard and streams Git and provenance updates with boun
   assert.equal(updated.data.commit.provenance.model, 'fixture-model');
   assert.equal(updated.data.stats.offloadedCount, 0);
   assert.equal((await fetch(feed.url + '/api/refresh', { method: 'POST' })).status, 200);
+});
+
+test('Codex refresh leaves snapshots available and publishes the completed summary through SSE', async (t) => {
+  const { root, repo } = await fixture(t);
+  await commit(repo, 'Add a downloadable activity report');
+  const env = { ...envAt(root, 'main-state'), PATH: root + ':' + process.env.PATH, SUMMARY_FIXTURE: root };
+  await writeFile(join(root, 'codex'), `#!${process.execPath}
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const dir = fs.realpathSync(args[2]);
+const schema = path.join(args[2], 'schema.json');
+const output = path.join(args[2], 'summary.json');
+assert.equal(process.cwd(), dir);
+assert.deepEqual(args, ['exec', '-C', args[2], '--skip-git-repo-check', '--sandbox', 'read-only', '--ephemeral',
+  '--ignore-user-config', '-m', 'gpt-6-luna', '-c', 'model_reasoning_effort="low"', '--output-schema', schema, '-o', output, '-']);
+assert.deepEqual(JSON.parse(fs.readFileSync(schema, 'utf8')).required, ['text', 'highlights']);
+assert.match(fs.readFileSync(0, 'utf8'), /Add a downloadable activity report/);
+const root = process.env.SUMMARY_FIXTURE;
+fs.writeFileSync(path.join(root, 'started'), dir);
+const timer = setInterval(() => {
+  if (!fs.existsSync(path.join(root, 'release'))) return;
+  clearInterval(timer);
+  fs.writeFileSync(output, JSON.stringify({ text: 'You can now download an activity report.',
+    highlights: ['Downloadable reports', 'Recent activity in one place'] }));
+}, 10);
+`, { mode: 0o700 });
+  const feed = await start(t, { feed: { extraRepos: [{ path: repo }], summarizer: { mode: 'codex' } } }, env);
+  const stream = await eventsAt(feed.url + '/api/events');
+  t.after(stream.close);
+  const dir = await until(() => readFile(join(root, 'started'), 'utf8').catch(() => null), Boolean);
+  const snapshot = () => fetch(feed.url + '/api/snapshot').then((response) => response.json());
+  const initial = await snapshot();
+  assert.equal(initial.projects[0].summary.mode, 'deterministic');
+  await writeFile(join(root, 'release'), '');
+  const { data } = await stream.next(({ type }) => type === 'project_updated');
+  assert.equal(data.project.key, initial.projects[0].key);
+  assert.equal(data.project.summary.mode, 'codex');
+  assert.equal(data.project.summary.stale, false);
+  assert.deepEqual((await snapshot()).projects[0].summary, data.project.summary);
+  await assert.rejects(readFile(join(dir, 'schema.json')), { code: 'ENOENT' });
 });
 
 test('active and quiet projects keep their own stats and a timeline commit under a global cap', async (t) => {

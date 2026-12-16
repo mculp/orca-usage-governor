@@ -85,6 +85,15 @@ const repo = (value) => typeof value === 'string' && /^(?:id:)?[a-z\d_-]{1,128}$
 const feedText = (value) => typeof value === 'string' && Boolean(value.trim()) && !/[\x00-\x1f\x7f]/.test(value);
 const feedKey = (value) => typeof value === 'string' && /^[!-~]+$/.test(value);
 
+export const feedSummarizerDefaults = Object.freeze({
+  mode: 'deterministic',
+  maxDailyCostUsd: 0.05,
+  codexModel: 'gpt-6-luna',
+  codexEffort: 'low',
+  codexTimeoutMs: 35000,
+  minRefreshIntervalMs: 180000
+});
+
 function normalizeFeed(feed) {
   keys(feed, [
     'port', 'host', 'collectorPort', 'collectorKey', 'hostLabels', 'extraRepos', 'remoteCollectors',
@@ -102,9 +111,7 @@ function normalizeFeed(feed) {
     maxTotalCommits: 250,
     ...feed,
     summarizer: {
-      mode: 'deterministic',
-      maxDailyCostUsd: 0.05,
-      minRefreshIntervalMs: 120000,
+      ...feedSummarizerDefaults,
       ...feed.summarizer
     }
   };
@@ -133,9 +140,12 @@ function normalizeFeed(feed) {
     return { host, ...(label === undefined ? {} : { label }), url: remote.url, key };
   });
   if (feed.summarizer !== undefined) {
-    keys(feed.summarizer, ['mode', 'openRouterModel', 'maxDailyCostUsd', 'minRefreshIntervalMs']);
+    keys(feed.summarizer, [...Object.keys(feedSummarizerDefaults), 'openRouterModel']);
   }
-  check(['deterministic', 'openrouter'].includes(summarizer.mode) && gib(summarizer.maxDailyCostUsd));
+  check(['codex', 'deterministic', 'openrouter'].includes(summarizer.mode) && gib(summarizer.maxDailyCostUsd));
+  check(feedText(summarizer.codexModel) && /^[a-z\d][\w./-]*$/i.test(summarizer.codexModel));
+  check(feedText(summarizer.codexEffort) && /^[a-z]+$/.test(summarizer.codexEffort));
+  check(integer(summarizer.codexTimeoutMs, 1, 2147483647));
   check(integer(summarizer.minRefreshIntervalMs, 0, 2147483647));
   if (summarizer.openRouterModel !== undefined) check(feedText(summarizer.openRouterModel));
   return normalized;
