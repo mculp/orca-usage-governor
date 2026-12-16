@@ -35,6 +35,10 @@ console.log(JSON.stringify({ ok: true, result }))
 `,
     { mode: 0o700 }
   );
+  // Subprocesses read the real machine, so switch the health floors off.
+  data.config.policy.minFreeDiskGib = 0;
+  data.config.policy.maxSwapUsedPct = 100;
+  saveConfig(data.config, env);
   const run = (args, input) =>
     spawnSync(process.execPath, [bin, ...args], { cwd, env, input, encoding: 'utf8', timeout: 15000 });
   return { ...data, run };
@@ -66,7 +70,7 @@ test('CLI reads explicit config and state directories', (t) => {
   delete env.ORCA_GOVERNOR_CONFIG;
   const output = run(['config', '--config', configFile]);
   assert.equal(JSON.parse(output.stdout).policy.defaultPairedHost, peer);
-  const worker = run(['worker', '--state-dir', cwd, '--summary', 'Routine edits', '--spec', 'private spec']);
+  const worker = run(['worker', '--config', configFile, '--state-dir', cwd, '--summary', 'Routine edits', '--spec', 'private spec']);
   assert.equal(worker.status, 0);
   assert.equal(JSON.parse(worker.stdout).mode, 'dry-run');
   assert(existsSync(join(cwd, 'decisions.jsonl')));

@@ -88,6 +88,7 @@ const deps = (patch = {}) => ({
   cwd: '/project/current',
   fetch: respond('gpt_routine'),
   readQuotas: quotas,
+  readHealth: () => null,
   readWorkers: () => [],
   readWorktreeChats: () => [],
   leases: [],

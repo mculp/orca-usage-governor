@@ -88,6 +88,23 @@ Pair the host in Orca first. It needs a ready Git setup, Node.js, Orca CLI and a
 
 For new worktrees, `--needs-browser`, `--prefer-remote` or reaching the local threshold can trigger offload. Routine GPT work needs a matching Codex subscription on the remote host unless you explicitly prefer remote execution. Offline, full or incompatible hosts fall back to local evaluation. Use `--no-auto-offload` to opt out or `--on paired-host` to require a specific configured host. A pinned host may show unavailable quota during a dry run.
 
+## Host health and browser limits
+
+A host is skipped when its free disk is below `minFreeDiskGib` (default 35) or its swap use is above `maxSwapUsedPct` (default 85). Launches that need a browser (`--needs-browser`) also have their own per-host cap, `maxConcurrentBrowser` (default 1), counted separately from worker slots. Set any of the three under `policy`, or override it under `hosts.<name>` (`local` included). A `hosts` entry still needs `maxConcurrent`. Saved configs without these keys get the defaults.
+
+```json
+{
+  "policy": { "minFreeDiskGib": 35, "maxSwapUsedPct": 85, "maxConcurrentBrowser": 1 },
+  "hosts": { "paired-host": { "maxConcurrent": 3, "minFreeDiskGib": 50, "maxConcurrentBrowser": 2 } }
+}
+```
+
+Health is read from the file system holding your home directory. A paired host reports it with its quota probe, so dry runs do not check it. A measurement that cannot be read never blocks. Auto-offload skips an unhealthy or browser-full paired host and records why (`host_low_disk`, `host_high_swap`, `remote_browser_concurrency_cap`). If the local machine is unhealthy, new-worktree launches try the paired host, and anything that would stay local is refused with `health_blocked`. macOS grows swap on demand, so its used percentage can sit high on a healthy machine; raise `maxSwapUsedPct` there if needed.
+
+The browser cap counts governed leases, so it sees only launches that passed `--needs-browser` and share the same state directory.
+
+A paired Codex host signed in with an API key is treated as metered and never used for offload. A host signed in with ChatGPT stays eligible even if `OPENAI_API_KEY` is set there; `CODEX_API_KEY` always counts as metered.
+
 ## Scheduled automation
 
 Use `bin/orca-governor.mjs job --job audit --dry-run` to preview the saved automation. In the scheduler, run `bin/orca-governor.mjs job --job audit --precheck` in place of launching its prompt directly. **Precheck can start a chat.** It reads the saved prompt, checks the configured time zone and grace window, and prevents same-day repeats and active jobs in the same overlap group. Completed chats release their slots.

@@ -53,6 +53,7 @@ export function fixture(t) {
     readWorkers: () => [],
     readWorktreeChats: () => [],
     readQuotas: rates,
+    readHealth: () => ({ freeDiskGib: 500, swapUsedPct: 0 }),
     readAutomationPrompt: () => 'Saved private prompt',
     exec: (_, args, options) => {
       launches.push({ args, options });

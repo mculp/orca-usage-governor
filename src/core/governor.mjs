@@ -19,8 +19,10 @@ import {
   tuple
 } from './catalog.mjs';
 import { askJev, NO_JEV, localTier, isUnsafeJevResponse } from './jev.mjs';
+import { healthReason, hostLimits } from './health.mjs';
 import { evaluateQuotas } from './quotas.mjs';
 import {
+  activeBrowserCount,
   activeHostCount,
   callerIdentity,
   chatStatus,
@@ -43,12 +45,12 @@ import {
 } from './fleet.mjs';
 
 export * from './fleet.mjs';
+export * from './health.mjs';
 export * from './jev.mjs';
 export * from './privacy.mjs';
 export { evaluateQuotas, resolveOverride, runtimePaths };
 
 const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
-const REMOTE_CAP_REASON = 'remote_host_concurrency_cap';
 const newTree = (request) => ['new-child', 'new-top-level'].includes(request.worktree);
 
 function preferences(tier, heavyCoding) {
@@ -166,7 +168,8 @@ export async function governWorkers(request = {}, dependencies = {}) {
     resolveWorkspace,
     resolveRemoteRepo,
     currentRepo,
-    canonicalHost
+    canonicalHost,
+    readHealth
   } = {
     ...createOrcaReaders({ ...dependencies, config, env, cwd }),
     ...dependencies
@@ -203,6 +206,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
     activeRemoteCount: null,
     activeFableCount: null,
     overrideUsed,
+    browser: request.task?.needsBrowser === true,
     downgradeReason: null,
     selected: null,
     assignments: [],
@@ -283,6 +287,22 @@ export async function governWorkers(request = {}, dependencies = {}) {
   const counts = modelCounts(workers, worktrees, leases, canonicalHost);
   base.activeFableCount = counts[FABLE] ?? 0;
   const slots = (name) => (hosts[name]?.maxConcurrent ?? Infinity) - countOnHost(name);
+  const browserSlots = (name) =>
+    base.browser
+      ? hostLimits(config, name).maxConcurrentBrowser - activeBrowserCount(name, leases, canonicalHost)
+      : Infinity;
+  const capReason = (name) => {
+    const scope = name === 'local' ? 'local' : 'remote';
+    if (slots(name) < 1) return scope + '_host_concurrency_cap';
+    return browserSlots(name) < 1 ? scope + '_browser_concurrency_cap' : null;
+  };
+  const healthOn = async (name) => {
+    try {
+      return healthReason(await readHealth(name), hostLimits(config, name));
+    } catch {
+      return null;
+    }
+  };
   if (request.on) base.activeRemoteCount = countOnHost(host);
   if (unavailableHosts.includes('local') || unavailableHosts.includes(canonicalHost(host))) {
     return { leases, decision: blocked('workers_unavailable', 'orca_worker_inventory_unavailable') };
@@ -336,11 +356,12 @@ export async function governWorkers(request = {}, dependencies = {}) {
       })
     };
 
+  const localHealth = request.on ? null : await healthOn('local');
   const tryRemote =
     autoHost &&
-    (request.task?.needsBrowser || request.preferRemote || countOnHost('local') >= policy.localOffloadThreshold);
-  if (slots(host) < 1 && !tryRemote)
-    return { leases, decision: blocked('cap_blocked', request.on ? REMOTE_CAP_REASON : 'local_host_concurrency_cap') };
+    (base.browser || localHealth || request.preferRemote || countOnHost('local') >= policy.localOffloadThreshold);
+  if (capReason(host) && !tryRemote) return { leases, decision: blocked('cap_blocked', capReason(host)) };
+  if (localHealth && !tryRemote) return { leases, decision: blocked('health_blocked', localHealth) };
   let repo = request.repo;
   if (!repo && (newTree(request) || tryRemote)) {
     try {
@@ -398,7 +419,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
   const select = (name, rates) => {
     const fields = selectModels(rates ?? {}, preferred, {
       now: now(),
-      count: Math.min(count, slots(name)),
+      count: Math.min(count, slots(name), browserSlots(name)),
       policy,
       counts,
       unavailable: unavailableHosts,
@@ -438,11 +459,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
     base.autoOffloadEligible = true;
     let fallback = unavailableHosts.some((name) => [canonicalHost(autoHost), 'paired-environments'].includes(name))
       ? 'remote_unavailable'
-      : slots(autoHost) < 1
-        ? REMOTE_CAP_REASON
-        : containsCredential(autoHost)
-          ? 'remote_credentials_detected'
-          : null;
+      : (capReason(autoHost) ?? (containsCredential(autoHost) ? 'remote_credentials_detected' : null));
     if (dependencies.dryRun) {
       if (fallback) base.autoOffloadSkippedReason = fallback;
       else base.autoOffloadCandidateHost = autoHost;
@@ -453,18 +470,22 @@ export async function governWorkers(request = {}, dependencies = {}) {
       else if (containsCredential(targetRepo)) fallback = 'remote_credentials_detected';
       if (!fallback) {
         const rates = await readRates(autoHost);
+        const unhealthy = await healthOn(autoHost);
         const fields = select(autoHost, rates);
-        if (fields.assignments.length) {
+        if (!unhealthy && fields.assignments.length) {
           Object.assign(base, { autoOffloaded: true, activeRemoteCount: countOnHost(autoHost) });
           return allowed(autoHost, targetRepo, fields);
         }
-        fallback = rates ? 'remote_provider_unavailable' : 'remote_quota_unavailable';
+        fallback = unhealthy ?? (rates ? 'remote_provider_unavailable' : 'remote_quota_unavailable');
       }
       base.autoOffloadFallback = fallback;
     }
   }
-  if (slots(host) < 1) return { leases, decision: blocked('cap_blocked', 'local_host_concurrency_cap') };
+  if (capReason(host)) return { leases, decision: blocked('cap_blocked', capReason(host)) };
+  if (localHealth) return { leases, decision: blocked('health_blocked', localHealth) };
   const rates = await readRates(host);
+  const remoteHealth = request.on ? await healthOn(host) : null;
+  if (remoteHealth) return { leases, decision: blocked('health_blocked', remoteHealth) };
   const fields = select(host, rates);
   const candidate = fields.candidates.find((row) => row.id === primary.id);
   if (fields.deferral && !fields.assignments.length)

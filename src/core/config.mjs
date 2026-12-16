@@ -59,6 +59,9 @@ export function defaultConfig() {
       localOffloadThreshold: 3,
       autoOffloadEnabled: false,
       defaultPairedHost: null,
+      minFreeDiskGib: 35,
+      maxSwapUsedPct: 85,
+      maxConcurrentBrowser: 1,
       allowlistedOverrides: Object.fromEntries(
         Object.entries(MODEL_POLICY).map(([id, spec]) => [id, [...spec.efforts]])
       )
@@ -76,6 +79,12 @@ const integer = (value, min = 0, max = 10000) => Number.isSafeInteger(value) && 
 const model = (id) => typeof id === 'string' && Object.hasOwn(MODEL_POLICY, id);
 const repo = (value) => typeof value === 'string' && /^(?:id:)?[a-z\d_-]{1,128}$/i.test(value);
 
+const LIMITS = {
+  minFreeDiskGib: (value) => Number.isFinite(value) && value >= 0 && value <= 1_000_000,
+  maxSwapUsedPct: (value) => Number.isFinite(value) && value >= 0 && value <= 100,
+  maxConcurrentBrowser: (value) => integer(value)
+};
+
 export function normalizeConfig(config = {}, { migrate = false } = {}) {
   keys(config, ['hosts', 'automations', 'policy']);
   const defaults = defaultConfig();
@@ -84,13 +93,15 @@ export function normalizeConfig(config = {}, { migrate = false } = {}) {
   const policy = { ...defaults.policy, ...config.policy };
   check(record(hosts) && record(automations));
   for (const [name, host] of Object.entries(hosts)) {
-    keys(host, ['maxConcurrent', 'autoOffload', 'repos', 'retiredRepoIds']);
+    keys(host, ['maxConcurrent', 'autoOffload', 'repos', 'retiredRepoIds', ...Object.keys(LIMITS)]);
+    for (const [key, valid] of Object.entries(LIMITS)) check(host[key] === undefined || valid(host[key]));
     check(safeHost(name) && integer(host.maxConcurrent));
     check(host.autoOffload === undefined || typeof host.autoOffload === 'boolean');
     if (host.repos !== undefined)
       check(record(host.repos) && Object.entries(host.repos).every(([a, b]) => repo(a) && repo(b)));
     if (host.retiredRepoIds !== undefined) check(Array.isArray(host.retiredRepoIds) && host.retiredRepoIds.every(repo));
   }
+  for (const [key, valid] of Object.entries(LIMITS)) check(valid(policy[key]));
   check(['shadow', 'enforce', 'off'].includes(policy.hookMode));
   check(typeof policy.jevEnabled === 'boolean' && typeof policy.autoOffloadEnabled === 'boolean');
   check(integer(policy.localOffloadThreshold, 1, 20) && integer(policy.pollIntervalSec, 10, 300));

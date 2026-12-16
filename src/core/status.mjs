@@ -2,6 +2,7 @@ import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { normalizeConfig, readConfig, runtimePaths, safeHost } from './config.mjs';
 import { MODEL_POLICY } from './catalog.mjs';
 import {
+  activeBrowserCount,
   activeHostCount,
   createOrcaReaders,
   modelCounts,
@@ -9,6 +10,7 @@ import {
   pruneLeases,
   readGovernorState
 } from './fleet.mjs';
+import { healthReason, hostLimits } from './health.mjs';
 import { hasCredential } from './privacy.mjs';
 import { evaluateQuotas } from './quotas.mjs';
 
@@ -61,7 +63,7 @@ export async function status(dependencies = {}) {
   const { env = process.env, now = Date.now } = dependencies;
   const config = dependencies.config ? normalizeConfig(dependencies.config) : readConfig(env);
   const { stateFile, logFile } = runtimePaths({}, env);
-  const { readWorkers, readWorktreeChats, readQuotas, canonicalHost } = {
+  const { readWorkers, readWorktreeChats, readQuotas, readHealth, canonicalHost } = {
     ...createOrcaReaders({ ...dependencies, config }),
     ...dependencies
   };
@@ -86,9 +88,22 @@ export async function status(dependencies = {}) {
         /* Surface a missing quota explicitly. */
       }
     }
+    let health = null;
+    if (available || name === 'local') {
+      try {
+        health = (await readHealth(name)) ?? null;
+      } catch {
+        /* Unknown health stays null. */
+      }
+    }
+    const limits = hostLimits(config, name);
     hosts[name] = {
       active: activeHostCount(name, workers.rows, chats.rows, leases, canonicalHost),
       maxConcurrent: host?.maxConcurrent ?? null,
+      activeBrowser: activeBrowserCount(name, leases, canonicalHost),
+      ...limits,
+      health,
+      healthReason: healthReason(health, limits),
       available,
       autoOffload: host?.autoOffload ?? false,
       quotas: evaluateQuotas(rates ?? {}, now())

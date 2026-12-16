@@ -5,6 +5,7 @@ import { basename, dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { record, safeHost, writeAtomicState } from './config.mjs';
 import { FABLE, canonicalModel, MODEL_POLICY } from './catalog.mjs';
+import { probeCodexAuth, probeHealth, readLocalHealth } from './health.mjs';
 import { withoutCredentials } from './privacy.mjs';
 
 export const DEFAULT_LEASE_TTL_MS = 15 * 60_000;
@@ -124,6 +125,7 @@ export function readGovernorState(file) {
         safeLease(lease.id) &&
         HASH.test(lease.dedupKey) &&
         typeof lease.fable === 'boolean' &&
+        (lease.browser === undefined || typeof lease.browser === 'boolean') &&
         (lease.modelId === undefined || Object.hasOwn(MODEL_POLICY, lease.modelId)) &&
         positiveInteger(lease.expiresAt) &&
         (lease.dispatchId === null || safeDispatch(lease.dispatchId)) &&
@@ -289,6 +291,13 @@ export function activeHostCount(host, workers, worktrees, leases, canonicalHost 
   return count + unrepresentedLeases.length;
 }
 
+// Browser work is admitted only through the governor, so its leases are the count.
+// Callers pass pruned leases: settled and expired work has already been dropped.
+export function activeBrowserCount(host, leases, canonicalHost = (name) => name) {
+  const target = canonicalHost(host);
+  return leases.filter((lease) => lease.browser && canonicalHost(lease.host ?? 'local') === target).length;
+}
+
 export function writeGovernorState(file, leases) {
   writeAtomicState(file, { version: 1, leases });
 }
@@ -332,8 +341,8 @@ export function runOrca(
   });
 }
 
-// This function is serialized and runs on the paired host. Keep its output to quota fields.
-function quotaProbe() {
+// This function is serialized and runs on the paired host. Keep its output to quota and health fields.
+function quotaProbe(health, codexAuth) {
   const { execFileSync } = require('node:child_process');
   const env = { ...process.env, ORCA_STRUCTURED_SESSION: '1' };
   for (const key of [
@@ -376,19 +385,25 @@ function quotaProbe() {
       'Cursor Models',
       'Other Models'
     ];
+    const codexMode = rates.codex ? codexAuth(require('node:child_process'), reply.result.codex, env) : null;
     result = {};
     for (const provider of ['codex', 'claude', 'antigravity', 'cursor']) {
       const rate = rates[provider];
       if (!rate || typeof rate !== 'object' || Array.isArray(rate)) continue;
+      const apiKey =
+        provider === 'codex' &&
+        (codexMode === 'apikey' ||
+          Boolean(process.env.CODEX_API_KEY) ||
+          (codexMode !== 'chatgpt' && Boolean(process.env.OPENAI_API_KEY)));
       result[provider] = {
         metered:
+          apiKey ||
           rate.metered === true ||
           rate.authType === 'api_key' ||
           rate.apiSpend != null ||
           /api|pay.as.you.go|metered/i.test(rate.planType || '') ||
           Boolean(
             (provider === 'claude' && process.env.ANTHROPIC_API_KEY) ||
-              (provider === 'codex' && process.env.OPENAI_API_KEY) ||
               (provider === 'cursor' && process.env.CURSOR_API_KEY) ||
               (provider === 'antigravity' && (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY))
           ),
@@ -411,16 +426,18 @@ function quotaProbe() {
           : undefined
       };
     }
+    const fs = require('node:fs');
+    result.health = health(fs, require('node:child_process'), process.platform, require('node:os').homedir());
   } catch {
     /* No raw account output or subprocess errors leave the host. */
   }
   console.log('GOV_QUOTA_' + 'BEGIN\n' + JSON.stringify(result) + '\nGOV_QUOTA_' + 'END');
 }
 
-const probeCommand =
-  "node -e '" + ('(' + quotaProbe.toString().replace(/\n\s*/g, ' ') + ')()').replaceAll("'", "'\\''") + "'";
+const probeSource = `(${quotaProbe})(${probeHealth}, ${probeCodexAuth})`;
+const probeCommand = "node -e '" + probeSource.replace(/\n\s*/g, ' ').replaceAll("'", "'\\''") + "'";
 
-async function readRemoteQuotas(host, readSetups, readJson, timeoutMs, pollMs) {
+async function readRemoteQuotas(host, readSetups, readJson, timeoutMs, pollMs, healthByHost) {
   const setups = readSetups(host).filter(
     (row) =>
       row?.setupState === 'ready' &&
@@ -472,9 +489,9 @@ async function readRemoteQuotas(host, readSetups, readJson, timeoutMs, pollMs) {
       if (end !== -1) {
         const begin = lines.lastIndexOf('GOV_QUOTA_BEGIN', end);
         if (begin === -1) throw new Error('Missing quota probe start marker');
-        const rates = JSON.parse(terminal.tail.slice(begin + 1, end).join(''));
+        const snapshot = JSON.parse(terminal.tail.slice(begin + 1, end).join(''));
+        const { health, ...rates } = record(snapshot) ? snapshot : {};
         if (
-          !record(rates) ||
           !Object.keys(rates).length ||
           !Object.entries(rates).every(
             ([provider, value]) => ['codex', 'claude', 'antigravity', 'cursor'].includes(provider) && record(value)
@@ -482,6 +499,7 @@ async function readRemoteQuotas(host, readSetups, readJson, timeoutMs, pollMs) {
         ) {
           throw new Error('Invalid remote quota snapshot');
         }
+        if (record(health)) healthByHost.set(host, health);
         return rates;
       }
       if (terminal.status === 'exited') break;
@@ -600,6 +618,7 @@ export function createOrcaReaders(options = {}) {
     return hosts.filter((host) => host !== 'local');
   };
   const setupsByHost = new Map();
+  const healthByHost = new Map();
   const readSetups = (host) => {
     if (!setupsByHost.has(host)) {
       const { setups } = readJson(['project', 'setups', '--environment', host, '--json']);
@@ -616,7 +635,19 @@ export function createOrcaReaders(options = {}) {
     readQuotas(host = 'local') {
       if (host === 'local') return readJson(['account', 'list', '--json']).rateLimits;
       if (options.dryRun) return undefined;
-      return readRemoteQuotas(host, readSetups, readJson, options.probeTimeoutMs ?? 12_000, options.probePollMs ?? 200);
+      healthByHost.delete(host);
+      return readRemoteQuotas(
+        host,
+        readSetups,
+        readJson,
+        options.probeTimeoutMs ?? 12_000,
+        options.probePollMs ?? 200,
+        healthByHost
+      );
+    },
+    // A paired host reports health with its quota probe, so read its quotas first.
+    readHealth(host = 'local') {
+      return host === 'local' ? readLocalHealth() : (healthByHost.get(host) ?? null);
     },
     currentRepo() {
       const row = readJson(['worktree', 'current', '--environment', 'local', '--json']).worktree;
@@ -820,6 +851,7 @@ export function createLease(decision, now, ttl) {
     modelId: decision.selected?.id,
     fable: canonicalModel(decision.selected?.id) === FABLE,
     host: decision.host ?? 'local',
+    ...(decision.browser ? { browser: true } : {}),
     expiresAt: now + ttl,
     dispatchId: null,
     terminalHash: null
