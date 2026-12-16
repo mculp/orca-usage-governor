@@ -5,8 +5,10 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { runLauncher } from '../src/core/launcher.mjs';
 import { runGitHooks } from '../src/core/git-hooks.mjs';
+import { createOrcaDbReader } from '../src/feed/orca-db.js';
+import { collectorOrcaFacts } from '../src/feed/remote-collector.js';
 import {
-  formatDecisionReason, generateDecisionId, loadProvenanceStore, normalizeSessionId,
+  formatDecisionReason, generateDecisionId, indexOrcaProvenance, loadProvenanceLaunches, loadProvenanceStore, normalizeSessionId,
   recordCommitProvenance, recordLaunchBinding, recordRewriteProvenance, resolveCommitProvenance, startProvenanceTracking
 } from '../src/provenance.js';
 import { fixture, peer, session, success } from './fixtures.mjs';
@@ -30,6 +32,104 @@ function setup(t) {
       resolveCommitProvenance({ sha, committedAt }, loadProvenanceStore(options), labels)
   };
 }
+
+test('Orca SQLite joins launch history, follow-ups, retries, isolated worktrees and worker reports', async (t) => {
+  const { cwd, options, record, bind } = setup(t);
+  const sqlite = (file, sql) => execFileSync('sqlite3', [join(cwd, file), sql]);
+  sqlite('agent-session-domain.db', `
+    CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL,
+      adopted_native_id TEXT GENERATED ALWAYS AS (json_extract(record_json, '$.providerHandleChain[#-1].handle.nativeId')) VIRTUAL);
+    INSERT INTO agent_session_records (session_id, record_json) VALUES
+      ('orca_session_id:worker', '{"provider":"claude","options":{"model":"claude-opus-5-5","effort":"high"},"location":{"workspaceId":"fixture-repo::${isolated}"},"createdAt":1767416100000}'),
+      ('direct', '{"provider":"antigravity","options":{"model":"gemini-fixture","effort":"high"}}');`);
+  const sha = 'ab0123456789abcdef0123456789abcdef012345';
+  const outside = 'ac0123456789abcdef0123456789abcdef012345';
+  const ambiguous = 'ad0123456789abcdef0123456789abcdef012345';
+  const remoteSha = 'ae0123456789abcdef0123456789abcdef012345';
+  sqlite('orchestration.db', `
+    CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignee_orca_session_id TEXT,
+      assignee_handle TEXT, follow_up_of_dispatch_id TEXT, retry_of_dispatch_id TEXT, created_at TEXT NOT NULL,
+      completed_at TEXT, status TEXT NOT NULL);
+    CREATE TABLE worker_dispatches (dispatch_id TEXT PRIMARY KEY, worktree_id TEXT, effects TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE TABLE remote_dispatches (dispatch_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, run_id TEXT NOT NULL,
+      environment_id TEXT NOT NULL, task_id TEXT NOT NULL, worktree_id TEXT, last_report TEXT, status TEXT NOT NULL,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE messages (id TEXT NOT NULL, from_handle TEXT NOT NULL DEFAULT 'worker', to_handle TEXT NOT NULL DEFAULT 'owner',
+      payload TEXT, subject TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', type TEXT NOT NULL,
+      sequence INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+    INSERT INTO dispatch_contexts VALUES
+      ('root','task','worker',NULL,NULL,NULL,'2026-01-03 05:00:00','2026-01-03 05:08:00','completed'),
+      ('follow','task','structured-agent-session-worker',NULL,'root',NULL,'2026-01-03 05:10:00','2026-01-03 05:20:00','completed'),
+      ('retry','task','retry-session',NULL,NULL,'follow','2026-01-03T05:21:00Z','2026-01-03T05:24:00Z','completed'),
+      ('other','task','other-session',NULL,NULL,NULL,'2026-01-03T05:00:00Z','2026-01-03T05:10:00Z','completed');
+    INSERT INTO worker_dispatches (dispatch_id, worktree_id, effects) VALUES
+      ('root','fixture-repo::${isolated}','[{"kind":"worktree","action":"created_child","id":"fixture-repo::${isolated}"}]'),
+      ('other','fixture-repo::${shared}','[{"kind":"worktree","action":"reused","id":"fixture-repo::${shared}"}]');
+    INSERT INTO remote_dispatches VALUES ('remote','conversation','run','env','task','fixture-repo::${shared}',
+      'Committed ${remoteSha}', 'completed', '2026-01-03T05:00:00Z', '2026-01-03T05:08:00Z');
+    INSERT INTO messages (id, payload, subject, body, type) VALUES
+      ('msg1','{"dispatchId":"root"}','Finished ${sha}', 'Also ${outside} ${ambiguous} 1234567 defaced. Private fixture text.', 'worker_done'),
+      ('msg2','{"dispatchId":"other"}','Ready','${ambiguous}', 'merge_ready'),
+      ('msg3','{"dispatchId":"other"}','Ignored','${sha}', 'status'),
+      ('msg4','not-json','Ignored','${sha}', 'merge_ready');`);
+  mkdirSync(options.stateDir, { recursive: true });
+  writeFileSync(join(options.stateDir, 'decisions.jsonl'), [
+    { dispatchId: 'root', action: 'launched', decisionId: 'first', selected: { id: model, effort: 'high' },
+      tier: 'fable_complex', downgradeReason: 'model_redirected', jevCalled: true, jevConfidence: 0.96 },
+    { dispatchId: 'other', launchExecuted: true, decisionId: 'second', model: 'codex/fixture' },
+    { dispatchId: 'remote', launchExecuted: true, decisionId: 'remote-decision', model: 'codex/remote-fixture' }
+  ].map((row) => JSON.stringify(row)).join('\n'));
+  const read = createOrcaDbReader({ orcaDataDir: cwd });
+  const facts = await read();
+  assert.equal(await read(), facts);
+  assert.equal(facts.sessionModels.get('worker').worktreePath, isolated);
+  assert.equal(facts.sessionDispatches.get('retry-session')[0].rootDispatchId, 'root');
+  assert.deepEqual(facts.dispatchMeta.get('root').reportedShas, [sha, outside, ambiguous]);
+  const summary = await collectorOrcaFacts(facts, new Map([['fixture-repo', [{ key: 'local:sample' }]]]));
+  assert(!JSON.stringify(summary).includes('Private fixture text'));
+  assert(!JSON.stringify(summary).includes(isolated));
+  assert.equal((await createOrcaDbReader({ orcaDataDir: join(cwd, 'missing') })()).dispatchMeta.size, 0);
+
+  assert.equal(record('pre-tracking', { ORCA_AGENT_SESSION_ID: 'worker' }).provenanceStatus, 'ungoverned_agent');
+  record('follow-up', { ORCA_AGENT_SESSION_ID: 'worker' }, { committedAt: '2026-01-03T05:15:00Z' });
+  record('retry', { ORCA_AGENT_SESSION_ID: 'retry-session' }, { committedAt: '2026-01-03T05:22:00Z' });
+  record('worktree-match');
+  record('shared-main', {}, { worktreePath: shared });
+  record('direct', { ORCA_AGENT_SESSION_ID: 'direct' });
+  bind({ dispatchId: 'exact', model: 'codex/exact', sessionId: 'worker' });
+  record('exact', { ORCA_AGENT_SESSION_ID: 'worker' });
+  recordRewriteProvenance([{ oldSha: 'exact', newSha: 'rewritten' }], {}, options);
+  const store = loadProvenanceStore(options);
+  const orcaFacts = indexOrcaProvenance([{ summary, host: 'local' }], loadProvenanceLaunches(options), Date.parse('2026-01-03T05:30:00Z'));
+  const resolve = (sha, committedAt = originTime, projectKey = 'local:sample') =>
+    resolveCommitProvenance({ sha, committedAt, projectKey }, store, {}, { orcaFacts });
+  const upgraded = resolve('pre-tracking');
+  assert.equal(upgraded.status, 'governed');
+  assert.equal(upgraded.decisionId, 'first');
+  assert.equal(upgraded.matchSource, 'orca_session_dispatch');
+  assert.equal(upgraded.effort, 'high');
+  assert.equal(upgraded.jevConfidence, 0.96);
+  assert.match(upgraded.reasonText, /redirected Fable 5\.2 to Opus 5\.5/);
+  assert.equal(resolve('follow-up', '2026-01-03T05:15:00Z').dispatchId, 'root');
+  assert.equal(resolve('retry', '2026-01-03T05:22:00Z').dispatchId, 'root');
+  assert.equal(resolve('worktree-match').matchSource, 'orca_worktree_dispatch');
+  assert.equal(resolve('shared-main').status, 'manual');
+  assert.equal(resolve('rewritten').matchSource, 'rewrite_chain');
+  assert.equal(resolve('rewritten').model, 'exact');
+  assert.equal(resolve(sha).matchSource, 'historical_worker_report');
+  assert.equal(resolve(sha, originTime, 'local:other').status, 'not_recorded');
+  assert.equal(resolve(outside, '2026-01-03T05:25:00Z').status, 'not_recorded');
+  assert.equal(resolve(ambiguous).status, 'not_recorded');
+  assert.equal(resolve(remoteSha).dispatchId, 'remote');
+  const direct = resolve('direct');
+  assert.equal(direct.status, 'ungoverned_agent');
+  assert.equal(direct.harness, 'antigravity');
+  assert.equal(direct.harnessLabel, 'Antigravity');
+  assert.equal(direct.modelId, 'antigravity/gemini-fixture');
+  assert.equal(direct.effort, 'high');
+  assert.equal(direct.reasonText, 'Ungoverned agent launch — Orca ran Antigravity gemini-fixture (high) directly without a governor decision.');
+});
 
 test('an exact dispatch ID wins over session, terminal, and isolated worktree evidence', (t) => {
   const { bind, record, resolve, options } = setup(t);

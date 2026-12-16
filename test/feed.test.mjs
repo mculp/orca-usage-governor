@@ -364,6 +364,72 @@ test('collector authenticates all routes and bridges remote-only details, duplic
   assert.equal(reconnected.hosts.find(({ id }) => id === 'paired').online, true);
 });
 
+test('collector joins paired Orca session facts with primary decisions and verifies reported Git prefixes', async (t) => {
+  const { root, repo } = await fixture(t);
+  const date = '2026-01-03T05:05:00Z';
+  const historical = await commit(repo, 'Historical change', 'history.txt', date);
+  const prefix = historical.slice(0, Math.max(7, historical.search(/[a-f]/) + 1));
+  const routed = await commit(repo, 'Late tracked change', 'routed.txt', date);
+  const direct = await commit(repo, 'Direct agent change', 'direct.txt', date);
+  const collectorEnv = { ...envAt(root, 'collector'), ORCA_DATA_DIR: join(root, 'orca-fixture') };
+  const localEnv = { ...envAt(root, 'primary'), ORCA_DATA_DIR: join(root, 'missing-orca') };
+  await writeFile(collectorEnv.ORCA_CLI_COMMAND, '#!/usr/bin/env node\nconsole.log(' + JSON.stringify(JSON.stringify({
+    ok: true, result: { setups: [{ path: repo, repoId: 'repo-fixture' }] }
+  })) + ')\n', { mode: 0o700 });
+  await mkdir(collectorEnv.ORCA_DATA_DIR);
+  const sqlite = (file, sql) => execFileSync('sqlite3', [join(collectorEnv.ORCA_DATA_DIR, file), sql]);
+  sqlite('agent-session-domain.db', `
+    CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL);
+    INSERT INTO agent_session_records VALUES ('direct-session',
+      '{"provider":"antigravity","options":{"model":"gemini-fixture","effort":"high"},"prompt":"fixture prompt sentinel"}');`);
+  sqlite('orchestration.db', `
+    CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, assignee_orca_session_id TEXT, assignee_handle TEXT,
+      follow_up_of_dispatch_id TEXT, retry_of_dispatch_id TEXT, created_at TEXT, completed_at TEXT, status TEXT);
+    CREATE TABLE worker_dispatches (dispatch_id TEXT PRIMARY KEY, worktree_id TEXT, effects TEXT, created_at TEXT, updated_at TEXT);
+    CREATE TABLE remote_dispatches (dispatch_id TEXT PRIMARY KEY, worktree_id TEXT, last_report TEXT,
+      created_at TEXT, updated_at TEXT, status TEXT);
+    CREATE TABLE messages (type TEXT, payload TEXT, subject TEXT, body TEXT, created_at TEXT);
+    INSERT INTO dispatch_contexts VALUES
+      ('paired-launch','routed-session',NULL,NULL,NULL,'2026-01-03T05:00:00Z','2026-01-03T05:08:00Z','completed');
+    INSERT INTO worker_dispatches VALUES
+      ('paired-launch','repo-fixture::${repo.replaceAll("'", "''")}','[]','2026-01-03T05:00:00Z','2026-01-03T05:08:00Z');
+    INSERT INTO messages VALUES
+      ('worker_done','{"dispatchId":"paired-launch"}','Committed ${prefix}',
+      'fixture report sentinel','2026-01-03T05:08:00Z');`);
+  for (const [commitSha, sessionId] of [[routed, 'routed-session'], [direct, 'direct-session']]) {
+    recordCommitProvenance({ commitSha, committedAt: date, env: { ORCA_AGENT_SESSION_ID: sessionId } }, { env: collectorEnv });
+  }
+  await mkdir(localEnv.ORCA_GOVERNOR_STATE_DIR);
+  await writeFile(join(localEnv.ORCA_GOVERNOR_STATE_DIR, 'decisions.jsonl'), JSON.stringify({
+    action: 'launched', dispatchId: 'paired-launch', decisionId: 'paired-decision',
+    selected: { id: 'claude/claude-opus-5-5', effort: 'high' }, tier: 'fable_complex', downgradeReason: 'model_redirected'
+  }) + '\n');
+  const key = 'fixture-key';
+  const collectorConfig = { feed: { collectorKey: key } };
+  const collector = await start(t, normalizeConfig(collectorConfig), collectorEnv, { collector: true });
+  const raw = await fetch(collector.url + '/api/collector/snapshot', {
+    headers: { Authorization: 'Bearer ' + key }
+  }).then((response) => response.json());
+  assert.deepEqual(Object.keys(raw.orcaFacts).sort(), ['dispatchWorktrees', 'sessionDispatches', 'sessionModels']);
+  assert(!JSON.stringify(raw.orcaFacts).includes('sentinel'));
+  assert(!JSON.stringify(raw.orcaFacts).includes(repo));
+  assert.equal(raw.orcaFacts.dispatchWorktrees['paired-launch'].resolvedPrefixes[prefix], historical);
+  const config = normalizeConfig({ feed: { remoteCollectors: [{ host: 'paired', url: collector.url, key }] } });
+  const primary = await start(t, config, localEnv);
+  const snapshot = await until(() => fetch(primary.url + '/api/snapshot').then((response) => response.json()),
+    (snapshot) => snapshot.commits?.length === 3);
+  const commits = new Map(snapshot.commits.map((row) => [row.sha, row.provenance]));
+  assert.equal(commits.get(historical).matchSource, 'historical_worker_report');
+  assert.equal(commits.get(routed).matchSource, 'orca_session_dispatch');
+  assert.equal(commits.get(routed).model, 'claude-opus-5-5');
+  assert.deepEqual([commits.get(direct).status, commits.get(direct).harness, commits.get(direct).model, commits.get(direct).effort],
+    ['ungoverned_agent', 'antigravity', 'gemini-fixture', 'high']);
+  assert.equal(snapshot.stats.governedCount, 2);
+  assert.equal(snapshot.stats.ungovernedAgentCount, 1);
+  assert.deepEqual(snapshot.stats.harnessBreakdown.find(({ key }) => key === 'ungoverned_agent'),
+    { key: 'ungoverned_agent', label: 'Ungoverned Agent', count: 1 });
+});
+
 test('a failing event stream keeps authenticated collectors online while snapshots are reachable', async (t) => {
   const { root, repo } = await fixture(t);
   const sha = await commit(repo, 'Add remote reporting');

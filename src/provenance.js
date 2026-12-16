@@ -5,6 +5,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, resolve } from 'node:path';
+import { FABLE } from './core/catalog.mjs';
 
 const WORKTREE_MAX_AGE_MS = 24 * 60 * 60_000;
 const CLOCK_SKEW_MS = 5 * 60_000;
@@ -116,6 +117,7 @@ export function provenancePaths({ stateDir, configDir, env = process.env } = {})
   return {
     meta: resolve(state, 'provenance-meta.json'),
     bindings: resolve(state, 'launch-bindings.jsonl'),
+    decisions: resolve(state, 'decisions.jsonl'),
     commits: resolve(state, 'commit-provenance.jsonl'),
     hooks: resolve(configDir ?? resolve(home, '.config/orca-governor'), 'git-hooks')
   };
@@ -296,9 +298,161 @@ export function loadProvenanceStore(options = {}) {
   const paths = provenancePaths(options);
   const commits = new Map();
   for (const row of rows(paths.commits)) {
-    if (row.commitSha) commits.set(row.commitSha, row);
+    if (row.commitSha && (row.provenanceStatus === 'governed' ||
+      commits.get(row.commitSha)?.provenanceStatus !== 'governed')) commits.set(row.commitSha, row);
   }
   return { trackingStartedAt: trackingStart(paths.meta), commits };
+}
+
+export function loadProvenanceLaunches(options = {}) {
+  const paths = provenancePaths(options);
+  return [
+    ...Array.from(rows(paths.decisions), (row) => launchDecision(row)),
+    ...Array.from(rows(paths.bindings), (row) => launchDecision(row, true))
+  ].filter(Boolean);
+}
+
+// Bindings written after confirmed launches predate the telemetry launch flags.
+function launchDecision(row, binding = false) {
+  if (!row.dispatchId || (row.launchExecuted !== true && row.action !== 'launched' && !(binding && row.bindingId))) return null;
+  const host = row.targetHost ?? row.host;
+  const legacyFableRedirect = row.tier === 'fable_complex' && row.downgradeReason === 'model_redirected' && !row.overrideUsed;
+  return {
+    ...pick(row, decisionFields.filter((key) => key !== 'reasonText' && key !== 'reasonFactors')),
+    ...selection(row),
+    host: /^remote-[a-f0-9]{64}$/.test(host) ? host : hostRef(host),
+    redirectFrom: row.redirectFrom ?? (legacyFableRedirect ? FABLE : null),
+    redirectReason: row.redirectReason ?? (legacyFableRedirect && Array.isArray(row.reasonFactors) &&
+      row.reasonFactors.some((factor) => typeof factor === 'string' && factor.startsWith('Policy redirected ') &&
+        factor.endsWith('(the preferred model is paused)')) ? 'the preferred model is paused' : null),
+    reasonCode: row.reasonCode ?? null,
+    selectionFallbackReason: row.selectionFallbackReason ?? null,
+    log: !binding
+  };
+}
+
+export function dispatchParents(dispatch) {
+  return [...new Set([dispatch?.followUpOf, dispatch?.retryOf].filter(Boolean))];
+}
+
+export function indexOrcaProvenance(sources, launchDecisions, now = Date.now(), projectShas = new Map()) {
+  const sessionModels = new Map();
+  const sessionDispatches = new Map();
+  const dispatches = new Map();
+  const worktrees = new Map();
+  const reports = new Map();
+  const decisions = new Map();
+  for (const row of launchDecisions) {
+    const list = decisions.get(row.dispatchId) ?? [];
+    list.push(row);
+    decisions.set(row.dispatchId, list);
+  }
+  for (const { summary, host } of sources) {
+    for (const [sessionId, model] of Object.entries(summary?.sessionModels ?? {})) {
+      const list = sessionModels.get(sessionId) ?? [];
+      list.push(model);
+      sessionModels.set(sessionId, list);
+    }
+    for (const [sessionId, list] of Object.entries(summary?.sessionDispatches ?? {})) {
+      sessionDispatches.set(sessionId, [...(sessionDispatches.get(sessionId) ?? []), ...list]);
+      for (const dispatch of list) addFact(dispatches, dispatch.dispatchId, dispatch);
+    }
+    for (const [dispatchId, dispatch] of Object.entries(summary?.dispatchWorktrees ?? {})) {
+      const fact = { ...dispatch, dispatchId, host };
+      addFact(dispatches, dispatchId, fact);
+      if (!decisions.get(dispatchId)?.some((row) => row.log)) continue;
+      if (dispatch.isIsolatedWorktree && dispatch.worktreePathHash) addFact(worktrees, dispatch.worktreePathHash, fact);
+      for (const sha of dispatch.reportedShas ?? []) addFact(reports, sha, fact);
+    }
+  }
+  return { sessionModels, sessionDispatches, dispatches, worktrees, reports, decisions, now, projectShas };
+}
+
+function addFact(index, key, value) {
+  const list = index.get(key) ?? [];
+  list.push(value);
+  index.set(key, list);
+}
+
+function launchFor(decisions, id, logOnly = false) {
+  const all = decisions.get(id) ?? [];
+  const recorded = all.filter((row) => row.log);
+  const candidates = logOnly || recorded.length ? recorded : all;
+  const first = candidates[0];
+  const identityFields = ['harness', 'model', 'modelId', 'effort', 'tier', 'downgradeReason', 'redirectFrom'];
+  if (!first || candidates.some((row) => row.decisionId !== first.decisionId ||
+    identityFields.some((field) => row[field] !== first[field]))) return null;
+  const binding = first.log && first.decisionId && all.find((row) => !row.log && row.decisionId === first.decisionId &&
+    identityFields.every((field) => first[field] == null || row[field] == null || row[field] === first[field]));
+  return binding ? { ...binding, ...Object.fromEntries(Object.entries(first).filter(([, value]) => value != null)) } : first;
+}
+
+function uniqueLaunch(matches) {
+  return matches.size === 1 ? matches.values().next().value : null;
+}
+
+function sessionLaunch(sessionId, committed, facts) {
+  const active = (facts.sessionDispatches.get(sessionId) ?? []).filter((dispatch) =>
+    time(dispatch.createdAt) <= committed &&
+    committed <= (dispatch.completedAt == null ? facts.now : time(dispatch.completedAt)));
+  const matches = new Map();
+  for (const dispatch of active) {
+    const pending = [dispatch.dispatchId];
+    const visited = new Set();
+    while (pending.length) {
+      const id = pending.pop();
+      if (visited.has(id)) continue;
+      visited.add(id);
+      const choice = launchFor(facts.decisions, id);
+      if (choice) {
+        matches.set(id, choice);
+      } else if (!facts.decisions.has(id)) {
+        const parents = new Set((facts.dispatches.get(id) ?? []).flatMap(dispatchParents));
+        pending.push(...parents);
+      }
+    }
+  }
+  return uniqueLaunch(matches);
+}
+
+function historicalLaunch(commit, sha, committed, facts) {
+  if (typeof sha !== 'string' || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(sha)) return null;
+  const matches = new Map();
+  for (let length = 7; length <= Math.min(40, sha.length); length++) {
+    const prefix = sha.slice(0, length);
+    for (const dispatch of facts.reports.get(prefix) ?? []) {
+      if (prefix !== sha && (dispatch.resolvedPrefixes?.[prefix] !== sha ||
+        facts.projectShas.get(commit.projectKey)?.some((candidate) => candidate !== sha && candidate.startsWith(prefix)))) continue;
+      const { createdAt, completedAt, dispatchId, repoId } = dispatch;
+      const keys = new Set(facts.dispatches.get(dispatchId).filter((fact) => !repoId || fact.repoId === repoId)
+        .flatMap((fact) => fact.repoKeys ?? []));
+      if (!(keys.size === 1 && keys.has(commit.projectKey)) && !(repoId && repoId === commit.repoId)) continue;
+      const lower = time(createdAt) - 10 * 60_000;
+      const upper = (completedAt == null ? facts.now : time(completedAt)) + 15 * 60_000;
+      if (committed >= lower && committed <= upper) matches.set(dispatchId, launchFor(facts.decisions, dispatchId, true));
+    }
+  }
+  return uniqueLaunch(matches);
+}
+
+function resolveOrcaDecision(commit, row, facts, sourceHost) {
+  const committed = time(row?.committedAt ?? commit.committedAt);
+  if (!row) {
+    const decision = historicalLaunch(commit, commit.sha ?? commit.commitSha, committed, facts);
+    return decision && { decision, matchSource: 'historical_worker_report' };
+  }
+  const sessionId = normalizeSessionId(row.observedSessionId);
+  const sessionDecision = sessionId && sessionLaunch(sessionId, committed, facts);
+  if (sessionDecision) return { decision: sessionDecision, matchSource: 'orca_session_dispatch' };
+  const matches = new Map();
+  for (const dispatch of facts.worktrees.get(row.observedWorktreePathHash) ?? []) {
+    if ((!sourceHost || sourceHost === dispatch.host) && time(dispatch.createdAt) <= committed + CLOCK_SKEW_MS &&
+        (!sessionId || !dispatch.sessionId || sessionId === dispatch.sessionId)) {
+      matches.set(dispatch.dispatchId, launchFor(facts.decisions, dispatch.dispatchId, true));
+    }
+  }
+  const decision = uniqueLaunch(matches);
+  return decision && { decision, matchSource: 'orca_worktree_dispatch' };
 }
 
 export function recordRewriteProvenance(pairs, _context = {}, options = {}) {
@@ -316,11 +470,38 @@ export function recordRewriteProvenance(pairs, _context = {}, options = {}) {
   return rewritten;
 }
 
-export function resolveCommitProvenance(commit, store, hostLabels = {}) {
-  const row = store.commits.get(commit.sha ?? commit.commitSha);
+export function resolveCommitProvenance(commit, store, hostLabels = {}, { orcaFacts, sourceHost, bindingFallback } = {}) {
+  let row = store.commits.get(commit.sha ?? commit.commitSha);
+  const labels = { ...hostLabels, ...Object.fromEntries(Object.entries(hostLabels).map(([id, name]) => [hostRef(id), name])) };
+  if (row?.provenanceStatus !== 'governed' && orcaFacts) {
+    const match = resolveOrcaDecision(commit, row, orcaFacts, sourceHost);
+    if (match) {
+      row = { ...match.decision, ...formatDecisionReason(match.decision, labels),
+        provenanceStatus: 'governed', matchSource: match.matchSource };
+    }
+  }
+  if (row && row.provenanceStatus !== 'governed' && bindingFallback) {
+    const joined = bindingFallback(row);
+    const sessionId = normalizeSessionId(row.observedSessionId);
+    // The legacy session-only binding lookup has no activity window.
+    if (joined.matchSource !== 'session_id' || !orcaFacts?.sessionDispatches.has(sessionId)) row = joined;
+  }
+  if (row?.provenanceStatus === 'ungoverned_agent' && orcaFacts) {
+    const models = orcaFacts.sessionModels.get(normalizeSessionId(row.observedSessionId)) ?? [];
+    const observed = models.filter((model) => model.harness || model.model || model.effort);
+    const first = observed[0];
+    if (first && observed.every((model) => ['harness', 'model', 'effort'].every((key) => model[key] === first[key]))) {
+      const { harness, model, effort } = first;
+      const name = label(harnessLabels, harness) ?? harness;
+      row = { ...row, harness, model, effort, modelId: harness && model ? harness + '/' + model : null,
+        reasonText: model ? 'Ungoverned agent launch — Orca ran ' + [name, model].filter(Boolean).join(' ') +
+          (effort ? ' (' + effort + ')' : '') + ' directly without a governor decision.' :
+          'Ungoverned agent launch — no governor decision recorded.' };
+    }
+  }
   const chosen = selection(row ?? {});
   const before = !store.trackingStartedAt || time(commit.committedAt) < time(store.trackingStartedAt);
-  const reason = row ? formatDecisionReason(row, hostLabels) : {
+  const reason = row ? formatDecisionReason(row, labels) : {
     reasonText: before
       ? 'Not recorded — committed before provenance tracking started.'
       : 'Not recorded — no provenance record captured for this commit.',

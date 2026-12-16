@@ -216,6 +216,13 @@
     return 'not_recorded';
   }
   const isHarnessKey = (k) => !STATUSES.includes(k);
+  function commitHarness(c) {
+    const p = c.provenance || {};
+    if (p.status === 'governed' || (p.status === 'ungoverned_agent' && p.harness)) {
+      return normHarness(p.harness || p.harnessLabel || p.model);
+    }
+    return null;
+  }
   const labelFor = (k, fallback) => (k === 'other' && fallback) ? fallback : (HARNESS[k] ? HARNESS[k].label : (fallback || k));
   const projectName = (p) => (p && (p.displayName || p.name || p.key)) || 'Unknown project';
   const hostsOf = (c) => {
@@ -244,7 +251,7 @@
       else if (k === 'ungoverned_agent') st.ungovernedAgentCount++;
       else if (k === 'not_recorded') st.notRecordedCount++;
       else st.governedCount++;
-      if (c.provenance && c.provenance.autoOffloaded) st.offloadedCount++;
+      if (c.provenance?.status === 'governed' && c.provenance.autoOffloaded) st.offloadedCount++;
       mix.set(k, (mix.get(k) || 0) + 1);
     }
     st.activeProjects24h = active.size;
@@ -739,7 +746,10 @@
     const hostSet = new Set(S.hosts.map((x) => x.label).filter(Boolean));
     for (const c of all) {
       const k = classKey(c);
-      if (isHarnessKey(k)) { counts.governed++; harnessCounts.set(k, (harnessCounts.get(k) || 0) + 1); } else counts[k]++;
+      if (isHarnessKey(k)) counts.governed++;
+      else counts[k]++;
+      const harness = commitHarness(c);
+      if (harness) harnessCounts.set(harness, (harnessCounts.get(harness) || 0) + 1);
       for (const x of hostsOf(c)) hostSet.add(x);
     }
 
@@ -786,7 +796,7 @@
     const k = classKey(c);
     if (f.status === 'governed' && !isHarnessKey(k)) return false;
     if (f.status !== 'all' && f.status !== 'governed' && k !== f.status) return false;
-    if (f.harness.size && !f.harness.has(k)) return false;
+    if (f.harness.size && !f.harness.has(commitHarness(c))) return false;
     if (f.host.size) {
       const hs = hostsOf(c);
       if (![...f.host].some((x) => hs.has(x))) return false;
@@ -803,25 +813,26 @@
   const sortedCommits = () => [...S.commits.values()].sort((a, b) => ts(b.committedAt) - ts(a.committedAt));
 
   // ── Commit cards ───────────────────────────────────────────────────────────
-  function badgeFor(c) {
+  function provenanceBadges(c) {
     const p = c.provenance || {};
     const k = classKey(c);
-    const kids = [glyph(HARNESS[k] ? HARNESS[k].glyph : 'hex')];
-    if (isHarnessKey(k)) {
-      kids.push(h('span', { class: 'h-name', text: p.harnessLabel || labelFor(k, p.harness) }));
+    const badges = [];
+    if (isHarnessKey(k) || (k === 'ungoverned_agent' && p.model)) {
+      const harness = commitHarness(c) || 'other';
+      const name = p.harnessLabel || labelFor(harness, p.harness);
+      const kids = [glyph(HARNESS[harness].glyph), h('span', { class: 'h-name', text: name })];
       const model = p.model || p.modelId;
       if (model) kids.push(h('span', { class: 'sep', text: '·' }), h('span', { class: 'model', text: model }));
       if (p.effort) kids.push(h('span', { class: 'sep', text: '·' }), h('span', { class: 'effort', text: p.effort }));
-    } else {
-      kids.push(h('span', { class: 'h-name', text: HARNESS[k].label }));
-      if (k === 'ungoverned_agent' && (p.harnessLabel || p.model)) {
-        kids.push(h('span', { class: 'sep', text: '·' }), h('span', { class: 'model', text: [p.harnessLabel, p.model].filter(Boolean).join(' ') }));
-      }
+      const tip = [name, p.modelId || p.model, p.effort && `effort ${p.effort}`, p.tier && `tier ${p.tier}`].filter(Boolean).join(' · ');
+      badges.push(h('span', { class: 'badge', dataset: { h: harness, tip } }, ...kids));
     }
-    const tip = isHarnessKey(k)
-      ? [p.harnessLabel || labelFor(k), p.modelId || p.model, p.effort && `effort ${p.effort}`, p.tier && `tier ${p.tier}`].filter(Boolean).join(' · ')
-      : ({ manual: 'Committed by the owner. No governor decision.', ungoverned_agent: 'Agent commit outside the governor. No governor decision.', not_recorded: 'No governor record for this commit.' })[k];
-    return h('span', { class: 'badge', dataset: { h: k, tip } }, ...kids);
+    if (!isHarnessKey(k)) {
+      const tip = { manual: 'Committed by the owner. No governor decision.', ungoverned_agent: 'Agent commit outside the governor. No governor decision.', not_recorded: 'No governor record for this commit.' }[k];
+      badges.push(h('span', { class: 'badge', dataset: { h: k, tip } },
+        glyph(HARNESS[k].glyph), h('span', { class: 'h-name', text: k === 'ungoverned_agent' && p.model ? 'Ungoverned' : HARNESS[k].label })));
+    }
+    return badges;
   }
 
   function whyFor(c) {
@@ -838,7 +849,7 @@
       quiet = true;
     } else if (k === 'ungoverned_agent') {
       head = 'No governor decision · ungoverned agent';
-      text = p.reasonText || 'An agent made this commit without going through the governor, so no model or harness choice was recorded.';
+      text = p.reasonText || 'Ungoverned agent launch — no governor decision recorded.';
       quiet = true;
     } else {
       head = S.tracking && ts(c.committedAt) < ts(S.tracking) ? 'Pre-tracking · not recorded' : 'Not recorded';
@@ -930,7 +941,7 @@
 
     const card = h('article', { class: 'ccard' },
       h('div', { class: 'c-top' },
-        badgeFor(c),
+        ...provenanceBadges(c),
         c.originHost ? h('span', { class: 'chip host', dataset: { tip: hostTip } }, icon('server', 12), h('span', { text: c.originHost }), p.autoOffloaded ? h('span', { class: 'off', text: '↗' }) : null) : null,
         h('button', {
           type: 'button', class: 'chip project', dataset: { tip: 'Focus this project' },
@@ -1010,10 +1021,12 @@
     const facts = [];
     const fact = (label, value, mono) => { if (has(value)) facts.push(h('dt', { text: label }), h('dd', { class: mono ? 'mono' : null }, value)); };
 
-    if (isHarnessKey(k)) {
-      fact('Harness', p.harnessLabel || labelFor(k, p.harness));
+    if (isHarnessKey(k) || k === 'ungoverned_agent') {
+      fact('Harness', p.harnessLabel || p.harness || (isHarnessKey(k) ? labelFor(k) : null));
       fact('Model', p.modelId && p.model && p.modelId !== p.model ? `${p.model} (${p.modelId})` : (p.modelId || p.model), true);
       fact('Effort', p.effort, true);
+    }
+    if (isHarnessKey(k)) {
       fact('Tier', p.tier, true);
       fact('Origin', p.origin);
       if (p.redirectFrom) fact('Redirect', h('span', null, h('span', { text: p.redirectFrom }), h('span', { class: 'arrow', text: '→' }), h('span', { text: p.model || p.modelId || '?' }), p.redirectReason ? h('span', { text: ` · ${p.redirectReason}` }) : null));

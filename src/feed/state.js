@@ -1,26 +1,71 @@
-import { stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { execFile } from 'node:child_process';
+import { realpath, stat } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import { promisify } from 'node:util';
 import { runtimePaths } from '../core/config.mjs';
+import { handleHashes } from '../core/fleet.mjs';
 import { readLocalHealth } from '../core/health.mjs';
 import { hostRef } from '../core/privacy.mjs';
 import { capacity } from '../core/status.mjs';
-import { loadProvenanceStore, resolveCommitProvenance } from '../provenance.js';
+import { indexOrcaProvenance, loadProvenanceLaunches, loadProvenanceStore, resolveCommitProvenance } from '../provenance.js';
 import { byRecency, getCommitDetails, isCheckpointSubject, scanRepo, watchFeed } from './git-scanner.js';
+import { createOrcaDbReader } from './orca-db.js';
 import { discoverProjects, githubProjectKey } from './projects.js';
-import { joinRemoteProvenance, loadLaunchBindings } from './remote-collector.js';
+import { collectorOrcaFacts, joinRemoteProvenance, loadLaunchBindings } from './remote-collector.js';
 
 const DAY = 86400e3;
+const exec = promisify(execFile);
 const emptyStore = () => ({ trackingStartedAt: null, commits: new Map() });
 export const commitKey = ({ projectKey, sha }) => projectKey + ':' + sha;
 const statuses = new Set(['governed', 'manual', 'ungoverned_agent']);
 const entryKey = ({ projectKey, commitSha }) => commitKey({ projectKey, sha: commitSha });
 
+async function projectSetups(env) {
+  try {
+    const { stdout } = await exec(env.ORCA_CLI_COMMAND || 'orca', [
+      'project', 'setups', '--environment', 'local', '--json'
+    ], { env, timeout: 5000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+    const reply = JSON.parse(stdout);
+    if (reply.ok !== false && Array.isArray(reply.result?.setups)) return reply.result.setups;
+  } catch {}
+  return [];
+}
+
+async function repositoryIdentities(repos, setups) {
+  const byId = new Map();
+  const entries = await Promise.all(setups.map(async (entry) => ({
+    ...entry, path: typeof entry?.path === 'string' ? await realpath(entry.path).catch(() => null) : null
+  })));
+  for (const repo of repos) {
+    const commonDir = repo.dirs.at(-1);
+    const mainPath = basename(commonDir) === '.git' ? dirname(commonDir) : null;
+    // Orca repository IDs are host-local. Resolve them against this host's verified Git inventory.
+    const ids = new Set([repo.key, repo.key.split(/[:/]/).at(-1), mainPath && basename(mainPath)].filter(Boolean));
+    for (const entry of entries) {
+      if (entry.path && (entry.path === repo.path || entry.path === mainPath) && typeof entry.repoId === 'string') {
+        ids.add(entry.repoId.replace(/^id:/, ''));
+      }
+    }
+    for (const id of new Set([...ids, ...[...ids].flatMap(handleHashes)])) {
+      const matches = byId.get(id) ?? [];
+      matches.push({ ...repo, mainPath });
+      byId.set(id, matches);
+    }
+  }
+  return byId;
+}
+
 export function createLocalFeed(config, { env, now, onUpdate, readHealth = readLocalHealth, readCapacity = capacity }) {
   const { dir } = runtimePaths({}, env);
+  const readOrcaFacts = createOrcaDbReader({ orcaDataDir: env.ORCA_DATA_DIR ?? env.ORCA_USER_DATA_PATH });
   let repos = [];
+  let reposById = new Map();
+  let lastOrcaFacts;
+  let orcaFacts;
   let scans = new Map();
   let pathsByCommit = new Map();
   let store = emptyStore();
+  let launchDecisions = [];
   let bindings = [];
   let snapshot;
   let serialized;
@@ -36,7 +81,10 @@ export function createLocalFeed(config, { env, now, onUpdate, readHealth = readL
   const watcher = watchFeed(() => { void refresh().catch(() => {}); }, config.feed.pollIntervalMs, dir);
   async function scan(forceDiscovery) {
     if (forceDiscovery || now() >= refreshAt) {
-      repos = await discoverProjects(config, { env });
+      const setups = await projectSetups(env);
+      repos = await discoverProjects(config, { env, setups });
+      reposById = await repositoryIdentities(repos, setups);
+      lastOrcaFacts = null;
       refreshAt = now() + 30000;
       watcher.update(repos.flatMap(({ dirs }) => dirs));
     }
@@ -78,7 +126,15 @@ export function createLocalFeed(config, { env, now, onUpdate, readHealth = readL
         store = loadProvenanceStore({ stateDir: dir, env });
         provenanceSig = signature;
       } catch {}
+      try {
+        launchDecisions = loadProvenanceLaunches({ stateDir: dir, env });
+      } catch {}
       bindings = await loadLaunchBindings(join(dir, 'launch-bindings.jsonl'));
+    }
+    const facts = await readOrcaFacts();
+    if (facts !== lastOrcaFacts || [...nextScans].some(([path, result]) => scans.get(path) !== result)) {
+      orcaFacts = await collectorOrcaFacts(facts, reposById);
+      lastOrcaFacts = facts;
     }
     const byBindingId = new Map(bindings.filter((b) => b.bindingId).map((b) => [b.bindingId, b]));
     const provenance = [];
@@ -120,7 +176,7 @@ export function createLocalFeed(config, { env, now, onUpdate, readHealth = readL
       trackingStartedAt: store.trackingStartedAt,
       projects: [...projects.values()],
       commits: ordered,
-      provenance
+      provenance, orcaFacts, launchDecisions
     };
     const json = JSON.stringify(data);
     const changed = json !== serialized;
@@ -181,9 +237,9 @@ function harnessMix(commits) {
   const mix = new Map();
   for (const { provenance } of commits) {
     const key = provenance.status === 'governed' ? provenance.harness || 'other' : provenance.status;
-    const label = provenance.harnessLabel ?? {
+    const label = {
       manual: 'Owner / Manual', ungoverned_agent: 'Ungoverned Agent', not_recorded: 'Not Recorded'
-    }[key] ?? key;
+    }[key] ?? provenance.harnessLabel ?? key;
     const entry = mix.get(key) ?? { key, label, count: 0 };
     entry.count++;
     mix.set(key, entry);
@@ -278,31 +334,45 @@ export function buildSnapshot(local, bridges, config, summarizer, now) {
       item.sources.add(source.label);
       const raw = records.get(key);
       const recordedProject = githubProjectKey(raw?.projectId);
-      if (raw && (!recordedProject || recordedProject === commit.projectKey)) {
-        const row = source.id === 'local' ? raw : joinRemoteProvenance(raw, local.bindings, source.id, labels);
-        if (statuses.has(row.provenanceStatus)) item.records.push({ row, source });
+      if (raw && statuses.has(raw.provenanceStatus) && (!recordedProject || recordedProject === commit.projectKey)) {
+        item.records.push({ row: raw, source });
       }
       merged.set(key, item);
     }
   }
   const grouped = new Map([...projects.keys()].map((key) => [key, []]));
+  const projectShas = new Map([...projects.keys()].map((key) => [key, []]));
+  for (const { commit } of merged.values()) projectShas.get(commit.projectKey).push(commit.sha);
+  const orcaFacts = indexOrcaProvenance(sources.map((s) => ({ summary: s.snapshot?.orcaFacts, host: s.id })),
+    sources.flatMap((s) => s.snapshot?.launchDecisions ?? []), now, projectShas);
   for (const { commit, sources: available, records } of merged.values()) {
-    const governed = records.filter(({ row }) => row.provenanceStatus === 'governed');
-    const candidates = governed.length ? governed : records;
+    const resolve = (row, source, facts = orcaFacts) => resolveCommitProvenance(commit, {
+      trackingStartedAt, commits: row ? new Map([[commit.sha, row]]) : new Map()
+    }, labels, {
+      orcaFacts: facts, sourceHost: source?.id,
+      bindingFallback: source && ((raw) => joinRemoteProvenance(raw, local.bindings, source.id, labels))
+    });
+    const exact = records.filter(({ row }) => row.provenanceStatus === 'governed');
+    const resolved = (exact.length ? exact : records).map(({ row, source }) => ({
+      row, source, provenance: resolve(row, source)
+    }));
+    const priority = ['orca_session_dispatch', 'orca_worktree_dispatch'];
+    const newMatch = exact.length ? null : priority.find((match) => resolved.some(({ provenance }) => provenance.matchSource === match));
+    const governed = resolved.filter(({ provenance }) => provenance.status === 'governed' &&
+      (!newMatch || provenance.matchSource === newMatch));
+    const candidates = governed.length ? governed : resolved;
     // Multiple hosts can report a mirrored commit. A conflicting decision is
     // ambiguous, so only resolve records that agree on the decision identity.
     const first = candidates[0];
-    const sameDecision = candidates.every(({ row }) => row === first.row ||
-      (row.provenanceStatus === first.row.provenanceStatus &&
-        (row.decisionId || row.bindingId) && (row.decisionId || row.bindingId) === (first.row.decisionId || first.row.bindingId)));
+    const sameDecision = candidates.every((candidate) => candidate === first ||
+      (candidate.provenance.status === first.provenance.status &&
+        (candidate.provenance.decisionId || candidate.row.bindingId) &&
+        (candidate.provenance.decisionId || candidate.row.bindingId) === (first.provenance.decisionId || first.row.bindingId)));
     const record = sameDecision ? first : null;
     const origins = new Set((record ? candidates : []).map(({ row, source }) => recordedOrigin(row, source, labels)).filter(Boolean));
     const project = projects.get(commit.projectKey);
     const sourceHosts = [...available];
-    const provenance = resolveCommitProvenance(commit, {
-      trackingStartedAt,
-      commits: record ? new Map([[commit.sha, record.row]]) : new Map()
-    }, labels);
+    const provenance = record?.provenance ?? resolve(null, null, records.length ? null : orcaFacts);
     grouped.get(commit.projectKey).push({
       ...commit, projectName: project.displayName ?? project.name,
       sourceHosts, provenance,

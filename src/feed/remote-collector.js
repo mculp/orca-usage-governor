@@ -4,9 +4,48 @@ import { open } from 'node:fs/promises';
 import { isAbsolute, win32 } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { formatDecisionReason, normalizeSessionId } from '../provenance.js';
-import { isCommitSha } from './git-scanner.js';
+import { isCommitSha, readGit } from './git-scanner.js';
 
 const digest = (value) => createHash('sha256').update(value).digest();
+
+export async function collectorOrcaFacts({ sessionModels, sessionDispatches, dispatchMeta }, reposById) {
+  const prefixes = new Map();
+  function disambiguate(repo, prefix) {
+    const key = repo.path + '\0' + prefix;
+    if (!prefixes.has(key)) {
+      prefixes.set(key, readGit(repo.path, ['rev-parse', '--disambiguate=' + prefix])
+        .then((result) => result.trim().split('\n')).catch(() => []));
+    }
+    return prefixes.get(key);
+  }
+  const worktrees = [];
+  for (const [id, fact] of dispatchMeta) {
+    const repos = reposById.get(fact.repoId) ?? [];
+    const keys = [...new Set(repos.map((repo) => repo.key))];
+    const repoKeys = keys.length === 1 ? keys : [];
+    const resolvedPrefixes = {};
+    for (const prefix of fact.reportedShas) {
+      if (!repoKeys.length) continue;
+      const objects = new Set((await Promise.all(repos.map((repo) => disambiguate(repo, prefix)))).flat().filter(Boolean));
+      if (objects.size === 1) resolvedPrefixes[prefix] = objects.values().next().value;
+    }
+    worktrees.push([id, {
+      sessionId: fact.sessionId, repoId: fact.repoId, repoKeys,
+      worktreePathHash: fact.worktreePath && digest(fact.worktreePath).toString('hex'),
+      isIsolatedWorktree: fact.isIsolatedWorktree && !repos.some((repo) => repo.mainPath === fact.worktreePath),
+      createdAt: fact.createdAt, completedAt: fact.completedAt, followUpOf: fact.followUpOf, retryOf: fact.retryOf,
+      reportedShas: fact.reportedShas, resolvedPrefixes
+    }]);
+  }
+  return {
+    sessionModels: Object.fromEntries([...sessionModels].map(([id, { harness, model, effort, createdAt }]) =>
+      [id, { harness, model, effort, createdAt }])),
+    sessionDispatches: Object.fromEntries([...sessionDispatches].map(([id, list]) => [id, list.map(
+      ({ dispatchId, followUpOf, retryOf, rootDispatchId, createdAt, completedAt }) =>
+        ({ dispatchId, followUpOf, retryOf, rootDispatchId, createdAt, completedAt }))])),
+    dispatchWorktrees: Object.fromEntries(worktrees)
+  };
+}
 
 export function collectorAuth(key) {
   const expected = digest(key);
@@ -153,7 +192,20 @@ export function validCollectorSnapshot(data) {
     Array.isArray(data.commits) && data.commits.every((c) => typeof c?.projectKey === 'string' && isCommitSha(c.sha) &&
       typeof c.committedAt === 'string' && Array.isArray(c.branches) && typeof c.subject === 'string') &&
     Array.isArray(data.provenance) && data.provenance.every((row) =>
-      typeof row?.projectKey === 'string' && isCommitSha(row.commitSha));
+      typeof row?.projectKey === 'string' && isCommitSha(row.commitSha)) &&
+    (data.launchDecisions === undefined || (Array.isArray(data.launchDecisions) &&
+      data.launchDecisions.every((row) => typeof row?.dispatchId === 'string'))) &&
+    (data.orcaFacts === undefined || validOrcaFacts(data.orcaFacts));
+}
+
+const object = (value) => value && typeof value === 'object' && !Array.isArray(value);
+function validOrcaFacts(facts) {
+  return object(facts) && object(facts.sessionModels) && Object.values(facts.sessionModels).every(object) &&
+    object(facts.sessionDispatches) && Object.values(facts.sessionDispatches).every((list) =>
+      Array.isArray(list) && list.every((row) => typeof row?.dispatchId === 'string')) &&
+    object(facts.dispatchWorktrees) && Object.values(facts.dispatchWorktrees).every((row) =>
+      object(row) && Array.isArray(row.repoKeys) && row.repoKeys.every((key) => typeof key === 'string') &&
+      Array.isArray(row.reportedShas) && row.reportedShas.every((sha) => typeof sha === 'string' && /^[0-9a-f]{7,40}$/.test(sha)));
 }
 
 export function connectCollector(remote, onUpdate, { fetcher = fetch } = {}) {
