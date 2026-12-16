@@ -464,7 +464,7 @@ function sessionLaunch(sessionId, committed, facts) {
   return uniqueMatch(matches);
 }
 
-function historicalLaunch(commit, sha, committed, facts) {
+function historicalLaunch(commit, sha, committed, facts, verifiedConstituent) {
   if (typeof sha !== 'string' || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(sha)) return null;
   const matches = new Map();
   for (let length = 7; length <= Math.min(40, sha.length); length++) {
@@ -478,18 +478,24 @@ function historicalLaunch(commit, sha, committed, facts) {
       if (!(keys.size === 1 && keys.has(commit.projectKey)) && !(repoId && repoId === commit.repoId)) continue;
       const lower = time(createdAt) - 10 * 60_000;
       const upper = (completedAt == null ? facts.now : time(completedAt)) + 15 * 60_000;
-      if (committed >= lower && committed <= upper) matches.set(dispatchId, launchFor(facts.decisions, dispatchId, true));
+      // A pruned constituent can still have an exact, repository-scoped worker report.
+      const exactWithoutDate = verifiedConstituent && !Number.isFinite(committed) && prefix === sha;
+      if (exactWithoutDate || (committed >= lower && committed <= upper)) {
+        matches.set(dispatchId, launchFor(facts.decisions, dispatchId, true));
+      }
     }
   }
   return uniqueMatch(matches);
 }
 
-function resolveOrcaDecision(commit, row, facts, sourceHost) {
+function resolveOrcaDecision(commit, row, facts, sourceHost, verifiedConstituent) {
   const committed = time(row?.committedAt ?? commit.committedAt);
   if (!row) {
-    const decision = historicalLaunch(commit, commit.sha ?? commit.commitSha, committed, facts);
+    const decision = historicalLaunch(commit, commit.sha ?? commit.commitSha, committed, facts, verifiedConstituent);
     return decision && { decision, matchSource: 'historical_worker_report' };
   }
+  const dispatchDecision = verifiedConstituent && row.observedDispatchId && launchFor(facts.decisions, row.observedDispatchId);
+  if (dispatchDecision) return { decision: dispatchDecision, matchSource: 'dispatch_id' };
   const sessionId = normalizeSessionId(row.observedSessionId);
   const sessionDecision = sessionId && sessionLaunch(sessionId, committed, facts);
   if (sessionDecision) return { decision: sessionDecision, matchSource: 'orca_session_dispatch' };
@@ -541,11 +547,11 @@ function overrideAttribution(row, facts) {
   return { callerActor, overrideReason };
 }
 
-export function resolveCommitProvenance(commit, store, hostLabels = {}, { orcaFacts, sourceHost, bindingFallback } = {}) {
+export function resolveCommitProvenance(commit, store, hostLabels = {}, { orcaFacts, sourceHost, bindingFallback, verifiedConstituent } = {}) {
   let row = store.commits.get(commit.sha ?? commit.commitSha);
   const labels = { ...hostLabels, ...Object.fromEntries(Object.entries(hostLabels).map(([id, name]) => [hostRef(id), name])) };
   if (row?.provenanceStatus !== 'governed' && orcaFacts) {
-    const match = resolveOrcaDecision(commit, row, orcaFacts, sourceHost);
+    const match = resolveOrcaDecision(commit, row, orcaFacts, sourceHost, verifiedConstituent);
     if (match) {
       row = { ...match.decision,
         placementHost: match.decision.host, provenanceStatus: 'governed', matchSource: match.matchSource };
@@ -609,5 +615,53 @@ export function resolveCommitProvenance(commit, store, hostLabels = {}, { orcaFa
     harnessLabel: label(harnessLabels, chosen.harness) ?? chosen.harness,
     reasonText: row?.overrideUsed || row?.reasonText == null ? reason.reasonText : withHostLabel(row.reasonText),
     reasonFactors: row?.overrideUsed || row?.reasonFactors == null ? reason.reasonFactors : row.reasonFactors.map(withHostLabel)
+  };
+}
+
+const contributorIdentity = ['status', 'harness', 'model', 'effort', 'overrideUsed', 'callerActor', 'overrideReason', 'reasonText'];
+const contributorFields = [...contributorIdentity, 'harnessLabel', 'modelId', 'decisionId', 'dispatchId',
+  'autoOffloaded', 'placementHost', 'jevTier', 'jevConfidence'];
+const contributorOrder = ['governed', 'ungoverned_agent', 'manual'];
+const compareText = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+
+export function rollupMergeProvenance(original, prNumber, constituentShas, resolve) {
+  if (original.status !== 'not_recorded') return original;
+  const groups = new Map();
+  let attributedCount = 0;
+  const shas = [...new Set(constituentShas)].sort();
+  for (const sha of shas) {
+    const provenance = resolve(sha);
+    if (!contributorOrder.includes(provenance.status)) continue;
+    attributedCount++;
+    const key = JSON.stringify(contributorIdentity.map((field) => provenance[field] ?? null));
+    if (!groups.has(key)) groups.set(key, { key, provenance, shas: [] });
+    groups.get(key).shas.push(sha);
+  }
+  if (!attributedCount) return original;
+
+  const ordered = [...groups.values()].sort((a, b) =>
+    contributorOrder.indexOf(a.provenance.status) - contributorOrder.indexOf(b.provenance.status) ||
+    b.shas.length - a.shas.length ||
+    compareText(a.provenance.harnessLabel ?? '', b.provenance.harnessLabel ?? '') ||
+    compareText(a.provenance.model ?? '', b.provenance.model ?? '') || compareText(a.key, b.key));
+  const contributors = ordered.map(({ provenance, shas }) => ({ ...pick(provenance, contributorFields), commitCount: shas.length, shas }));
+  const commitCount = shas.length;
+  const unrecordedCount = commitCount - attributedCount;
+  const countLabel = (count) => `${count} ${count === 1 ? 'commit' : 'commits'}`;
+  const prefix = `${prNumber ? `Merged PR #${prNumber}` : 'Merge commit'} (${unrecordedCount
+    ? `${attributedCount} of ${commitCount} commits recorded` : countLabel(commitCount)})`;
+  const reason = contributors.length === 1 ? contributors[0].reasonText : contributors.map((c) => {
+    const modelLabel = c.model ?? c.modelId ?? c.harnessLabel ?? (c.status === 'manual' ? 'Owner / Manual' : 'Ungoverned Agent');
+    return `${modelLabel} (${countLabel(c.commitCount)}) — ${c.reasonText}`;
+  }).join('; ');
+  const models = new Set(contributors.filter((c) => c.model || c.modelId)
+    .map((c) => JSON.stringify([c.harness, c.model ?? c.modelId, c.effort])));
+  return {
+    ...ordered[0].provenance,
+    matchSource: prNumber ? 'pr_merge_rollup' : 'git_merge_rollup',
+    mergedPr: { number: prNumber || null, kind: prNumber ? 'github_pr' : 'git_merge',
+      commitCount, attributedCount, unrecordedCount, multiModel: models.size > 1 },
+    contributors,
+    reasonText: `${prefix}: ${reason}`
   };
 }

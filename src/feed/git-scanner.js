@@ -3,6 +3,7 @@ import { watch } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { classifyCommitArea } from './summarizer.js';
+import { parsePrNumber } from './pr-merges.js';
 
 const exec = promisify(execFile);
 const diffFlags = ['--no-ext-diff', '--no-textconv'];
@@ -37,9 +38,11 @@ function parseLog(raw) {
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     if (isCommitSha(token)) {
-      const [shortSha, subject, body, authorName, committedAt, parents] = tokens.slice(i + 1, i + 7);
+      const [shortSha, subject, body, authorName, committedAt, parentShas] = tokens.slice(i + 1, i + 7);
       i += 6;
-      current = { sha: token, shortSha, subject, body: body.trimEnd(), authorName, committedAt, isMerge: parents.includes(' '),
+      const parents = parentShas.split(' ').filter(isCommitSha);
+      current = { sha: token, shortSha, subject, body: body.trimEnd(), authorName, committedAt, parents,
+        isMerge: parents.length >= 2, prNumber: parsePrNumber(subject),
         files: [], diffstat: { files: 0, insertions: 0, deletions: 0 } };
       commits.push(current);
     } else {
@@ -69,7 +72,7 @@ export async function scanRepo(path, limit, previous) {
   ]);
   const publicRefs = refs.trimEnd().split('\n').filter((line) => !line.startsWith(checkpointRefs));
   const signature = limit + '\0' + publicRefs.join('\n') + '\0' + worktrees;
-  if (signature === previous?.signature) return previous;
+  if (signature === previous?.signature && previous.commits.every((c) => !c.isMerge || c.mergeConstituentShas)) return previous;
   const branches = publicRefs.map((line) => line.split('\t'))
     .filter(([ref]) => branchRefs.some((prefix) => ref.startsWith(prefix + '/')));
   const originDefault = branches.find(([ref]) => ref === 'refs/remotes/origin/HEAD')?.[2];
@@ -92,6 +95,7 @@ export async function scanRepo(path, limit, previous) {
   }
   // Resolve branch membership for each visible commit, including ancestors.
   // Batches bound subprocess concurrency even in repositories with many refs.
+  const previousCommits = new Map(previous?.commits.map((commit) => [commit.sha, commit]));
   for (let i = 0; i < commits.length; i += 8) {
     await Promise.all(commits.slice(i, i + 8).map(async (commit) => {
       const contains = await readGit(path, [
@@ -102,6 +106,24 @@ export async function scanRepo(path, limit, previous) {
       commit.isMain = Boolean(defaultRef && names.some((ref) =>
         ref === 'refs/heads/' + defaultBranch || ref === 'refs/remotes/origin/' + defaultBranch));
       commit.branches = [...new Set(names.map(branchName))];
+      if (commit.isMerge) {
+        const cached = previousCommits.get(commit.sha)?.mergeConstituentShas;
+        if (cached) {
+          commit.mergeConstituentShas = cached;
+        } else {
+          const [first, ...sides] = commit.parents;
+          try {
+            const ranges = [];
+            for (const side of sides) {
+              ranges.push(await readGit(path, ['rev-list', '--max-count=200', `${first}..${side}`, '--']));
+            }
+            commit.mergeConstituentShas = [...new Set(ranges.flatMap((range) => range.split('\n')))]
+              .filter((sha) => isCommitSha(sha) && sha !== commit.sha);
+          } catch {
+            // A shallow or incomplete repository may lack a parent object.
+          }
+        }
+      }
     }));
   }
   return { signature, defaultBranch, commits };

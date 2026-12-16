@@ -257,6 +257,163 @@ test('main serves the dashboard and streams Git and provenance updates with boun
   assert.equal((await fetch(feed.url + '/api/refresh', { method: 'POST' })).status, 200);
 });
 
+test('two-parent Git merges roll up single and multiple models while direct records take precedence', async (t) => {
+  const { root, repo } = await fixture(t);
+  const env = envAt(root, 'local-merge');
+  await commit(repo, 'Base change');
+  git(repo, 'switch', '-c', 'topic');
+  const a = await commit(repo, 'First change', 'first.txt');
+  const b = await commit(repo, 'Second change', 'second.txt');
+  const c = await commit(repo, 'Third change', 'third.txt');
+  recordLaunchBinding({ dispatchId: 'worker-a', harness: 'codex', model: 'model-a', reasonText: 'Primary model reason.' }, { env });
+  recordLaunchBinding({ dispatchId: 'worker-b', harness: 'claude', model: 'model-b', overrideUsed: true,
+    callerActor: 'owner', overrideReason: 'Compare output', targetHost: 'paired', autoOffloaded: true }, { env });
+  for (const [commitSha, dispatchId] of [[a, 'worker-a'], [b, 'worker-a'], [c, 'worker-b']]) {
+    recordCommitProvenance({ commitSha, env: { ORCA_DISPATCH_ID: dispatchId } }, { env });
+  }
+  git(repo, 'switch', 'main');
+  const mainParent = await commit(repo, 'Main-only change', 'main.txt');
+  git(repo, 'merge', '--no-ff', 'topic', '-m', 'Merge pull request #507 from example/topic');
+  const multi = git(repo, 'rev-parse', 'HEAD');
+  git(repo, 'switch', '-c', 'another-topic');
+  const only = await commit(repo, 'One more change', 'last.txt');
+  recordCommitProvenance({ commitSha: only, env: { ORCA_DISPATCH_ID: 'worker-a' } }, { env });
+  git(repo, 'switch', 'main');
+  git(repo, 'merge', '--no-ff', 'another-topic', '-m', 'Merge another topic');
+  const single = git(repo, 'rev-parse', 'HEAD');
+  const feed = await start(t, { feed: { extraRepos: [{ path: repo }] } }, env, { execGh: () => assert.fail('Local merges use Git') });
+  const snapshot = () => fetch(feed.url + '/api/snapshot').then((res) => res.json());
+  const data = await snapshot();
+  const multiRow = data.commits.find(({ sha }) => sha === multi);
+  assert.deepEqual(multiRow.parents, [mainParent, c]);
+  assert.deepEqual(new Set(multiRow.mergeConstituentShas), new Set([a, b, c]));
+  assert.equal(multiRow.provenance.status, 'governed');
+  assert.equal(multiRow.provenance.matchSource, 'pr_merge_rollup');
+  assert.equal(multiRow.provenance.model, 'model-a');
+  assert.deepEqual(multiRow.provenance.mergedPr, { number: 507, kind: 'github_pr', commitCount: 3,
+    attributedCount: 3, unrecordedCount: 0, multiModel: true });
+  assert.deepEqual(multiRow.provenance.contributors.map(({ model, shas }) => [model, shas]), [['model-a', [a, b].sort()], ['model-b', [c]]]);
+  assert.match(multiRow.provenance.reasonText, /^Merged PR #507 \(3 commits\): model-a \(2 commits\) — Primary model reason\.; model-b \(1 commit\) — Override by owner.*Compare output/);
+  const p = data.commits.find(({ sha }) => sha === single).provenance;
+  assert.equal(p.matchSource, 'git_merge_rollup');
+  assert.equal(p.mergedPr.multiModel, false);
+  assert.equal(p.reasonText, 'Merge commit (1 commit): Primary model reason.');
+  assert.equal(data.stats.governedCount, 6);
+  assert.equal(data.stats.overrideCount, 2);
+  assert.equal(data.stats.offloadedCount, 2);
+  recordCommitProvenance({ commitSha: multi, env: {} }, { env });
+  await fetch(feed.url + '/api/refresh', { method: 'POST' });
+  const direct = (await snapshot()).commits.find(({ sha }) => sha === multi).provenance;
+  assert.equal(direct.status, 'manual');
+  assert.equal(direct.contributors, undefined);
+});
+
+test('squash verification runs outside snapshot requests and publishes attributed commits over SSE', { timeout: 8000 }, async (t) => {
+  const { root, repo } = await fixture(t);
+  const env = envAt(root, 'squash');
+  const attributed = await commit(repo, 'Recorded change');
+  recordLaunchBinding({ dispatchId: 'worker', harness: 'codex', model: 'verified-model' }, { env });
+  recordCommitProvenance({ commitSha: attributed, env: { ORCA_DISPATCH_ID: 'worker' } }, { env });
+  const verified = await commit(repo, 'Verified squash (#501)', 'verified.txt');
+  const mismatch = await commit(repo, 'Unverified squash (#502)', 'mismatch.txt');
+  const missing = await commit(repo, 'No recorded work (#503)', 'missing.txt');
+  let release;
+  let markStarted;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  t.after(() => release());
+  const result = (oid, commits) => ({ stdout: JSON.stringify({ mergeCommit: { oid }, commits: commits.map((oid) => ({ oid })) }) });
+  const feed = await start(t, { feed: { extraRepos: [{ path: repo }] } }, env, { execGh: async ([, , number]) => {
+    markStarted();
+    await gate;
+    if (number === '501') return result(verified.toUpperCase(), [attributed, 'b'.repeat(40)]);
+    if (number === '502') return result(verified, [attributed]);
+    assert.equal(number, '503');
+    return result(missing, ['c'.repeat(40)]);
+  } });
+  await started;
+  const get = () => fetch(feed.url + '/api/snapshot', { signal: AbortSignal.timeout(2000) }).then((res) => res.json());
+  const before = await get();
+  assert.equal(before.commits.find(({ sha }) => sha === verified).provenance.status, 'not_recorded');
+  const events = await eventsAt(feed.url + '/api/events');
+  t.after(events.close);
+  release();
+  const { data: update } = await events.next(({ type, data }) => type === 'commit_updated' && data.commit.sha === verified);
+  assert.equal(update.commit.provenance.model, 'verified-model');
+  assert.match(update.commit.provenance.reasonText, /^Merged PR #501 \(1 of 2 commits recorded\)/);
+  assert.equal(update.stats.governedCount, 2);
+  assert.equal(update.stats.notRecordedCount, 2);
+  await feed.awaitPendingPrLookups();
+  const after = await get();
+  for (const rejected of [mismatch, missing]) {
+    assert.deepEqual(after.commits.find(({ sha }) => sha === rejected).provenance,
+      before.commits.find(({ sha }) => sha === rejected).provenance);
+  }
+  assert.equal(after.commits.find(({ sha }) => sha === verified).provenance.mergedPr.unrecordedCount, 1);
+  const cached = await start(t, { feed: { extraRepos: [{ path: repo }] } }, env, { execGh: () => assert.fail('Expected on-disk cache') });
+  const restarted = await fetch(cached.url + '/api/snapshot').then((res) => res.json());
+  assert.equal(restarted.commits.find(({ sha }) => sha === verified).provenance.model, 'verified-model');
+});
+
+test('primary resolves pruned squash constituents from paired ledger and Orca facts', async (t) => {
+  const { root, repo } = await fixture(t);
+  const date = '2026-01-03T05:05:00Z';
+  await commit(repo, 'Base change', 'base.txt', date);
+  git(repo, 'switch', '-c', 'pruned');
+  const pruned = await commit(repo, 'Work from the paired session', 'pruned.txt', date);
+  const reported = await commit(repo, 'Work identified by an exact paired report', 'reported.txt', date);
+  git(repo, 'switch', 'main');
+  git(repo, 'branch', '-D', 'pruned');
+  const merge = await commit(repo, 'Squashed contribution (#512)', 'merge.txt');
+  const remoteEnv = envAt(root, 'paired-ledger');
+  const primaryEnv = envAt(root, 'primary-ledger');
+  await mkdir(remoteEnv.ORCA_DATA_DIR);
+  const sqlite = (file, sql) => execFileSync('sqlite3', [join(remoteEnv.ORCA_DATA_DIR, file), sql]);
+  sqlite('orchestration.db', `
+    CREATE TABLE dispatch_contexts (id TEXT, assignee_orca_session_id TEXT, assignee_handle TEXT,
+      follow_up_of_dispatch_id TEXT, retry_of_dispatch_id TEXT, created_at TEXT, completed_at TEXT, status TEXT);
+    CREATE TABLE worker_dispatches (dispatch_id TEXT PRIMARY KEY, worktree_id TEXT, effects TEXT, created_at TEXT, updated_at TEXT);
+    CREATE TABLE messages (type TEXT, payload TEXT, subject TEXT, body TEXT, created_at TEXT);
+    INSERT INTO dispatch_contexts VALUES
+      ('offloaded-session','pruned-session',NULL,NULL,NULL,'2026-01-03T05:00:00Z','2026-01-03T05:10:00Z','completed'),
+      ('reported-worker',NULL,NULL,NULL,NULL,'2026-01-03T05:00:00Z','2026-01-03T05:10:00Z','completed');
+    INSERT INTO worker_dispatches VALUES
+      ('reported-worker','sample-repo::${repo.replaceAll("'", "''")}','[]','2026-01-03T05:00:00Z','2026-01-03T05:10:00Z');
+    INSERT INTO messages VALUES
+      ('worker_done','{"dispatchId":"reported-worker"}','Committed ${reported}','fixture report body','2026-01-03T05:10:00Z');`);
+  const row = recordCommitProvenance({ commitSha: pruned, worktreePath: repo, committedAt: date,
+    env: { ORCA_AGENT_SESSION_ID: 'pruned-session' } }, { env: remoteEnv });
+  assert.equal(row.provenanceStatus, 'ungoverned_agent');
+  await mkdir(primaryEnv.ORCA_GOVERNOR_STATE_DIR);
+  const decisions = [
+    { action: 'launched', dispatchId: 'offloaded-session', decisionId: 'session-decision', host: 'paired', autoOffloaded: true,
+      selected: { id: 'codex/offloaded-model', effort: 'high' } },
+    { action: 'launched', dispatchId: 'reported-worker', decisionId: 'report-decision', host: 'paired',
+      selected: { id: 'claude/reported-model' } }
+  ];
+  await writeFile(join(primaryEnv.ORCA_GOVERNOR_STATE_DIR, 'decisions.jsonl'), decisions.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+  const key = 'fixture-collector-key';
+  const extraRepos = [{ path: repo }];
+  const collector = await start(t, { feed: { collectorKey: key, extraRepos } }, remoteEnv, { collector: true });
+  const raw = await fetch(collector.url + '/api/collector/snapshot', { headers: { Authorization: 'Bearer ' + key } })
+    .then((res) => res.json());
+  assert(!raw.commits.some(({ sha }) => sha === pruned || sha === reported));
+  assert(!raw.provenance.some(({ commitSha }) => commitSha === pruned));
+  assert.deepEqual(raw.constituentLookup.map(({ commitSha }) => commitSha), [pruned]);
+  assert(!JSON.stringify(raw.constituentLookup).includes(repo));
+  const primary = await start(t, { feed: { extraRepos, remoteCollectors: [{ host: 'paired', url: collector.url, key }] } }, primaryEnv, {
+    execGh: async () => ({ stdout: JSON.stringify({ mergeCommit: { oid: merge }, commits: [{ oid: pruned }, { oid: reported }] }) })
+  });
+  const snapshot = await until(() => fetch(primary.url + '/api/snapshot').then((res) => res.json()),
+    ({ commits }) => commits.some(({ sha, provenance }) => sha === merge && provenance.mergedPr?.attributedCount === 2));
+  const provenance = snapshot.commits.find(({ sha }) => sha === merge).provenance;
+  assert.equal(provenance.matchSource, 'pr_merge_rollup');
+  assert.deepEqual(provenance.contributors.map(({ model, decisionId, shas }) => [model, decisionId, shas]),
+    [['reported-model', 'report-decision', [reported]], ['offloaded-model', 'session-decision', [pruned]]]);
+  assert.equal(snapshot.stats.governedCount, 1);
+  assert.equal(snapshot.stats.offloadedCount, 1);
+});
+
 test('Codex refresh leaves snapshots available and publishes the completed summary through SSE', async (t) => {
   const { root, repo } = await fixture(t);
   await commit(repo, 'Add a downloadable activity report');

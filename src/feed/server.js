@@ -6,7 +6,7 @@ import { resolveCommitProvenance } from '../provenance.js';
 import { isCommitSha } from './git-scanner.js';
 import { collectorAuth, connectCollector, createEventStream } from './remote-collector.js';
 import { createSummarizer } from './summarizer.js';
-import { buildSnapshot, commitKey, createLocalFeed } from './state.js';
+import { buildSnapshot, commitKey, createLocalFeed, createPrMergeQueue } from './state.js';
 
 const assets = new Map([
   ['/', ['index.html', 'text/html']],
@@ -48,7 +48,7 @@ function detailRoute(path, root) {
 }
 
 export async function startFeedServer(config = {}, {
-  collector = false, env = process.env, now = Date.now, port, fetcher = fetch, readHealth, readCapacity
+  collector = false, env = process.env, now = Date.now, port, fetcher = fetch, readHealth, readCapacity, execGh
 } = {}) {
   config = normalizeConfig({ ...config, feed: config.feed ?? {} });
   const { feed } = config;
@@ -62,18 +62,20 @@ export async function startFeedServer(config = {}, {
   let indexed = new Map();
   let closed = false;
   let ready;
+  const stateDir = runtimePaths({}, env).dir;
+  const prMerges = collector ? null : createPrMergeQueue({ stateDir, env, now, execGh, onUpdate: () => publish(false) });
   const summarizer = !collector && createSummarizer(feed.summarizer, {
-    stateDir: runtimePaths({}, env).dir, env, fetcher, now, onUpdate: publish
+    stateDir, env, fetcher, now, onUpdate: publish
   });
   const local = createLocalFeed(config, {
-    env, now, readHealth, readCapacity,
+    env, now, collector, readHealth, readCapacity,
     onUpdate(changed) {
       if (collector && !changed) return;
       publish();
     }
   });
 
-  function publish() {
+  function publish(enqueueLookups = true) {
     if (closed || !local.snapshot) return;
     if (collector) {
       snapshot = local.snapshot;
@@ -83,7 +85,7 @@ export async function startFeedServer(config = {}, {
     }
     const previous = snapshot;
     const time = now();
-    snapshot = buildSnapshot(local, bridges, config, summarizer, time);
+    snapshot = buildSnapshot(local, bridges, config, summarizer, time, prMerges, enqueueLookups);
     const revision = Math.max(time, (previous?.revision ?? 0) + 1);
     snapshot.revision = revision;
     const priorIndex = indexed;
@@ -92,8 +94,10 @@ export async function startFeedServer(config = {}, {
     const oldProjects = new Map(previous.projects.map((project) => [project.key, project]));
     const projects = new Map(snapshot.projects.map((project) => [project.key, project]));
     for (const [key, commit] of indexed) {
-      if (!same(priorIndex.get(key), commit)) {
-        events.publish('commit', { commit, project: projects.get(commit.projectKey), stats: snapshot.stats, revision });
+      const prior = priorIndex.get(key);
+      if (!same(prior, commit)) {
+        const event = prior && (prior.provenance.mergedPr || commit.provenance.mergedPr) ? 'commit_updated' : 'commit';
+        events.publish(event, { commit, project: projects.get(commit.projectKey), stats: snapshot.stats, revision });
       }
     }
     for (const [key, project] of projects) {
@@ -199,6 +203,7 @@ export async function startFeedServer(config = {}, {
     closed = true;
     events.close();
     local.close();
+    prMerges?.close();
     summarizer?.close?.();
     for (const bridge of bridges) bridge.close();
   }
@@ -221,6 +226,7 @@ export async function startFeedServer(config = {}, {
   return {
     server,
     address: server.address(),
+    awaitPendingPrLookups: () => prMerges?.awaitPendingPrLookups() ?? Promise.resolve(),
     async close() {
       stop();
       await new Promise((resolve) => server.close(resolve));

@@ -666,6 +666,12 @@ kbd {
 .why-head svg { width: 13px; height: 13px; color: var(--h); }
 .why-text { margin: 7px 0 0; font-size: 13.5px; line-height: 1.55; color: var(--ink); overflow-wrap: anywhere; text-wrap: pretty; }
 .why.is-quiet .why-text { color: var(--ink-2); }
+.merge-pill { color: var(--ink-2); font-family: var(--font-mono); }
+.contributors, .constituent-shas { list-style: none; padding: 0; margin: 9px 0 0; }
+.contributors { display: grid; gap: 9px; }
+.contributors > li { padding: 9px 10px; border-inline-start: 2px solid color-mix(in srgb, var(--h) 38%, transparent); }
+.contributor-head, .constituent-shas { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.contributor-count { color: var(--ink-2); font: 11px var(--font-mono); }
 .why[data-kind="not_recorded"] { border-style: dashed; background: transparent; box-shadow: none; }
 .why-chips { margin-top: 9px; display: flex; flex-wrap: wrap; gap: 5px; }
 .why-chips:empty { display: none; }

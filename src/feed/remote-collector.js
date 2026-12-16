@@ -113,6 +113,26 @@ export function joinRemoteProvenance(row, bindings, remoteHost, hostLabels = {})
   };
 }
 
+export const constituentLookupLimit = 2000;
+const constituentFields = [
+  'commitSha', 'projectId', 'committedAt', 'host', 'bindingId', 'placementHost', 'provenanceStatus', 'matchSource',
+  'observedDispatchId', 'observedSessionId', 'observedWorktreePathHash', 'harness', 'model', 'modelId', 'effort',
+  'decisionId', 'dispatchId', 'reasonCode', 'reasonText', 'reasonFactors', 'overrideUsed', 'overrideRequested',
+  'callerActor', 'overrideReason', 'autoOffloaded', 'tier', 'origin', 'jevCalled', 'jevModel', 'jevTier', 'jevConfidence',
+  'jevLatencyMs', 'jevCostUsd', 'downgradeReason', 'fallbackReason', 'redirectFrom', 'redirectReason'
+];
+
+export function collectorConstituentLookup(commits, activeShas) {
+  const lookup = [];
+  for (const [sha, row] of [...commits].reverse()) {
+    if (activeShas.has(sha) || !isCommitSha(sha)) continue;
+    // Keep the existing ledger evidence, without raw worktree paths or prompt fields.
+    lookup.push(Object.fromEntries(constituentFields.filter((field) => Object.hasOwn(row, field)).map((field) => [field, row[field]])));
+    if (lookup.length >= constituentLookupLimit) break;
+  }
+  return lookup;
+}
+
 export function createEventStream() {
   const clients = new Set();
 
@@ -190,9 +210,13 @@ export function validCollectorSnapshot(data) {
   return Number.isSafeInteger(data?.revision) && typeof data?.host === 'object' && data.host !== null &&
     Array.isArray(data.projects) && data.projects.every((p) => typeof p?.key === 'string' && typeof p.name === 'string') &&
     Array.isArray(data.commits) && data.commits.every((c) => typeof c?.projectKey === 'string' && isCommitSha(c.sha) &&
-      typeof c.committedAt === 'string' && Array.isArray(c.branches) && typeof c.subject === 'string') &&
+      typeof c.committedAt === 'string' && Array.isArray(c.branches) && typeof c.subject === 'string' &&
+      (c.parents === undefined || (Array.isArray(c.parents) && c.parents.every(isCommitSha))) &&
+      (c.mergeConstituentShas === undefined || (Array.isArray(c.mergeConstituentShas) && c.mergeConstituentShas.every(isCommitSha)))) &&
     Array.isArray(data.provenance) && data.provenance.every((row) =>
       typeof row?.projectKey === 'string' && isCommitSha(row.commitSha)) &&
+    (data.constituentLookup === undefined || (Array.isArray(data.constituentLookup) &&
+      data.constituentLookup.length <= constituentLookupLimit && data.constituentLookup.every((row) => isCommitSha(row?.commitSha)))) &&
     (data.launchDecisions === undefined || (Array.isArray(data.launchDecisions) &&
       data.launchDecisions.every((row) => typeof row?.dispatchId === 'string'))) &&
     (data.orcaFacts === undefined || validOrcaFacts(data.orcaFacts));

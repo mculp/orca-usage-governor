@@ -216,13 +216,13 @@
     return 'not_recorded';
   }
   const isHarnessKey = (k) => !STATUSES.includes(k);
-  function commitHarness(c) {
-    const p = c.provenance || {};
+  function provenanceHarness(p) {
     if (p.status === 'governed' || (p.status === 'ungoverned_agent' && p.harness)) {
       return normHarness(p.harness || p.harnessLabel || p.model);
     }
     return null;
   }
+  const provenancesOf = (c) => c.provenance?.contributors ?? [c.provenance || {}];
   const labelFor = (k, fallback) => (k === 'other' && fallback) ? fallback : (HARNESS[k] ? HARNESS[k].label : (fallback || k));
   const projectName = (p) => (p && (p.displayName || p.name || p.key)) || 'Unknown project';
   const hostsOf = (c) => {
@@ -237,7 +237,7 @@
     const now = Date.now();
     const st = {
       totalCommitsLoaded: list.length, commits24h: 0, commits7d: 0, activeProjects24h: 0,
-      governedCount: 0, manualCount: 0, ungovernedAgentCount: 0, notRecordedCount: 0, offloadedCount: 0,
+      governedCount: 0, manualCount: 0, ungovernedAgentCount: 0, notRecordedCount: 0, offloadedCount: 0, overrideCount: 0,
       harnessBreakdown: [],
     };
     const active = new Set();
@@ -251,7 +251,9 @@
       else if (k === 'ungoverned_agent') st.ungovernedAgentCount++;
       else if (k === 'not_recorded') st.notRecordedCount++;
       else st.governedCount++;
-      if (c.provenance?.status === 'governed' && c.provenance.autoOffloaded) st.offloadedCount++;
+      const governed = provenancesOf(c).filter((p) => p.status === 'governed');
+      if (governed.some((p) => p.autoOffloaded)) st.offloadedCount++;
+      if (governed.some((p) => p.overrideUsed)) st.overrideCount++;
       mix.set(k, (mix.get(k) || 0) + 1);
     }
     st.activeProjects24h = active.size;
@@ -753,8 +755,9 @@
       const k = classKey(c);
       if (isHarnessKey(k)) counts.governed++;
       else counts[k]++;
-      const harness = commitHarness(c);
-      if (harness) harnessCounts.set(harness, (harnessCounts.get(harness) || 0) + 1);
+      for (const harness of new Set(provenancesOf(c).map(provenanceHarness).filter(Boolean))) {
+        harnessCounts.set(harness, (harnessCounts.get(harness) || 0) + 1);
+      }
       for (const x of hostsOf(c)) hostSet.add(x);
     }
 
@@ -801,15 +804,16 @@
     const k = classKey(c);
     if (f.status === 'governed' && !isHarnessKey(k)) return false;
     if (f.status !== 'all' && f.status !== 'governed' && k !== f.status) return false;
-    if (f.harness.size && !f.harness.has(commitHarness(c))) return false;
+    if (f.harness.size && !provenancesOf(c).some((p) => f.harness.has(provenanceHarness(p)))) return false;
     if (f.host.size) {
       const hs = hostsOf(c);
       if (![...f.host].some((x) => hs.has(x))) return false;
     }
     if (f.q) {
-      const p = c.provenance || {};
+      const provenanceTerms = provenancesOf(c).flatMap((p) => [p.model, p.modelId, p.harnessLabel, p.harness,
+        p.reasonText, p.effort, p.decisionId, p.dispatchId, p.callerActor, p.overrideReason]);
       const hay = [c.subject, c.body, c.authorName, c.sha, c.projectName, c.projectKey, c.originHost,
-        ...(c.branches || []), ...(c.sourceHosts || []), p.model, p.modelId, p.harnessLabel, p.harness, p.reasonText, p.effort, p.decisionId, p.dispatchId]
+        ...(c.branches || []), ...(c.sourceHosts || []), ...provenanceTerms, ...(c.mergeConstituentShas || [])]
         .filter(Boolean).join('\n').toLowerCase();
       for (const term of f.q.toLowerCase().split(/\s+/).filter(Boolean)) if (!hay.includes(term)) return false;
     }
@@ -818,31 +822,64 @@
   const sortedCommits = () => [...S.commits.values()].sort((a, b) => ts(b.committedAt) - ts(a.committedAt));
 
   // ── Commit cards ───────────────────────────────────────────────────────────
+  function modelBadge(p) {
+    const harness = provenanceHarness(p) || 'other';
+    const name = p.harnessLabel || labelFor(harness, p.harness);
+    const kids = [glyph(HARNESS[harness].glyph), h('span', { class: 'h-name', text: name })];
+    const model = p.model || p.modelId;
+    if (model) kids.push(h('span', { class: 'sep', text: '·' }), h('span', { class: 'model', text: model }));
+    if (p.effort) kids.push(h('span', { class: 'sep', text: '·' }), h('span', { class: 'effort', text: p.effort }));
+    const tip = [name, p.modelId || p.model, p.effort && `effort ${p.effort}`, p.tier && `tier ${p.tier}`].filter(Boolean).join(' · ');
+    return h('span', { class: 'badge', dataset: { h: harness, tip } }, ...kids);
+  }
+
+  function statusBadge(k, name = HARNESS[k].label, tip) {
+    return h('span', { class: 'badge', dataset: { h: k, tip } }, glyph(HARNESS[k].glyph), h('span', { class: 'h-name', text: name }));
+  }
+
   function provenanceBadges(c) {
     const p = c.provenance || {};
     const k = classKey(c);
     const badges = [];
-    if (isHarnessKey(k) || (k === 'ungoverned_agent' && p.model)) {
-      const harness = commitHarness(c) || 'other';
-      const name = p.harnessLabel || labelFor(harness, p.harness);
-      const kids = [glyph(HARNESS[harness].glyph), h('span', { class: 'h-name', text: name })];
-      const model = p.model || p.modelId;
-      if (model) kids.push(h('span', { class: 'sep', text: '·' }), h('span', { class: 'model', text: model }));
-      if (p.effort) kids.push(h('span', { class: 'sep', text: '·' }), h('span', { class: 'effort', text: p.effort }));
-      const tip = [name, p.modelId || p.model, p.effort && `effort ${p.effort}`, p.tier && `tier ${p.tier}`].filter(Boolean).join(' · ');
-      badges.push(h('span', { class: 'badge', dataset: { h: harness, tip } }, ...kids));
+    const models = new Map();
+    for (const contributor of provenancesOf(c)) {
+      const model = contributor.model || contributor.modelId;
+      if (!model) continue;
+      const key = JSON.stringify([contributor.harness, model, contributor.effort]);
+      if (!models.has(key)) models.set(key, contributor);
     }
+    if (models.size) badges.push(...[...models.values()].map(modelBadge));
+    else if (isHarnessKey(k)) badges.push(modelBadge(p));
     if (!isHarnessKey(k)) {
       const tip = { manual: 'Committed by the owner. No governor decision.', ungoverned_agent: 'Agent commit outside the governor. No governor decision.', not_recorded: 'No governor record for this commit.' }[k];
-      badges.push(h('span', { class: 'badge', dataset: { h: k, tip } },
-        glyph(HARNESS[k].glyph), h('span', { class: 'h-name', text: k === 'ungoverned_agent' && p.model ? 'Ungoverned' : HARNESS[k].label })));
+      badges.push(statusBadge(k, k === 'ungoverned_agent' && models.size ? 'Ungoverned' : HARNESS[k].label, tip));
     }
     return badges;
+  }
+
+  const commitCountLabel = (n) => `${fmtInt(n)} ${n === 1 ? 'commit' : 'commits'}`;
+  function mergedPrLabel(pr) {
+    const label = pr.number ? `PR #${pr.number}` : 'Merge';
+    if (pr.unrecordedCount) return `${label} · ${pr.attributedCount}/${pr.commitCount} recorded`;
+    return pr.number ? label : `${label} · ${commitCountLabel(pr.commitCount)}`;
+  }
+
+  function contributorBreakdown(contributors) {
+    return h('ul', { class: 'contributors' }, ...contributors.map((p) => h('li', null,
+      h('div', { class: 'contributor-head' },
+        p.status === 'governed' || p.model || p.modelId ? modelBadge(p) : statusBadge(p.status),
+        h('span', { class: 'contributor-count', text: commitCountLabel(p.commitCount) })),
+      h('p', { class: 'why-text', text: p.reasonText }))));
   }
 
   function whyFor(c) {
     const p = c.provenance || {};
     const k = classKey(c);
+    if (p.contributors?.length > 1) {
+      return h('div', { class: 'why', dataset: { kind: p.status } },
+        h('div', { class: 'why-head' }, icon('branch', 13), h('span', { text: 'Contributors' })),
+        contributorBreakdown(p.contributors));
+    }
     let head, text, quiet = false;
     if (isHarnessKey(k)) {
       head = p.overrideUsed ? 'Model override · governor did not choose' : 'Why this model & harness';
@@ -947,6 +984,7 @@
     const card = h('article', { class: 'ccard' },
       h('div', { class: 'c-top' },
         ...provenanceBadges(c),
+        p.mergedPr ? h('span', { class: 'chip merge-pill', text: mergedPrLabel(p.mergedPr) }) : null,
         c.originHost ? h('span', { class: 'chip host', dataset: { tip: hostTip } }, icon('server', 12), h('span', { text: c.originHost }), p.autoOffloaded ? h('span', { class: 'off', text: '↗' }) : null) : null,
         h('button', {
           type: 'button', class: 'chip project', dataset: { tip: 'Focus this project' },
@@ -1020,7 +1058,7 @@
   }
 
   function drawerContent(c, d) {
-    const p = Object.assign({}, c.provenance || {}, (d && d.provenance) || {});
+    const p = c.provenance || d?.provenance || {};
     const k = classKey({ provenance: p });
     const body = (d && d.body) || c.body;
     const facts = [];
@@ -1070,6 +1108,14 @@
     const factorSec = isHarnessKey(k) ? h('section', { class: 'd-sec' },
       h('h4', null, 'Reason factors ', h('span', { class: 'n', text: factors.length ? String(factors.length) : '' })),
       factors.length ? h('ul', { class: 'factors' }, ...factors.map((t) => h('li', { text: t }))) : h('p', { class: 'd-empty', text: 'The decision recorded no individual factors.' })) : null;
+    const pr = p.mergedPr;
+    const mergeSec = pr ? h('section', { class: 'd-sec' },
+      h('h4', { text: pr.number ? `Merged PR #${pr.number}` : 'Merge commit' }),
+      h('p', { class: 'd-empty', text: `${pr.attributedCount} of ${commitCountLabel(pr.commitCount)} recorded` }),
+      h('h4', { text: 'Constituent commits' }),
+      h('ul', { class: 'constituent-shas' }, ...(c.mergeConstituentShas || []).map((sha) =>
+        h('li', { class: 'chip mono', title: sha, text: sha.slice(0, 8) }))),
+      p.contributors?.length > 1 ? contributorBreakdown(p.contributors) : null) : null;
     const bodySec = body ? h('section', { class: 'd-sec' }, h('h4', null, 'Commit message'), h('pre', { class: 'body-text', text: body })) : null;
 
     const files = (d && Array.isArray(d.files)) ? d.files : [];
@@ -1094,7 +1140,7 @@
       })) : h('p', { class: 'd-empty', text: 'No file list is available for this commit.' }));
 
     return h('div', { class: 'd-grid' },
-      h('div', null, bodySec, traceSec, factorSec),
+      h('div', null, bodySec, mergeSec, traceSec, factorSec),
       h('div', null, filesSec));
   }
 
@@ -1247,7 +1293,6 @@
       if (entry && JSON.stringify(entry.c) !== JSON.stringify(c)) {
         const wasOpen = entry.open;
         S.cards.delete(key);
-        S.detail.delete(key);
         const fresh = buildCommit(c);
         if (entry.li.isConnected) entry.li.replaceWith(fresh.li);
         if (wasOpen) toggleDrawer(fresh);
@@ -1342,6 +1387,7 @@
       S.connectedOnce = true;
     });
     on('commit', onCommit);
+    on('commit_updated', onCommit);
     on('project_updated', (d) => {
       if (d.project) upsertProject(d.project);
       if (d.stats) S.stats = d.stats;

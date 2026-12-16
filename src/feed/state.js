@@ -7,11 +7,12 @@ import { handleHashes } from '../core/fleet.mjs';
 import { readLocalHealth } from '../core/health.mjs';
 import { hostRef } from '../core/privacy.mjs';
 import { capacity } from '../core/status.mjs';
-import { indexOrcaProvenance, loadProvenanceLaunches, loadProvenanceStore, resolveCommitProvenance } from '../provenance.js';
+import { indexOrcaProvenance, loadProvenanceLaunches, loadProvenanceStore, resolveCommitProvenance, rollupMergeProvenance } from '../provenance.js';
 import { byRecency, getCommitDetails, isCheckpointSubject, scanRepo, watchFeed } from './git-scanner.js';
 import { createOrcaDbReader } from './orca-db.js';
+import { createPrMergeCache, parsePrNumber } from './pr-merges.js';
 import { discoverProjects, githubProjectKey } from './projects.js';
-import { collectorOrcaFacts, joinRemoteProvenance, loadLaunchBindings } from './remote-collector.js';
+import { collectorConstituentLookup, collectorOrcaFacts, joinRemoteProvenance, loadLaunchBindings } from './remote-collector.js';
 
 const DAY = 86400e3;
 const exec = promisify(execFile);
@@ -55,7 +56,7 @@ async function repositoryIdentities(repos, setups) {
   return byId;
 }
 
-export function createLocalFeed(config, { env, now, onUpdate, readHealth = readLocalHealth, readCapacity = capacity }) {
+export function createLocalFeed(config, { env, now, onUpdate, collector, readHealth = readLocalHealth, readCapacity = capacity }) {
   const { dir } = runtimePaths({}, env);
   const readOrcaFacts = createOrcaDbReader({ env });
   let repos = [];
@@ -176,7 +177,8 @@ export function createLocalFeed(config, { env, now, onUpdate, readHealth = readL
       trackingStartedAt: store.trackingStartedAt,
       projects: [...projects.values()],
       commits: ordered,
-      provenance, orcaFacts, launchDecisions
+      provenance, orcaFacts, launchDecisions,
+      ...(collector && { constituentLookup: collectorConstituentLookup(store.commits, new Set(provenance.map((row) => row.commitSha))) })
     };
     const json = JSON.stringify(data);
     const changed = json !== serialized;
@@ -198,6 +200,7 @@ export function createLocalFeed(config, { env, now, onUpdate, readHealth = readL
   return {
     get snapshot() { return snapshot; },
     get bindings() { return bindings; },
+    get provenanceStore() { return store; },
     get fleetHosts() { return fleetHosts; },
     refresh,
     async getDetails(projectKey, sha) {
@@ -230,7 +233,10 @@ function publicSlots(slots) {
 }
 
 function mergeBranches(a, b) {
-  return { ...a, branches: [...new Set([...a.branches, ...b.branches])], isMain: a.isMain || b.isMain };
+  const constituents = a.mergeConstituentShas || b.mergeConstituentShas;
+  return { ...a, parents: a.parents ?? b.parents, branches: [...new Set([...a.branches, ...b.branches])],
+    isMain: a.isMain || b.isMain,
+    ...(constituents && { mergeConstituentShas: [...new Set([...(a.mergeConstituentShas ?? []), ...(b.mergeConstituentShas ?? [])])] }) };
 }
 
 function harnessMix(commits) {
@@ -291,8 +297,11 @@ function statsFor(commits, now, pairedPlacements, pairedOrigins) {
     activeProjects24h: new Set(today.map(({ projectKey }) => projectKey)).size,
     governedCount: count('governed'), manualCount: count('manual'),
     ungovernedAgentCount: count('ungoverned_agent'), notRecordedCount: count('not_recorded'),
-    offloadedCount: commits.filter(({ provenance, originHost }) => provenance.status === 'governed' &&
-      (provenance.autoOffloaded === true || pairedPlacements.has(provenance.placementHost) || pairedOrigins.has(originHost))).length,
+    overrideCount: commits.filter(({ provenance }) => (provenance.contributors ?? [provenance])
+      .some((c) => c.status === 'governed' && c.overrideUsed === true)).length,
+    offloadedCount: commits.filter(({ provenance, originHost }) => (provenance.contributors ?? [provenance])
+      .some((c) => c.status === 'governed' && (c.autoOffloaded === true || pairedPlacements.has(c.placementHost) ||
+        (!provenance.mergedPr && pairedOrigins.has(originHost))))).length,
     harnessBreakdown: harnessMix(commits)
   };
 }
@@ -305,7 +314,43 @@ function recordedOrigin(row, source, labels) {
   return null;
 }
 
-export function buildSnapshot(local, bridges, config, summarizer, now) {
+export function createPrMergeQueue({ stateDir, env, now, execGh, onUpdate }) {
+  const cache = createPrMergeCache({ stateDir, env, now, execGh });
+  const controller = new AbortController();
+  const pending = new Map();
+  let worker;
+
+  async function drain() {
+    try {
+      while (pending.size && !controller.signal.aborted) {
+        const [key, commit] = pending.entries().next().value;
+        const shas = await cache.resolve(commit, controller.signal);
+        pending.delete(key);
+        if (shas?.length && !controller.signal.aborted) onUpdate();
+      }
+    } finally {
+      worker = undefined;
+    }
+  }
+
+  return {
+    get: cache.get,
+    enqueue(commits) {
+      if (controller.signal.aborted) return;
+      for (const commit of commits.sort(byRecency)) {
+        if (pending.size >= 60) break;
+        if (commit.parents?.length === 1 && commit.provenance.status === 'not_recorded' && cache.needsLookup(commit)) {
+          pending.set(commitKey(commit), commit);
+        }
+      }
+      if (pending.size && !worker) worker = Promise.resolve().then(drain);
+    },
+    async awaitPendingPrLookups() { await worker; },
+    close() { controller.abort(); pending.clear(); }
+  };
+}
+
+export function buildSnapshot(local, bridges, config, summarizer, now, prMerges, enqueueLookups = true) {
   const remotes = bridges.map((bridge) => {
     const { host, label } = bridge.remote;
     return {
@@ -327,10 +372,14 @@ export function buildSnapshot(local, bridges, config, summarizer, now) {
   pairedOrigins.delete('local');
   const projects = new Map();
   const merged = new Map();
+  const ledgers = [];
   const trackingStartedAt = sources.map((s) => s.snapshot?.trackingStartedAt).filter(Boolean).sort()[0] ?? null;
   for (const source of sources) {
     if (!source.snapshot) continue;
-    const records = new Map(source.snapshot.provenance.map((row) => [entryKey(row), row]));
+    const active = new Map(source.snapshot.provenance.map((row) => [entryKey(row), row]));
+    const retained = source.id === 'local' ? local.provenanceStore?.commits :
+      new Map((source.snapshot.constituentLookup ?? []).map((row) => [row.commitSha, row]));
+    ledgers.push({ source, active, retained });
     for (const { key, name, displayName, defaultBranch } of source.snapshot.projects) {
       const p = projects.get(key) ?? { key, name, displayName, defaultBranch, hosts: [] };
       if (!p.hosts.includes(source.label)) p.hosts.push(source.label);
@@ -341,14 +390,9 @@ export function buildSnapshot(local, bridges, config, summarizer, now) {
       if (!projects.has(commit.projectKey) || isCheckpointSubject(commit.subject)) continue;
       const key = commitKey(commit);
       const prior = merged.get(key);
-      const item = prior ?? { commit, sources: new Set(), records: [] };
+      const item = prior ?? { commit, sources: new Set() };
       if (prior) item.commit = mergeBranches(item.commit, commit);
       item.sources.add(source.label);
-      const raw = records.get(key);
-      const recordedProject = githubProjectKey(raw?.projectId);
-      if (raw && statuses.has(raw.provenanceStatus) && (!recordedProject || recordedProject === commit.projectKey)) {
-        item.records.push({ row: raw, source });
-      }
       merged.set(key, item);
     }
   }
@@ -357,11 +401,21 @@ export function buildSnapshot(local, bridges, config, summarizer, now) {
   for (const { commit } of merged.values()) projectShas.get(commit.projectKey).push(commit.sha);
   const orcaFacts = indexOrcaProvenance(sources.map((s) => ({ summary: s.snapshot?.orcaFacts, host: s.id })),
     sources.flatMap((s) => s.snapshot?.launchDecisions ?? []), now, projectShas);
-  for (const { commit, sources: available, records } of merged.values()) {
+  function recordsFor(commit) {
+    const key = commitKey(commit);
+    return ledgers.flatMap(({ source, active, retained }) => {
+      const row = active.get(key) ?? retained?.get(commit.sha);
+      const recordedProject = githubProjectKey(row?.projectId);
+      return row && statuses.has(row.provenanceStatus) && (!recordedProject || recordedProject === commit.projectKey)
+        ? [{ row, source }] : [];
+    });
+  }
+
+  function resolveRecords(commit, records, verifiedConstituent = false) {
     const resolve = (row, source, facts = orcaFacts) => resolveCommitProvenance(commit, {
       trackingStartedAt, commits: row ? new Map([[commit.sha, row]]) : new Map()
     }, labels, {
-      orcaFacts: facts, sourceHost: source?.id,
+      orcaFacts: facts, sourceHost: source?.id, verifiedConstituent,
       bindingFallback: source && ((raw) => joinRemoteProvenance(raw, local.bindings, source.id, labels))
     });
     const exact = records.filter(({ row }) => row.provenanceStatus === 'governed');
@@ -382,16 +436,45 @@ export function buildSnapshot(local, bridges, config, summarizer, now) {
         (candidate.provenance.decisionId || candidate.row.bindingId) === (first.provenance.decisionId || first.row.bindingId)));
     const record = sameDecision ? first : null;
     const origins = new Set((record ? candidates : []).map(({ row, source }) => recordedOrigin(row, source, labels)).filter(Boolean));
-    const project = projects.get(commit.projectKey);
-    const sourceHosts = [...available];
     const provenance = record?.provenance ?? resolve(null, null, records.length ? null : orcaFacts);
+    return { provenance, originHost: origins.size === 1 ? [...origins][0] : null };
+  }
+
+  const direct = new Map();
+  for (const [key, { commit, sources: available }] of merged) {
+    const { provenance, originHost } = resolveRecords(commit, recordsFor(commit));
+    const sourceHosts = [...available];
+    direct.set(key, { ...commit, sourceHosts, provenance,
+      originHost: originHost ?? (provenance.status === 'not_recorded' ? sourceHosts[0] ?? null : null) });
+  }
+
+  const constituents = new Map();
+  function resolveConstituent(projectKey, sha) {
+    const commit = { projectKey, sha };
+    const key = commitKey(commit);
+    if (direct.has(key)) return direct.get(key).provenance;
+    if (!constituents.has(key)) {
+      constituents.set(key, resolveRecords(commit, recordsFor(commit), true).provenance);
+    }
+    return constituents.get(key);
+  }
+
+  for (const commit of direct.values()) {
+    const project = projects.get(commit.projectKey);
+    let { provenance } = commit;
+    let shas;
+    if (provenance.status === 'not_recorded') {
+      if (commit.parents?.length >= 2) shas = commit.mergeConstituentShas;
+      else if (commit.parents?.length === 1) shas = prMerges?.get(commit);
+      if (shas?.length) provenance = rollupMergeProvenance(provenance, parsePrNumber(commit.subject), shas,
+        (sha) => resolveConstituent(commit.projectKey, sha));
+    }
     grouped.get(commit.projectKey).push({
-      ...commit, projectName: project.displayName ?? project.name,
-      sourceHosts, provenance,
-      originHost: origins.size === 1 ? [...origins][0] :
-        provenance.status === 'not_recorded' ? sourceHosts[0] ?? null : null
+      ...commit, projectName: project.displayName ?? project.name, provenance,
+      ...(provenance.mergedPr && { mergeConstituentShas: shas })
     });
   }
+  if (prMerges && enqueueLookups) prMerges.enqueue([...grouped.values()].flat());
   const latest = [];
   const rest = [];
   const cards = [];

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { runLauncher } from '../src/core/launcher.mjs';
 import { runGitHooks } from '../src/core/git-hooks.mjs';
+import { handleLaunchHook } from '../src/core/launch-hook.mjs';
 import { createOrcaDbReader } from '../src/feed/orca-db.js';
 import { collectorOrcaFacts } from '../src/feed/remote-collector.js';
 import { callTool } from '../src/mcp/server.mjs';
@@ -315,6 +316,29 @@ test('CLI override reasons are captured in decisions, bindings and commits', asy
   assert.equal(parsed.action, 'recursion_blocked');
   assert.equal(parsed.callerActor, 'owner');
   assert.equal(parsed.overrideReason, 'Temporary exception');
+});
+
+test('omitting the override reason allows CLI and MCP launches through the Orca hook', async (t) => {
+  const override = SOL + ':high';
+  for (const origin of ['cli', 'mcp']) {
+    const { deps, launches } = setup(t);
+    const result = origin === 'cli'
+      ? (await runLauncher(['--spec', 'Run the CLI sample', '--launch', '--override', override], deps)).result
+      : await callTool('governor_launch', { spec: 'Run the MCP sample', launch: true, override }, deps);
+    assert.equal(result.action, 'launched', `${origin} launch reported ${result.reason}`);
+    assert.equal(result.launchAllowed, true);
+    assert.equal(result.launchExecuted, true);
+    assert.equal(result.overrideUsed, true);
+    assert.equal(result.overrideReason, null);
+    assert.equal(launches.length, 1);
+    assert(!launches[0].args.some((arg) => arg.includes('override-reason')));
+    const hook = handleLaunchHook({
+      event: { agent: 'codex', command: `codex --model ${SOL.split('/')[1]} --effort high`, env: launches[0].options.env },
+      workspaceHost: { hostId: 'local' }, policy: { hookMode: 'enforce' }
+    }, { record: false });
+    assert.equal(hook.action, 'pass');
+    assert.equal(hook.decision.selected.id, SOL);
+  }
 });
 
 test('Orca resolves override callers from creator workspaces before dispatch fallbacks', async (t) => {
