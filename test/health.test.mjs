@@ -5,23 +5,44 @@ import { chmodSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { normalizeConfig } from '../src/core/config.mjs';
 import { createOrcaReaders, readGovernorState, writeGovernorState } from '../src/core/fleet.mjs';
-import { healthReason, probeCodexAuth, probeHealth, readLocalHealth } from '../src/core/health.mjs';
+import { healthReason, hostLimits, probeCodexAuth, probeHealth, readLocalHealth } from '../src/core/health.mjs';
 import { runLauncher } from '../src/core/launcher.mjs';
 import { status } from '../src/core/status.mjs';
 import { fixture, peer, rates, success } from './fixtures.mjs';
 
 const healthy = { freeDiskGib: 500, swapUsedPct: 0 };
-const fullDisk = { freeDiskGib: 34.9, swapUsedPct: 0 };
-const swapping = { freeDiskGib: 500, swapUsedPct: 85.1 };
+const fullDisk = { freeDiskGib: 9.9, swapUsedPct: 0 };
+const swapping = { ...healthy, platform: 'linux', swapUsedPct: 85.1 };
+const mac = { ...healthy, platform: 'darwin', swapUsedPct: 90, swapUsedGib: 11.7, memoryFreePct: 54 };
 const worker = ['--spec', 'private instructions', '--worktree', 'new-child', '--launch'];
 const launch = (deps, name, ...extra) => runLauncher([...worker, '--name', name, ...extra], deps);
 const only = (bad, value) => (host) => (host === bad ? value : healthy);
 
-test('saved configs without health keys get the defaults and overrides are validated', () => {
-  const { policy, hosts } = normalizeConfig({ hosts: { [peer]: { maxConcurrent: 3 } }, policy: {} });
-  assert.deepEqual([policy.minFreeDiskGib, policy.maxSwapUsedPct, policy.maxConcurrentBrowser], [35, 85, 1]);
-  assert.deepEqual(hosts[peer], { maxConcurrent: 3 });
-  for (const patch of [{ minFreeDiskGib: -1 }, { maxSwapUsedPct: 101 }, { maxConcurrentBrowser: 1.5 }]) {
+test('saved configs inherit new health defaults and keep explicit legacy limits', () => {
+  assert.deepEqual(hostLimits(normalizeConfig(), 'local'), {
+    minFreeDiskGib: 10,
+    warnFreeDiskGib: 35,
+    maxSwapUsedPct: 85,
+    minMemoryFreePct: 15,
+    maxSwapUsedGib: 16,
+    maxConcurrentBrowser: 1
+  });
+  const saved = normalizeConfig({
+    hosts: { [peer]: { maxConcurrent: 3, maxSwapUsedPct: 90, maxSwapUsedGib: null } },
+    policy: { minFreeDiskGib: 35, maxSwapUsedPct: 75 }
+  });
+  assert.equal(hostLimits(saved, peer).minFreeDiskGib, 35);
+  assert.equal(hostLimits(saved, peer).maxSwapUsedPct, 90);
+  assert.equal(hostLimits(saved, peer).maxSwapUsedGib, null);
+  assert.equal(hostLimits(saved, 'local').maxSwapUsedPct, 75);
+  for (const patch of [
+    { minFreeDiskGib: -1 },
+    { warnFreeDiskGib: -1 },
+    { maxSwapUsedPct: 101 },
+    { minMemoryFreePct: 101 },
+    { maxSwapUsedGib: '16' },
+    { maxConcurrentBrowser: 1.5 }
+  ]) {
     assert.throws(() => normalizeConfig({ policy: patch }), /Invalid governor configuration/);
     assert.throws(
       () => normalizeConfig({ hosts: { [peer]: { maxConcurrent: 1, ...patch } } }),
@@ -31,28 +52,74 @@ test('saved configs without health keys get the defaults and overrides are valid
 });
 
 test('floors are inclusive and unknown measurements never block', () => {
-  const limits = { minFreeDiskGib: 35, maxSwapUsedPct: 85 };
-  assert.equal(healthReason({ freeDiskGib: 35, swapUsedPct: 85 }, limits), null);
+  const limits = hostLimits(normalizeConfig(), 'local');
+  assert.equal(healthReason({ ...swapping, freeDiskGib: 10, swapUsedPct: 85 }, limits), null);
   assert.equal(healthReason(fullDisk, limits), 'host_low_disk');
   assert.equal(healthReason(swapping, limits), 'host_high_swap');
   assert.equal(healthReason({ freeDiskGib: null, swapUsedPct: null }, limits), null);
   assert.equal(healthReason(null, limits), null);
 });
 
-test('the health probe parses disk, macOS swap and Linux swap', () => {
+test('macOS ignores the swap ratio and checks memory pressure and absolute swap independently', () => {
+  const limits = hostLimits(normalizeConfig(), 'local');
+  assert.equal(healthReason(mac, limits), null);
+  assert.equal(healthReason({ ...mac, swapUsedGib: 0.9 }, limits), null);
+  assert.equal(healthReason({ ...mac, swapUsedGib: 16, memoryFreePct: 15 }, limits), null);
+  assert.equal(healthReason({ ...mac, swapUsedGib: null, memoryFreePct: 14 }, limits), 'host_low_memory');
+  assert.equal(healthReason({ ...mac, swapUsedGib: 16.1, memoryFreePct: null }, limits), 'host_high_swap');
+  assert.equal(healthReason({ ...mac, swapUsedGib: null, memoryFreePct: null }, limits), null);
+  assert.equal(healthReason({ ...mac, swapUsedGib: 17 }, { ...limits, maxSwapUsedGib: null }), null);
+});
+
+test('the health probe parses disk, macOS swap and memory, and Linux swap', () => {
   const disk = { statfsSync: () => ({ bavail: 40 * 1024 ** 2, bsize: 1024 }) };
-  const sysctl = { execFileSync: () => 'total = 2.00G  used = 1536.00M  free = 512.00M  (encrypted)' };
-  assert.deepEqual(probeHealth(disk, sysctl, 'darwin', '/'), { freeDiskGib: 40, swapUsedPct: 75 });
+  const sample = (unavailable) => ({
+    execFileSync(path, args) {
+      if (path === unavailable) throw new Error('Probe unavailable');
+      if (path === '/usr/bin/memory_pressure') {
+        assert.deepEqual(args, ['-Q']);
+        return 'The system has 17179869184 bytes.\nSystem-wide memory free percentage: 54%\n';
+      }
+      assert.equal(path, '/usr/sbin/sysctl');
+      assert.deepEqual(args, ['-n', 'vm.swapusage']);
+      return 'total = 2.00G  used = 1536.00M  free = 512.00M  (encrypted)';
+    }
+  });
+  const macHealth = { platform: 'darwin', freeDiskGib: 40, swapUsedPct: 75, swapUsedGib: 1.5, memoryFreePct: 54 };
+  assert.deepEqual(probeHealth(disk, sample(), 'darwin', '/'), macHealth);
+  assert.deepEqual(probeHealth(disk, sample('/usr/bin/memory_pressure'), 'darwin', '/'), {
+    ...macHealth,
+    memoryFreePct: null
+  });
+  assert.deepEqual(probeHealth(disk, sample('/usr/sbin/sysctl'), 'darwin', '/'), {
+    ...macHealth,
+    swapUsedPct: null,
+    swapUsedGib: null
+  });
   const linux = { ...disk, readFileSync: () => 'SwapTotal:  1000 kB\nSwapFree:    100 kB\n' };
-  assert.deepEqual(probeHealth(linux, null, 'linux', '/'), { freeDiskGib: 40, swapUsedPct: 90 });
-  assert.deepEqual(probeHealth({}, {}, 'darwin', '/'), { freeDiskGib: null, swapUsedPct: null });
+  assert.deepEqual(probeHealth(linux, null, 'linux', '/'), {
+    platform: 'linux',
+    freeDiskGib: 40,
+    swapUsedPct: 90,
+    swapUsedGib: null,
+    memoryFreePct: null
+  });
+  assert.deepEqual(probeHealth({}, {}, 'darwin', '/'), {
+    platform: 'darwin',
+    freeDiskGib: null,
+    swapUsedPct: null,
+    swapUsedGib: null,
+    memoryFreePct: null
+  });
   assert(readLocalHealth().freeDiskGib >= 0);
 });
 
 test('an unhealthy paired host is skipped by auto-offload with its reason', async (t) => {
   for (const [value, reason] of [
     [fullDisk, 'host_low_disk'],
-    [swapping, 'host_high_swap']
+    [swapping, 'host_high_swap'],
+    [{ ...mac, memoryFreePct: 14 }, 'host_low_memory'],
+    [{ ...mac, swapUsedGib: 17 }, 'host_high_swap']
   ]) {
     const { deps } = fixture(t);
     deps.readHealth = only(peer, value);
@@ -76,8 +143,22 @@ test('an explicitly pinned unhealthy host is refused and a host floor override a
   const { deps, config } = fixture(t);
   deps.readHealth = only(peer, fullDisk);
   assert.equal((await launch(deps, 'pinned', '--on', peer)).result.reason, 'host_low_disk');
-  config.hosts[peer].minFreeDiskGib = 30;
+  config.hosts[peer].minFreeDiskGib = 9;
   assert.equal((await launch(deps, 'allowed', '--on', peer)).result.action, 'launched');
+});
+
+test('a paired Mac with 15 GiB free disk can launch and reports a disk warning', async (t) => {
+  const { deps, config } = fixture(t);
+  deps.readHealth = only(peer, { ...mac, freeDiskGib: 15 });
+  const { result } = await launch(deps, 'demo', '--needs-browser');
+  assert.deepEqual([result.host, result.action], [peer, 'launched']);
+  const paired = (await status(deps)).hosts[peer];
+  assert.deepEqual([paired.healthReason, paired.healthWarning], [null, 'host_low_disk']);
+  config.hosts[peer].warnFreeDiskGib = 15;
+  assert.equal((await status(deps)).hosts[peer].healthWarning, null);
+  config.hosts[peer].minFreeDiskGib = 16;
+  const blocked = (await status(deps)).hosts[peer];
+  assert.deepEqual([blocked.healthReason, blocked.healthWarning], ['host_low_disk', null]);
 });
 
 test('browser leases have their own cap, independent of worker slots', async (t) => {
@@ -146,6 +227,7 @@ test('the paired probe reports health and meters only API-key Codex hosts', asyn
     const quotas = await readers.readQuotas(peer);
     const health = readers.readHealth(peer);
     assert(health.freeDiskGib >= 0);
+    assert.equal(health.platform, process.platform);
     assert.equal(quotas.health, undefined);
     return quotas.codex.metered;
   };

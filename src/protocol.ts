@@ -10,7 +10,10 @@ export type Policy = {
   defaultPairedHost: string | null;
   pollIntervalSec: number;
   minFreeDiskGib?: number;
+  warnFreeDiskGib?: number;
   maxSwapUsedPct?: number;
+  minMemoryFreePct?: number;
+  maxSwapUsedGib?: number | null;
   maxConcurrentBrowser?: number;
   allowlistedOverrides: Record<string, (string | null)[]>;
 };
@@ -20,7 +23,10 @@ export type Host = {
   repos?: Record<string, string>;
   retiredRepoIds?: string[];
   minFreeDiskGib?: number;
+  warnFreeDiskGib?: number;
   maxSwapUsedPct?: number;
+  minMemoryFreePct?: number;
+  maxSwapUsedGib?: number | null;
   maxConcurrentBrowser?: number;
 };
 export type Config = { policy: Policy; hosts: Record<string, Host>; automations: Record<string, { id: string }> };
@@ -38,6 +44,14 @@ export type HostStatus = {
   activeBrowser?: number;
   maxConcurrentBrowser?: number;
   healthReason?: string | null;
+  healthWarning?: 'host_low_disk' | null;
+  health?: {
+    platform: string;
+    freeDiskGib: number | null;
+    swapUsedPct: number | null;
+    swapUsedGib: number | null;
+    memoryFreePct: number | null;
+  } | null;
   quotas: Record<string, Quota>;
 };
 export type Decision = {

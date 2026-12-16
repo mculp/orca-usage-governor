@@ -97,13 +97,17 @@ export async function status(dependencies = {}) {
       }
     }
     const limits = hostLimits(config, name);
+    const reason = healthReason(health, limits);
+    const diskWarning =
+      reason !== 'host_low_disk' && Number.isFinite(health?.freeDiskGib) && health.freeDiskGib < limits.warnFreeDiskGib;
     hosts[name] = {
       active: activeHostCount(name, workers.rows, chats.rows, leases, canonicalHost),
       maxConcurrent: host?.maxConcurrent ?? null,
       activeBrowser: activeBrowserCount(name, leases, canonicalHost),
       ...limits,
       health,
-      healthReason: healthReason(health, limits),
+      healthReason: reason,
+      healthWarning: diskWarning ? 'host_low_disk' : null,
       available,
       autoOffload: host?.autoOffload ?? false,
       quotas: evaluateQuotas(rates ?? {}, now())

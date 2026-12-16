@@ -59,8 +59,11 @@ export function defaultConfig() {
       localOffloadThreshold: 3,
       autoOffloadEnabled: false,
       defaultPairedHost: null,
-      minFreeDiskGib: 35,
+      minFreeDiskGib: 10,
+      warnFreeDiskGib: 35,
       maxSwapUsedPct: 85,
+      minMemoryFreePct: 15,
+      maxSwapUsedGib: 16,
       maxConcurrentBrowser: 1,
       allowlistedOverrides: Object.fromEntries(
         Object.entries(MODEL_POLICY).map(([id, spec]) => [id, [...spec.efforts]])
@@ -79,9 +82,14 @@ const integer = (value, min = 0, max = 10000) => Number.isSafeInteger(value) && 
 const model = (id) => typeof id === 'string' && Object.hasOwn(MODEL_POLICY, id);
 const repo = (value) => typeof value === 'string' && /^(?:id:)?[a-z\d_-]{1,128}$/i.test(value);
 
+const gib = (value) => Number.isFinite(value) && value >= 0 && value <= 1_000_000;
+const pct = (value) => Number.isFinite(value) && value >= 0 && value <= 100;
 const LIMITS = {
-  minFreeDiskGib: (value) => Number.isFinite(value) && value >= 0 && value <= 1_000_000,
-  maxSwapUsedPct: (value) => Number.isFinite(value) && value >= 0 && value <= 100,
+  minFreeDiskGib: gib,
+  warnFreeDiskGib: gib,
+  maxSwapUsedPct: pct,
+  minMemoryFreePct: pct,
+  maxSwapUsedGib: (value) => value === null || gib(value),
   maxConcurrentBrowser: (value) => integer(value)
 };
 

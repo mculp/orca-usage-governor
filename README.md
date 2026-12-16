@@ -90,16 +90,25 @@ For new worktrees, `--needs-browser`, `--prefer-remote` or reaching the local th
 
 ## Host health and browser limits
 
-A host is skipped when its free disk is below `minFreeDiskGib` (default 35) or its swap use is above `maxSwapUsedPct` (default 85). Launches that need a browser (`--needs-browser`) also have their own per-host cap, `maxConcurrentBrowser` (default 1), counted separately from worker slots. Set any of the three under `policy`, or override it under `hosts.<name>` (`local` included). A `hosts` entry still needs `maxConcurrent`. Saved configs without these keys get the defaults.
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `minFreeDiskGib` | 10 GiB | Blocks launches below the floor with `host_low_disk`. |
+| `warnFreeDiskGib` | 35 GiB | Below this threshold and at or above the hard floor, `status` reports `healthWarning: "host_low_disk"` and Overview shows a low-disk warning. Launches remain eligible. |
+| `minMemoryFreePct` | 15% | On macOS, blocks with `host_low_memory` when the system-wide free percentage from `memory_pressure -Q` is below the floor. |
+| `maxSwapUsedGib` | 16 GiB | On macOS, blocks with `host_high_swap` when absolute swap use from `sysctl vm.swapusage` exceeds this limit. Set it to `null` to disable the absolute swap limit. |
+| `maxSwapUsedPct` | 85% | On non-macOS hosts with swap readings, blocks with `host_high_swap` when the swap ratio exceeds this limit. macOS allocates swap dynamically and reports its swap ratio for information only. |
+| `maxConcurrentBrowser` | 1 | Caps launches that pass `--needs-browser` independently of worker slots. |
+
+Set defaults under `policy` and override them under `hosts.<name>`, including `hosts.local`. A host entry needs `maxConcurrent`. Saved configs keep explicit settings, including a previously saved `minFreeDiskGib` of 35 GiB. Remove the disk floor overrides to inherit the new 10 GiB default.
 
 ```json
 {
-  "policy": { "minFreeDiskGib": 35, "maxSwapUsedPct": 85, "maxConcurrentBrowser": 1 },
-  "hosts": { "paired-host": { "maxConcurrent": 3, "minFreeDiskGib": 50, "maxConcurrentBrowser": 2 } }
+  "policy": { "minFreeDiskGib": 10, "warnFreeDiskGib": 35, "minMemoryFreePct": 15, "maxSwapUsedGib": 16 },
+  "hosts": { "paired-host": { "maxConcurrent": 3, "maxSwapUsedGib": 24, "maxConcurrentBrowser": 2 } }
 }
 ```
 
-Health is read from the file system holding your home directory. A paired host reports it with its quota probe, so dry runs do not check it. A measurement that cannot be read never blocks. Auto-offload skips an unhealthy or browser-full paired host and records why (`host_low_disk`, `host_high_swap`, `remote_browser_concurrency_cap`). If the local machine is unhealthy, new-worktree launches try the paired host, and anything that would stay local is refused with `health_blocked`. macOS grows swap on demand, so its used percentage can sit high on a healthy machine; raise `maxSwapUsedPct` there if needed.
+Free disk is measured on the file system holding your home directory. Paired hosts report health with their quota probe during live checks. Each guard acts on its available readings. Auto-offload skips an unhealthy or browser-full paired host and records the reason. If the local machine is unhealthy, eligible new-worktree launches try the paired host, and launches that would stay local are refused with `health_blocked`.
 
 The browser cap counts governed leases, so it sees only launches that passed `--needs-browser` and share the same state directory.
 

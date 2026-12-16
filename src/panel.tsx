@@ -122,6 +122,12 @@ function overview(data: PanelState) {
                   : 'Offline'}
               </Badge>
             </Row>
+            {(host.healthWarning === 'host_low_disk' || host.healthReason === 'host_low_disk') && (
+              <Text tone="warning" size="sm">
+                {host.healthReason === 'host_low_disk' ? 'Launches blocked by low disk space' : 'Low disk space'}
+                {host.health?.freeDiskGib != null && ` (${host.health.freeDiskGib} GiB free)`}
+              </Text>
+            )}
             <Separator />
             {quotaRow('Claude', host.quotas.claude)}
             {quotaRow('Fable', host.quotas.fable)}
