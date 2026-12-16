@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="description" content="Live commit feed with project summaries and usage governor decision traces.">
+  <title>Commit Pulse · Usage Governor</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&amp;family=Geist+Mono:wght@400..600&amp;family=Instrument+Serif:ital@0;1&amp;display=swap">
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#timeline">Skip to commit timeline</a>
+  <div class="atmosphere" aria-hidden="true"></div>
+
+  <header class="cmdbar" id="cmdbar">
+    <div class="cmdbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22"><path d="M2 12h4l2.5-6 4 12 3-9 2 3H22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">Commit Pulse</span>
+          <span class="brand-sub">Usage Governor</span>
+        </span>
+      </div>
+
+      <div class="live" id="live" data-state="connecting" role="status" aria-live="polite">
+        <span class="live-dot" aria-hidden="true"></span>
+        <span class="live-label" id="live-label">Connecting</span>
+      </div>
+
+      <div class="hosts" id="hosts" aria-label="Hosts"></div>
+
+      <div class="actions">
+        <button class="icon-btn" id="refresh" type="button" aria-label="Refresh now" data-tip="Rescan repositories now">
+          <svg class="i-refresh" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.6-4.5M4 13a8 8 0 0 0 14.6 4.5M5 3v4h4M19 21v-4h-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <button class="icon-btn theme-toggle" id="theme" type="button" aria-label="Switch to light theme" data-tip="Toggle light / dark">
+          <svg class="i-sun" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <svg class="i-moon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="page" id="main">
+    <section class="kpis" id="kpis" aria-label="Key metrics">
+      <article class="kpi" data-kpi="commits">
+        <div class="kpi-label">Commits <span class="kpi-scope">24h</span></div>
+        <div class="kpi-value"><span class="num" id="kpi-commits">0</span></div>
+        <div class="kpi-foot" id="kpi-commits-foot">&nbsp;</div>
+      </article>
+      <article class="kpi" data-kpi="projects">
+        <div class="kpi-label">Active projects <span class="kpi-scope">24h</span></div>
+        <div class="kpi-value"><span class="num" id="kpi-projects">0</span></div>
+        <div class="kpi-foot" id="kpi-projects-foot">&nbsp;</div>
+      </article>
+      <article class="kpi" data-kpi="governed">
+        <div class="kpi-label">Governed commits</div>
+        <div class="kpi-value"><span class="num" id="kpi-governed">0</span><span class="kpi-pct" id="kpi-governed-pct"></span></div>
+        <div class="kpi-meter" aria-hidden="true"><span id="kpi-governed-meter"></span></div>
+        <div class="kpi-foot" id="kpi-governed-foot">&nbsp;</div>
+      </article>
+      <article class="kpi" data-kpi="offloaded">
+        <div class="kpi-label">Offloaded</div>
+        <div class="kpi-value"><span class="num" id="kpi-offloaded">0</span><span class="kpi-pct" id="kpi-offloaded-pct"></span></div>
+        <div class="kpi-meter is-offload" aria-hidden="true"><span id="kpi-offloaded-meter"></span></div>
+        <div class="kpi-foot" id="kpi-offloaded-foot">&nbsp;</div>
+      </article>
+      <article class="kpi kpi-wide" data-kpi="harness">
+        <div class="kpi-label">Harness distribution <span class="kpi-scope" id="kpi-harness-total"></span></div>
+        <div class="stackbar" id="harness-bar" role="img" aria-label="Harness distribution"></div>
+        <div class="legend" id="harness-legend"></div>
+      </article>
+    </section>
+
+    <section class="block" id="projects-block" aria-labelledby="projects-title">
+      <div class="block-head">
+        <h2 class="block-title" id="projects-title"><span class="serif">Project</span> constellation</h2>
+        <p class="block-note" id="projects-note">Latest activity first. Select a project to focus the timeline.</p>
+      </div>
+      <div class="pgrid" id="pgrid" aria-busy="true">
+        <div class="pcard skeleton" aria-hidden="true"></div>
+        <div class="pcard skeleton" aria-hidden="true"></div>
+        <div class="pcard skeleton" aria-hidden="true"></div>
+      </div>
+    </section>
+
+    <section class="block" id="timeline" aria-labelledby="timeline-title" tabindex="-1">
+      <div class="block-head">
+        <h2 class="block-title" id="timeline-title"><span class="serif">Live</span> commit timeline</h2>
+        <span class="count-badge" id="count-badge" aria-live="polite">0 commits</span>
+      </div>
+
+      <div class="filterbar" id="filterbar">
+        <label class="search">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m16 16 4.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <span class="sr-only">Search commits</span>
+          <input id="search" type="search" placeholder="Search subjects, models, authors, SHAs…" autocomplete="off" spellcheck="false">
+          <kbd aria-hidden="true">/</kbd>
+        </label>
+        <div class="seg" id="status-filter" role="radiogroup" aria-label="Provenance"></div>
+        <div class="pill-row" id="harness-filter" role="group" aria-label="Harness"></div>
+        <div class="pill-row" id="host-filter" role="group" aria-label="Host"></div>
+      </div>
+      <div class="focus-row" id="focus-row" hidden></div>
+
+      <div class="stream" id="stream" aria-busy="true">
+        <div class="skel-commit" aria-hidden="true"></div>
+        <div class="skel-commit" aria-hidden="true"></div>
+        <div class="skel-commit" aria-hidden="true"></div>
+      </div>
+    </section>
+
+    <footer class="foot">
+      <span id="foot-tracking"></span>
+      <span class="foot-sep" aria-hidden="true">·</span>
+      <span id="foot-generated"></span>
+      <span class="foot-sep" aria-hidden="true">·</span>
+      <span>Press <kbd>/</kbd> to search, <kbd>Esc</kbd> to clear</span>
+    </footer>
+  </main>
+
+  <button class="new-pill" id="new-pill" type="button" hidden>
+    <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span id="new-pill-text">New commits</span>
+  </button>
+
+  <div class="tip" id="tip" role="tooltip" hidden></div>
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+  <noscript><p class="noscript">Commit Pulse needs JavaScript to stream live commits.</p></noscript>
+</body>
+</html>

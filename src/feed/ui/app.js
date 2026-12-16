@@ -1,0 +1,1494 @@
+/* Commit Pulse · Usage Governor — live commit dashboard.
+ *
+ * Everything here renders from /api/snapshot and /api/events. Untrusted strings
+ * (subjects, bodies, paths, names) only ever reach the DOM through textContent or
+ * setAttribute: this file never assigns innerHTML.
+ */
+(() => {
+  'use strict';
+
+  // ── Theme first, before first paint ────────────────────────────────────────
+  const root = document.documentElement;
+  const THEME_KEY = 'commit-pulse:theme';
+  const readTheme = () => {
+    try { return localStorage.getItem(THEME_KEY); } catch { return null; }
+  };
+  root.dataset.theme = readTheme() === 'light' ? 'light' : 'dark';
+
+  // ── Constants ──────────────────────────────────────────────────────────────
+  const API = '/api';
+  const EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+  const SPRING = (window.CSS && CSS.supports && CSS.supports('animation-timing-function', 'linear(0, 1)'))
+    ? 'linear(0, 0.013 0.6%, 0.05 1.2%, 0.188 2.5%, 0.395 4%, 0.698 6.3%, 0.903 8.6%, 0.99 10.4%, 1.042 12.4%, 1.066 14.6%, 1.067 17.1%, 1.044 21%, 1.013 26.4%, 0.998 32.5%, 0.996 40.4%, 1)'
+    : EASE;
+  const SCROLL_PILL_AT = 280;
+  const PAGE = 120;
+  const STAGGER_CAP = 14;
+  const NSVG = 'http://www.w3.org/2000/svg';
+
+  const STATUSES = ['manual', 'ungoverned_agent', 'not_recorded'];
+  const HARNESS = {
+    codex: { label: 'Codex', glyph: 'diamond' },
+    antigravity: { label: 'Antigravity', glyph: 'triangle' },
+    claude: { label: 'Claude', glyph: 'circle' },
+    cursor: { label: 'Cursor', glyph: 'square' },
+    other: { label: 'Other agent', glyph: 'hex' },
+    manual: { label: 'Owner / Manual', glyph: 'person' },
+    ungoverned_agent: { label: 'Ungoverned Agent', glyph: 'alert' },
+    not_recorded: { label: 'Not recorded', glyph: 'dashed' },
+  };
+  // Order keeps the two cool hues (cobalt, violet) apart in stacked bars.
+  const ORDER = ['codex', 'antigravity', 'claude', 'cursor', 'other', 'manual', 'ungoverned_agent', 'not_recorded'];
+  const STATUS_FILTERS = [
+    { key: 'all', label: 'All' },
+    { key: 'governed', label: 'Governed' },
+    { key: 'manual', label: 'Owner / Manual' },
+    { key: 'ungoverned_agent', label: 'Ungoverned', optional: true },
+    { key: 'not_recorded', label: 'Not Recorded' },
+  ];
+  const GROUPS = [
+    { key: 'now', label: 'Just now' },
+    { key: 'today', label: 'Today' },
+    { key: 'yesterday', label: 'Yesterday' },
+    { key: 'earlier', label: 'Earlier' },
+  ];
+
+  // ── State ──────────────────────────────────────────────────────────────────
+  const S = {
+    tracking: null,
+    generatedAt: null,
+    hosts: [],
+    stats: null,
+    projects: new Map(),
+    commits: new Map(),
+    filters: { q: '', harness: new Set(), host: new Set(), status: 'all', project: null },
+    detail: new Map(),
+    cards: new Map(),
+    pcards: new Map(),
+    groupEls: new Map(),
+    limit: PAGE,
+    unseen: 0,
+    hiddenArrivals: 0,
+    loaded: false,
+    es: null,
+    backoff: 1000,
+    retryTimer: 0,
+    lastBeat: 0,
+    connectedOnce: false,
+    groupSig: '',
+  };
+  let $ = {};
+  let sparkSeq = 0;
+  let drawerSeq = 0;
+
+  const reduced = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const animOK = () => !reduced() && !document.hidden && typeof Element.prototype.animate === 'function';
+
+  // ── DOM helpers (safe by construction) ─────────────────────────────────────
+  function h(tag, props, ...kids) {
+    const el = document.createElement(tag);
+    setProps(el, props);
+    appendKids(el, kids);
+    return el;
+  }
+  function s(tag, props, ...kids) {
+    const el = document.createElementNS(NSVG, tag);
+    setProps(el, props);
+    appendKids(el, kids);
+    return el;
+  }
+  function setProps(el, props) {
+    if (!props) return;
+    for (const [k, v] of Object.entries(props)) {
+      if (v == null || v === false) continue;
+      if (k === 'class') el.setAttribute('class', v);
+      else if (k === 'text') el.textContent = String(v);
+      else if (k === 'dataset') { for (const [dk, dv] of Object.entries(v)) if (dv != null) el.dataset[dk] = String(dv); }
+      else if (k === 'style') { for (const [sk, sv] of Object.entries(v)) el.style.setProperty(sk, String(sv)); }
+      else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+      else el.setAttribute(k, v === true ? '' : String(v));
+    }
+  }
+  function appendKids(el, kids) {
+    for (const kid of kids.flat(Infinity)) {
+      if (kid == null || kid === false || kid === '') continue;
+      el.append(kid instanceof Node ? kid : String(kid));
+    }
+  }
+
+  const GLYPHS = {
+    diamond: { d: 'M8 1.6 14.4 8 8 14.4 1.6 8Z' },
+    circle: { d: 'M8 2.2a5.8 5.8 0 1 1 0 11.6 5.8 5.8 0 0 1 0-11.6Z' },
+    triangle: { d: 'M8 1.8 14.6 13.8H1.4Z' },
+    square: { d: 'M2.6 2.6h10.8v10.8H2.6Z' },
+    hex: { d: 'M8 1.6 13.6 4.8v6.4L8 14.4 2.4 11.2V4.8Z' },
+    person: { d: 'M8 1.8a3 3 0 1 1 0 6 3 3 0 0 1 0-6ZM2.4 14.4c.4-3.2 2.7-5 5.6-5s5.2 1.8 5.6 5Z' },
+    alert: { d: 'M8 1.8 14.6 13.8H1.4ZM8 6v3.6M8 11.2v.4', stroke: true },
+    dashed: { d: 'M8 2.2a5.8 5.8 0 1 1 0 11.6 5.8 5.8 0 0 1 0-11.6Z', stroke: true, dash: '2.2 2' },
+  };
+  function glyph(name, cls = 'glyph') {
+    const g = GLYPHS[name] || GLYPHS.hex;
+    return s('svg', { class: cls, viewBox: '0 0 16 16', 'aria-hidden': 'true' },
+      s('path', g.stroke
+        ? { d: g.d, fill: 'none', stroke: 'currentColor', 'stroke-width': '1.7', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'stroke-dasharray': g.dash || null }
+        : { d: g.d, fill: 'currentColor' }));
+  }
+  const ICONS = {
+    server: 'M4 4h16v6H4zM4 14h16v6H4zM8 7h.01M8 17h.01',
+    branch: 'M6 3v12M18 9a3 3 0 1 0 0-.01M6 21a3 3 0 1 0 0-.01M18 9c0 6-12 3-12 9',
+    folder: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z',
+    chevron: 'm6 9 6 6 6-6',
+    x: 'M6 6l12 12M18 6 6 18',
+    compass: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM15.5 8.5l-2 5-5 2 2-5Z',
+    info: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM12 11v5M12 8h.01',
+    clock: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM12 7v5l3 2',
+    offload: 'M4 12h12M12 6l6 6-6 6M20 4v16',
+  };
+  function icon(name, size = 14) {
+    return s('svg', { viewBox: '0 0 24 24', width: size, height: size, 'aria-hidden': 'true' },
+      s('path', { d: ICONS[name], fill: 'none', stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
+  }
+
+  // ── Formatting ─────────────────────────────────────────────────────────────
+  const nf = new Intl.NumberFormat();
+  const fmtInt = (n) => nf.format(Math.round(Number(n) || 0));
+  const pct = (a, b) => (b > 0 ? Math.round((a / b) * 100) : 0);
+  const ts = (iso) => { const t = Date.parse(iso); return Number.isFinite(t) ? t : 0; };
+  function rel(iso) {
+    const t = ts(iso);
+    if (!t) return '—';
+    const sec = Math.round((Date.now() - t) / 1000);
+    if (sec < 45) return 'just now';
+    const m = Math.round(sec / 60);
+    if (m < 60) return `${m}m ago`;
+    const hr = Math.round(m / 60);
+    if (hr < 24) return `${hr}h ago`;
+    const d = Math.round(hr / 24);
+    if (d < 7) return `${d}d ago`;
+    return new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  }
+  const clockOf = (iso) => new Date(ts(iso)).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  const dayOf = (iso) => new Date(ts(iso)).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const fullDate = (iso) => (ts(iso) ? new Date(ts(iso)).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '—');
+  const startOfDay = (t) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
+  function groupOf(iso, now = Date.now()) {
+    const t = ts(iso);
+    if (now - t < 10 * 60e3) return 'now';
+    const d0 = startOfDay(now);
+    if (t >= d0) return 'today';
+    if (t >= d0 - 86400e3) return 'yesterday';
+    return 'earlier';
+  }
+  function fmtMs(ms) {
+    const v = Number(ms);
+    if (!Number.isFinite(v)) return null;
+    return v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${Math.round(v)} ms`;
+  }
+  function fmtUsd(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return null;
+    return `$${n < 0.01 ? n.toFixed(4) : n.toFixed(3)}`;
+  }
+  function confPct(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return null;
+    return Math.max(0, Math.min(100, Math.round(n <= 1 ? n * 100 : n)));
+  }
+  const has = (v) => v != null && v !== '' && v !== false;
+
+  // ── Domain helpers ─────────────────────────────────────────────────────────
+  const keyOf = (c) => `${c.projectKey}:${c.sha}`;
+  function normHarness(raw) {
+    const k = String(raw || '').toLowerCase();
+    if (!k) return 'other';
+    if (STATUSES.includes(k) || k in HARNESS) return k;
+    if (k.includes('codex') || k.includes('gpt') || k.includes('openai')) return 'codex';
+    if (k.includes('claude') || k.includes('anthropic') || k.includes('opus') || k.includes('sonnet') || k.includes('haiku')) return 'claude';
+    if (k.includes('antigravity') || k.includes('gemini')) return 'antigravity';
+    if (k.includes('cursor')) return 'cursor';
+    return 'other';
+  }
+  function classKey(c) {
+    const p = c.provenance || {};
+    if (STATUSES.includes(p.status)) return p.status;
+    if (p.status === 'governed') return normHarness(p.harness || p.harnessLabel || p.model);
+    return 'not_recorded';
+  }
+  const isHarnessKey = (k) => !STATUSES.includes(k);
+  const labelFor = (k, fallback) => (k === 'other' && fallback) ? fallback : (HARNESS[k] ? HARNESS[k].label : (fallback || k));
+  const projectName = (p) => (p && (p.displayName || p.name || p.key)) || 'Unknown project';
+  const hostsOf = (c) => {
+    const set = new Set();
+    if (c.originHost) set.add(c.originHost);
+    for (const x of c.sourceHosts || []) if (x) set.add(x);
+    return set;
+  };
+
+  function computeStats() {
+    const list = [...S.commits.values()];
+    const now = Date.now();
+    const st = {
+      totalCommitsLoaded: list.length, commits24h: 0, commits7d: 0, activeProjects24h: 0,
+      governedCount: 0, manualCount: 0, ungovernedAgentCount: 0, notRecordedCount: 0, offloadedCount: 0,
+      harnessBreakdown: [],
+    };
+    const active = new Set();
+    const mix = new Map();
+    for (const c of list) {
+      const t = ts(c.committedAt);
+      if (now - t < 86400e3) { st.commits24h++; active.add(c.projectKey); }
+      if (now - t < 7 * 86400e3) st.commits7d++;
+      const k = classKey(c);
+      if (k === 'manual') st.manualCount++;
+      else if (k === 'ungoverned_agent') st.ungovernedAgentCount++;
+      else if (k === 'not_recorded') st.notRecordedCount++;
+      else st.governedCount++;
+      if (c.provenance && c.provenance.autoOffloaded) st.offloadedCount++;
+      mix.set(k, (mix.get(k) || 0) + 1);
+    }
+    st.activeProjects24h = active.size;
+    st.harnessBreakdown = [...mix].map(([key, count]) => ({ key, label: labelFor(key), count }));
+    return st;
+  }
+  const stats = () => S.stats || computeStats();
+
+  // ── Tooltip ────────────────────────────────────────────────────────────────
+  let tipTarget = null;
+  function showTip(el) {
+    const text = el.dataset.tip;
+    if (!text) return;
+    tipTarget = el;
+    $.tip.textContent = text;
+    $.tip.hidden = false;
+    const r = el.getBoundingClientRect();
+    const tr = $.tip.getBoundingClientRect();
+    let x = r.left + r.width / 2 - tr.width / 2;
+    let y = r.top - tr.height - 8;
+    if (y < 8) y = r.bottom + 8;
+    x = Math.max(8, Math.min(x, window.innerWidth - tr.width - 8));
+    $.tip.style.left = `${Math.round(x)}px`;
+    $.tip.style.top = `${Math.round(y)}px`;
+  }
+  function hideTip() { tipTarget = null; $.tip.hidden = true; }
+  function wireTips() {
+    document.addEventListener('pointerover', (e) => {
+      const el = e.target instanceof Element ? e.target.closest('[data-tip]') : null;
+      if (el && el !== tipTarget) showTip(el);
+      else if (!el && tipTarget) hideTip();
+    });
+    document.addEventListener('focusin', (e) => {
+      const el = e.target instanceof Element ? e.target.closest('[data-tip]') : null;
+      if (el) showTip(el); else hideTip();
+    });
+    document.addEventListener('focusout', hideTip);
+    window.addEventListener('scroll', hideTip, { passive: true });
+  }
+
+  function toast(msg, kind = 'info') {
+    const t = h('div', { class: `toast${kind === 'error' ? ' is-error' : ''}`, role: kind === 'error' ? 'alert' : 'status', text: msg });
+    $.toasts.append(t);
+    setTimeout(() => { t.classList.add('is-out'); setTimeout(() => t.remove(), 320); }, 3600);
+  }
+
+  // ── Odometer numbers ───────────────────────────────────────────────────────
+  function odo(el, value, fmt = fmtInt) {
+    const str = fmt(value);
+    el.setAttribute('aria-label', str);
+    if (el.dataset.v === str) return;
+    const prev = el.dataset.v;
+    el.dataset.v = str;
+    const shape = str.replace(/\d/g, '0');
+    const animate = animOK();
+    if (el.dataset.shape !== shape || !el.firstElementChild) {
+      el.dataset.shape = shape;
+      el.replaceChildren();
+      el.classList.add('odo');
+      const strips = [];
+      [...str].forEach((ch, i) => {
+        if (/\d/.test(ch)) {
+          const strip = h('span', { class: 'odo-strip', style: { 'transition-delay': `${(str.length - i) * 35}ms` } },
+            ...'0123456789'.split('').map((d) => h('span', { text: d })));
+          strips.push([strip, Number(ch)]);
+          el.append(h('span', { class: 'odo-d', 'aria-hidden': 'true' }, strip));
+        } else {
+          el.append(h('span', { class: 'odo-c', 'aria-hidden': 'true', text: ch }));
+        }
+      });
+      if (animate && prev == null) {
+        // First render rolls up from zero; later shape changes (9 → 10) snap.
+        for (const [strip] of strips) setDigit(strip, 0, true);
+        void el.offsetWidth;
+        for (const [strip, d] of strips) setDigit(strip, d);
+      } else {
+        for (const [strip, d] of strips) setDigit(strip, d, true);
+      }
+      return;
+    }
+    const digits = [...str].filter((ch) => /\d/.test(ch)).map(Number);
+    el.querySelectorAll('.odo-strip').forEach((strip, i) => setDigit(strip, digits[i], !animate));
+  }
+  function setDigit(strip, d, instant) {
+    if (instant) strip.style.transition = 'none';
+    strip.style.transform = `translateY(${-d * 10}%)`;
+    if (instant) { void strip.offsetWidth; strip.style.transition = ''; }
+  }
+
+  // ── Header: live beacon & hosts ────────────────────────────────────────────
+  const LIVE_LABEL = { connecting: 'Connecting', live: 'Live', reconnecting: 'Reconnecting', offline: 'Offline' };
+  function setLive(state, tip) {
+    $.live.dataset.state = state;
+    $.liveLabel.textContent = LIVE_LABEL[state];
+    $.live.dataset.tip = tip || ({
+      connecting: 'Opening the live event stream…',
+      live: 'Streaming commits in real time',
+      reconnecting: 'Stream interrupted. Reconnecting…',
+      offline: 'Feed server unreachable. Retrying with backoff.',
+    })[state];
+  }
+
+  function renderHosts() {
+    const frag = [];
+    for (const host of S.hosts) {
+      const label = host.label || host.id || 'host';
+      const slots = host.workerSlots;
+      const lines = [
+        `${label} · ${host.online ? 'online' : 'offline'}`,
+        host.lastSeenAt ? `Last seen ${rel(host.lastSeenAt)}` : null,
+        slots ? `Worker slots ${slots.active}/${slots.limit} active · ${slots.remaining} free` : null,
+        [
+          Number.isFinite(host.freeDiskGib) ? `Disk ${Math.round(host.freeDiskGib)} GiB free` : null,
+          Number.isFinite(host.memoryFreePct) ? `Mem ${Math.round(host.memoryFreePct)}% free` : null,
+          Number.isFinite(host.swapUsedGib) ? `Swap ${host.swapUsedGib.toFixed(1)} GiB` : null,
+        ].filter(Boolean).join(' · ') || null,
+        'Click to filter commits by this host',
+      ].filter(Boolean);
+      const pressed = S.filters.host.has(label);
+      frag.push(h('button', {
+        type: 'button',
+        class: `host-pill${host.online ? ' is-online' : ''}${slots && slots.remaining === 0 ? ' is-full' : ''}`,
+        'aria-pressed': String(pressed),
+        dataset: { tip: lines.join('\n') },
+        onclick: () => toggleSet(S.filters.host, label),
+      },
+      h('span', { class: 'dot', 'aria-hidden': 'true' }),
+      h('span', { text: label }),
+      slots ? h('span', { class: 'slots' }, h('b', { text: String(slots.active) }), `/${slots.limit}`) : null));
+    }
+    $.hosts.replaceChildren(...frag);
+  }
+
+  // ── KPI strip ──────────────────────────────────────────────────────────────
+  function renderKpis() {
+    const st = stats();
+    const total = st.totalCommitsLoaded || 0;
+    odo($.kpiCommits, st.commits24h || 0);
+    $.kpiCommitsFoot.replaceChildren('7d ', h('b', { text: fmtInt(st.commits7d) }), ' · loaded ', h('b', { text: fmtInt(total) }));
+
+    odo($.kpiProjects, st.activeProjects24h || 0);
+    $.kpiProjectsFoot.replaceChildren('of ', h('b', { text: fmtInt(S.projects.size) }), ' tracked projects');
+
+    const base = S.tracking ? Math.max(0, total - (st.notRecordedCount || 0)) : total;
+    const gp = pct(st.governedCount || 0, base);
+    odo($.kpiGoverned, st.governedCount || 0);
+    $.kpiGovernedPct.textContent = base ? `${gp}%` : '';
+    $.kpiGovernedMeter.style.width = `${gp}%`;
+    $.kpiGovernedFoot.replaceChildren(
+      S.tracking ? 'of post-tracking commits · ' : 'of loaded commits · ',
+      h('b', { text: fmtInt(st.manualCount) }), ' manual');
+
+    const op = pct(st.offloadedCount || 0, st.governedCount || 0);
+    odo($.kpiOffloaded, st.offloadedCount || 0);
+    $.kpiOffloadedPct.textContent = st.governedCount ? `${op}%` : '';
+    $.kpiOffloadedMeter.style.width = `${op}%`;
+    $.kpiOffloadedFoot.replaceChildren('of governed commits ran on a paired host');
+
+    renderHarnessBar(st);
+    $.footTracking.textContent = S.tracking ? `Decision tracking since ${fullDate(S.tracking)}` : 'Decision tracking not started';
+    $.footGenerated.textContent = S.generatedAt ? `Snapshot ${rel(S.generatedAt)}` : '';
+  }
+
+  function harnessMix(entries) {
+    const merged = new Map();
+    for (const e of entries || []) {
+      const k = normHarness(e.key);
+      const cur = merged.get(k) || { key: k, label: k === 'other' ? (e.label || 'Other') : labelFor(k), count: 0 };
+      cur.count += Number(e.count) || 0;
+      merged.set(k, cur);
+    }
+    return [...merged.values()].filter((e) => e.count > 0).sort((a, b) => ORDER.indexOf(a.key) - ORDER.indexOf(b.key));
+  }
+
+  function renderHarnessBar(st) {
+    const mix = harnessMix(st.harnessBreakdown);
+    const total = mix.reduce((n, e) => n + e.count, 0);
+    $.harnessTotal.textContent = total ? `${fmtInt(total)} commits` : '';
+    const existing = new Map([...$.harnessBar.children].map((el) => [el.dataset.h, el]));
+    const segs = mix.map((e) => {
+      const el = existing.get(e.key) || h('span', { class: 'seg-fill', dataset: { h: e.key }, style: { 'flex-grow': '0' } });
+      el.dataset.tip = `${e.label} · ${fmtInt(e.count)} commits · ${pct(e.count, total)}%`;
+      el.onclick = () => filterByKey(e.key);
+      el.onpointerenter = () => { $.harnessBar.classList.add('has-hover'); el.classList.add('is-hover'); };
+      el.onpointerleave = () => { $.harnessBar.classList.remove('has-hover'); el.classList.remove('is-hover'); };
+      return [el, e.count];
+    });
+    $.harnessBar.replaceChildren(...segs.map(([el]) => el));
+    $.harnessBar.setAttribute('aria-label', mix.map((e) => `${e.label} ${e.count}`).join(', ') || 'No commits yet');
+    requestAnimationFrame(() => segs.forEach(([el, n]) => { el.style.flexGrow = String(n); }));
+
+    $.harnessLegend.replaceChildren(...mix.map((e) => h('button', {
+      type: 'button', class: 'legend-item', dataset: { h: e.key },
+      'aria-pressed': String(isKeyFiltered(e.key)),
+      onclick: () => filterByKey(e.key),
+    }, glyph(HARNESS[e.key] ? HARNESS[e.key].glyph : 'hex'),
+    h('span', { text: e.label }),
+    h('span', { class: 'n' }, h('b', { text: fmtInt(e.count) }), ` · ${pct(e.count, total)}%`))));
+  }
+  function isKeyFiltered(k) {
+    return isHarnessKey(k) ? S.filters.harness.has(k) : S.filters.status === k;
+  }
+  function filterByKey(k) {
+    if (isHarnessKey(k)) toggleSet(S.filters.harness, k);
+    else setStatus(S.filters.status === k ? 'all' : k);
+  }
+
+  // ── Sparkline ──────────────────────────────────────────────────────────────
+  const SW = 148, SH = 44, SP = 4;
+  function sparkPoints(values) {
+    const max = Math.max(1, ...values);
+    const n = values.length;
+    return values.map((v, i) => ({
+      x: SP + (n > 1 ? (i * (SW - SP * 2)) / (n - 1) : (SW - SP * 2) / 2),
+      y: SH - SP - (Math.max(0, v) / max) * (SH - SP * 2 - 4),
+    }));
+  }
+  const f1 = (n) => Math.round(n * 10) / 10;
+  function monoPath(pts) {
+    const n = pts.length;
+    if (n === 0) return '';
+    if (n === 1) return `M${f1(pts[0].x)},${f1(pts[0].y)}`;
+    const dx = [], m = [], t = [];
+    for (let i = 0; i < n - 1; i++) { dx[i] = pts[i + 1].x - pts[i].x; m[i] = (pts[i + 1].y - pts[i].y) / dx[i]; }
+    t[0] = m[0];
+    for (let i = 1; i < n - 1; i++) t[i] = m[i - 1] * m[i] <= 0 ? 0 : (m[i - 1] + m[i]) / 2;
+    t[n - 1] = m[n - 2];
+    for (let i = 0; i < n - 1; i++) {
+      if (m[i] === 0) { t[i] = 0; t[i + 1] = 0; continue; }
+      const a = t[i] / m[i], b = t[i + 1] / m[i], q = a * a + b * b;
+      if (q > 9) { const k = 3 / Math.sqrt(q); t[i] = k * a * m[i]; t[i + 1] = k * b * m[i]; }
+    }
+    let d = `M${f1(pts[0].x)},${f1(pts[0].y)}`;
+    for (let i = 0; i < n - 1; i++) {
+      const hx = dx[i] / 3;
+      d += `C${f1(pts[i].x + hx)},${f1(pts[i].y + t[i] * hx)} ${f1(pts[i + 1].x - hx)},${f1(pts[i + 1].y - t[i + 1] * hx)} ${f1(pts[i + 1].x)},${f1(pts[i + 1].y)}`;
+    }
+    return d;
+  }
+  function sparkDays() {
+    const out = [];
+    const d0 = startOfDay(Date.now());
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(d0 - i * 86400e3);
+      out.push(i === 0 ? 'Today' : d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric' }));
+    }
+    return out;
+  }
+  function buildSpark(values) {
+    const id = `sg${++sparkSeq}`;
+    const line = s('path', { class: 's-line' });
+    const area = s('path', { class: 's-area', fill: `url(#${id})` });
+    const peak = s('circle', { class: 's-peak', r: '3' });
+    const hover = s('circle', { class: 's-hover', r: '3.5' });
+    const svg = s('svg', { class: 'spark', viewBox: `0 0 ${SW} ${SH}`, role: 'img' },
+      s('defs', null, s('linearGradient', { id, x1: '0', y1: '0', x2: '0', y2: '1' },
+        s('stop', { offset: '0%', 'stop-color': 'currentColor', 'stop-opacity': '0.28' }),
+        s('stop', { offset: '100%', 'stop-color': 'currentColor', 'stop-opacity': '0' }))),
+      s('line', { class: 's-base', x1: SP, x2: SW - SP, y1: SH - SP, y2: SH - SP }),
+      area, line, peak, hover);
+    const days = sparkDays();
+    const hits = [];
+    for (let i = 0; i < 7; i++) {
+      const r = s('rect', { class: 's-hit', y: '0', height: String(SH) });
+      r.addEventListener('pointerenter', () => {
+        const pts = sparkPoints(spark.values);
+        hover.setAttribute('cx', f1(pts[i].x));
+        hover.setAttribute('cy', f1(pts[i].y));
+        hover.classList.add('is-on');
+      });
+      r.addEventListener('pointerleave', () => hover.classList.remove('is-on'));
+      hits.push(r);
+      svg.append(r);
+    }
+    const spark = { svg, line, area, peak, hits, days, values: values.slice() };
+    drawSpark(spark, values);
+    return spark;
+  }
+  function drawSpark(spark, values) {
+    spark.values = values.slice();
+    const pts = sparkPoints(values);
+    const d = monoPath(pts);
+    spark.line.setAttribute('d', d);
+    spark.area.setAttribute('d', `${d}L${f1(pts[pts.length - 1].x)},${SH - SP}L${f1(pts[0].x)},${SH - SP}Z`);
+    let pi = 0;
+    values.forEach((v, i) => { if (v >= values[pi]) pi = i; });
+    spark.peak.setAttribute('cx', f1(pts[pi].x));
+    spark.peak.setAttribute('cy', f1(pts[pi].y));
+    spark.peak.style.opacity = values[pi] > 0 ? '1' : '0';
+    const step = pts.length > 1 ? pts[1].x - pts[0].x : SW;
+    spark.hits.forEach((r, i) => {
+      const p = pts[i] || pts[pts.length - 1];
+      r.setAttribute('x', f1(p.x - step / 2));
+      r.setAttribute('width', f1(step));
+      const v = Math.round(values[i] || 0);
+      r.dataset.tip = `${spark.days[i]} · ${v} commit${v === 1 ? '' : 's'}`;
+    });
+    const total = values.reduce((a, b) => a + b, 0);
+    spark.svg.setAttribute('aria-label', `7-day activity, ${Math.round(total)} commits, peak ${Math.round(values[pi] || 0)}`);
+  }
+  function morphSpark(spark, to) {
+    const from = spark.values.slice();
+    if (!animOK() || from.length !== to.length) { drawSpark(spark, to); return; }
+    cancelAnimationFrame(spark.raf);
+    const t0 = performance.now();
+    const dur = 750;
+    const step = (now) => {
+      const p = Math.min(1, (now - t0) / dur);
+      const e = 1 - Math.pow(1 - p, 4);
+      drawSpark(spark, from.map((v, i) => v + (to[i] - v) * e));
+      if (p < 1) spark.raf = requestAnimationFrame(step);
+      else drawSpark(spark, to);
+    };
+    spark.raf = requestAnimationFrame(step);
+  }
+  function drawIn(spark) {
+    if (!animOK()) return;
+    const len = spark.line.getTotalLength ? spark.line.getTotalLength() : 0;
+    if (!len) return;
+    spark.svg.style.setProperty('--len', String(Math.ceil(len)));
+    spark.svg.classList.add('is-drawing');
+    setTimeout(() => spark.svg.classList.remove('is-drawing'), 1200);
+  }
+
+  // ── Project constellation ──────────────────────────────────────────────────
+  const sparkOf = (p) => {
+    const v = Array.isArray(p.sparkline7d) ? p.sparkline7d.slice(-7).map((n) => Number(n) || 0) : [];
+    while (v.length < 7) v.unshift(0);
+    return v;
+  };
+  function dominantHarness(p) {
+    const mix = harnessMix(p.harnessMix);
+    if (!mix.length) return 'other';
+    return mix.reduce((a, b) => (b.count > a.count ? b : a)).key;
+  }
+
+  function buildProjectCard(p) {
+    const el = h('article', {
+      class: 'pcard', tabindex: '0', role: 'button', dataset: { key: p.key },
+      onclick: () => focusProject(el.dataset.key),
+      onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); focusProject(el.dataset.key); } },
+    });
+    const state = { el, spark: null, count: null };
+    S.pcards.set(p.key, state);
+    return state;
+  }
+
+  function fillProjectCard(state, p, { lead }) {
+    const { el } = state;
+    el.classList.toggle('is-lead', !!lead);
+    el.dataset.h = dominantHarness(p);
+    el.classList.toggle('is-focused', S.filters.project === p.key);
+    el.setAttribute('aria-pressed', String(S.filters.project === p.key));
+    el.setAttribute('aria-label', `${projectName(p)}: ${p.commits24h || 0} commits in 24 hours. Select to focus the timeline.`);
+
+    const values = sparkOf(p);
+    const fresh = !state.spark;
+    if (fresh) state.spark = buildSpark(values);
+    else if (values.join() !== state.spark.values.join()) morphSpark(state.spark, values);
+
+    if (!state.count) state.count = h('span', { class: 'num' });
+    odo(state.count, p.commits24h || 0);
+
+    const sum = p.summary || {};
+    const hot = ts(p.lastCommitAt) && Date.now() - ts(p.lastCommitAt) < 60 * 60e3;
+    const head = h('header', { class: 'p-head' },
+      h('div', { class: 'p-title' },
+        h('h3', { class: 'p-name', text: projectName(p) }),
+        h('div', { class: 'p-sub' },
+          ...(p.hosts || []).slice(0, 3).map((hl) => h('span', { class: 'mini-pill' }, icon('server', 11), h('span', { text: hl }))),
+          p.defaultBranch ? h('span', { class: 'mini-pill branch', text: p.defaultBranch }) : null,
+          Number(p.activeBranches) > 1 ? h('span', { class: 'mini-pill', text: `${p.activeBranches} branches` }) : null)),
+      h('time', { class: `p-recency${hot ? ' is-hot' : ''}`, datetime: p.lastCommitAt || '', dataset: { ts: p.lastCommitAt || '', tip: fullDate(p.lastCommitAt) }, text: rel(p.lastCommitAt) }));
+
+    const figure = h('div', { class: 'p-figure' },
+      h('div', { class: 'p-count' }, state.count,
+        h('span', { class: 'lbl' }, 'commits · 24h  ·  7d ', h('b', { text: fmtInt(p.commits7d) }))),
+      state.spark.svg);
+
+    const highlights = (sum.highlights || []).filter(Boolean).slice(0, 3);
+    const summary = sum.text
+      ? h('p', { class: 'p-summary', text: sum.text })
+      : h('p', { class: 'p-summary is-empty', text: 'No recent changes summarized yet.' });
+    const meta = h('div', { class: 'p-meta' },
+      has(sum.commitCount) ? h('span', { text: `${fmtInt(sum.commitCount)} commits` }) : null,
+      has(sum.filesChanged) ? h('span', { text: `${fmtInt(sum.filesChanged)} files` }) : null,
+      has(sum.insertions) || has(sum.deletions)
+        ? h('span', null, h('span', { class: 'add', text: `+${fmtInt(sum.insertions)}` }), ' ', h('span', { class: 'del', text: `−${fmtInt(sum.deletions)}` }))
+        : null,
+      sum.updatedAt ? h('span', { class: 'mode', dataset: { tip: `Summary mode: ${sum.mode || 'unknown'}` }, text: `${sum.mode === 'llm' ? 'AI summary' : 'Summary'} · ${rel(sum.updatedAt)}` }) : null);
+
+    const mixList = harnessMix(p.harnessMix);
+    const mixTotal = mixList.reduce((n, e) => n + e.count, 0);
+    const mix = h('div', { class: 'p-mix', role: 'img', 'aria-label': mixList.map((e) => `${e.label} ${e.count}`).join(', ') || 'No harness data' },
+      ...mixList.map((e) => h('span', {
+        class: 'mix-seg', dataset: { h: e.key, tip: `${e.label} · ${e.count} · ${pct(e.count, mixTotal)}%` }, style: { 'flex-grow': String(e.count) },
+      })));
+
+    const parts = [head, figure, summary];
+    if (highlights.length) parts.push(h('ul', { class: 'p-highlights' }, ...highlights.map((t) => h('li', { text: t, title: t }))));
+    parts.push(meta, mix);
+    el.replaceChildren(...parts);
+    return fresh;
+  }
+
+  function renderProjects({ pulse, initial = false } = {}) {
+    const grid = $.pgrid;
+    grid.setAttribute('aria-busy', 'false');
+    const list = [...S.projects.values()].sort((a, b) => (ts(b.lastCommitAt) - ts(a.lastCommitAt)) || projectName(a).localeCompare(projectName(b)));
+    if (!list.length) {
+      grid.replaceChildren(h('div', { class: 'empty', style: { 'margin-left': '0', 'grid-column': '1 / -1' } },
+        h('h3', { text: 'No projects yet' }), h('p', { text: 'Projects appear as soon as the feed finds commits.' })));
+      return;
+    }
+    const states = list.map((p) => S.pcards.get(p.key) || buildProjectCard(p));
+    const before = initial ? null : measure(states.map((st) => st.el));
+    const fresh = list.map((p, i) => fillProjectCard(states[i], p, { lead: i === 0 && list.length > 2 }));
+    for (const [k, st] of S.pcards) if (!S.projects.has(k)) { st.el.remove(); S.pcards.delete(k); }
+    grid.replaceChildren(...states.map((st) => st.el));
+    grid.classList.toggle('has-focus', !!S.filters.project);
+    $.projectsNote.textContent = `${list.length} project${list.length === 1 ? '' : 's'} · latest activity first. Select one to focus the timeline.`;
+
+    if (before) flip(before, states.map((st) => st.el), (el) => fadeIn(el));
+    else staggerIn(states.map((st) => st.el));
+    states.forEach((st, i) => { if (fresh[i]) drawIn(st.spark); });
+
+    if (pulse) {
+      const st = S.pcards.get(pulse.key);
+      if (st) {
+        st.el.style.setProperty('--pulse', `var(--c-${pulse.h})`);
+        st.el.classList.remove('is-arriving');
+        void st.el.offsetWidth;
+        st.el.classList.add('is-arriving');
+        clearTimeout(st.pulseTimer);
+        st.pulseTimer = setTimeout(() => { st.el.classList.remove('is-arriving'); st.el.style.removeProperty('--pulse'); }, 2500);
+      }
+    }
+  }
+
+  function focusProject(key) {
+    S.filters.project = S.filters.project === key ? null : key;
+    S.limit = PAGE;
+    for (const [k, st] of S.pcards) {
+      st.el.classList.toggle('is-focused', k === S.filters.project);
+      st.el.setAttribute('aria-pressed', String(k === S.filters.project));
+    }
+    $.pgrid.classList.toggle('has-focus', !!S.filters.project);
+    renderFocus();
+    renderTimeline();
+  }
+
+  // ── Filters ────────────────────────────────────────────────────────────────
+  function toggleSet(set, v) {
+    if (set.has(v)) set.delete(v); else set.add(v);
+    S.limit = PAGE;
+    renderFilters();
+    renderHosts();
+    renderHarnessBar(stats());
+    renderTimeline();
+  }
+  function setStatus(k) {
+    S.filters.status = k;
+    S.limit = PAGE;
+    renderFilters();
+    renderHarnessBar(stats());
+    renderTimeline();
+  }
+  function clearFilters() {
+    S.filters.q = '';
+    $.search.value = '';
+    S.filters.harness.clear();
+    S.filters.host.clear();
+    S.filters.status = 'all';
+    S.filters.project = null;
+    S.limit = PAGE;
+    for (const st of S.pcards.values()) { st.el.classList.remove('is-focused'); st.el.setAttribute('aria-pressed', 'false'); }
+    $.pgrid.classList.remove('has-focus');
+    renderFilters();
+    renderHosts();
+    renderHarnessBar(stats());
+    renderFocus();
+    renderTimeline();
+  }
+  const anyFilter = () => !!(S.filters.q || S.filters.harness.size || S.filters.host.size || S.filters.status !== 'all' || S.filters.project);
+
+  function renderFilters() {
+    const all = [...S.commits.values()];
+    const counts = { all: all.length, governed: 0, manual: 0, ungoverned_agent: 0, not_recorded: 0 };
+    const harnessCounts = new Map();
+    const hostSet = new Set(S.hosts.map((x) => x.label).filter(Boolean));
+    for (const c of all) {
+      const k = classKey(c);
+      if (isHarnessKey(k)) { counts.governed++; harnessCounts.set(k, (harnessCounts.get(k) || 0) + 1); } else counts[k]++;
+      for (const x of hostsOf(c)) hostSet.add(x);
+    }
+
+    const seg = STATUS_FILTERS.filter((f) => !f.optional || counts[f.key] > 0 || S.filters.status === f.key).map((f) => h('button', {
+      type: 'button', role: 'radio', 'aria-checked': String(S.filters.status === f.key),
+      onclick: () => setStatus(f.key),
+    }, f.label, h('span', { class: 'n', text: fmtInt(counts[f.key]) })));
+    $.statusFilter.replaceChildren(...seg);
+
+    const keys = [...new Set([...harnessCounts.keys(), ...S.filters.harness])].sort((a, b) => ORDER.indexOf(a) - ORDER.indexOf(b));
+    $.harnessFilter.replaceChildren(...(keys.length > 0 ? keys.map((k) => h('button', {
+      type: 'button', class: 'fpill', dataset: { h: k }, 'aria-pressed': String(S.filters.harness.has(k)),
+      onclick: () => toggleSet(S.filters.harness, k),
+    }, glyph(HARNESS[k] ? HARNESS[k].glyph : 'hex'), h('span', { text: labelFor(k) }))) : []));
+
+    const hosts = [...new Set([...hostSet, ...S.filters.host])].sort((a, b) => a.localeCompare(b));
+    $.hostFilter.replaceChildren(...(hosts.length > 1 || S.filters.host.size ? hosts.map((x) => h('button', {
+      type: 'button', class: 'fpill', 'aria-pressed': String(S.filters.host.has(x)),
+      onclick: () => toggleSet(S.filters.host, x),
+    }, s('svg', { class: 'host-ico', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, s('path', { d: ICONS.server, fill: 'none', stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round' })), h('span', { text: x }))) : []));
+  }
+
+  function renderFocus() {
+    const key = S.filters.project;
+    if (!key) {
+      $.focusRow.hidden = !anyFilter();
+      if (anyFilter()) $.focusRow.replaceChildren(h('button', { type: 'button', class: 'clear-link', text: 'Clear all filters', onclick: clearFilters }));
+      else $.focusRow.replaceChildren();
+      return;
+    }
+    const p = S.projects.get(key);
+    $.focusRow.hidden = false;
+    $.focusRow.replaceChildren(
+      h('span', { class: 'focus-pill' },
+        h('span', { class: 'k', text: 'Showing:' }),
+        h('strong', { text: p ? projectName(p) : key }),
+        h('button', { type: 'button', 'aria-label': 'Show all projects', dataset: { tip: 'Show all projects' }, onclick: () => focusProject(key) }, icon('x', 12))),
+      h('button', { type: 'button', class: 'clear-link', text: 'Clear all filters', onclick: clearFilters }));
+  }
+
+  function matches(c) {
+    const f = S.filters;
+    if (f.project && c.projectKey !== f.project) return false;
+    const k = classKey(c);
+    if (f.status === 'governed' && !isHarnessKey(k)) return false;
+    if (f.status !== 'all' && f.status !== 'governed' && k !== f.status) return false;
+    if (f.harness.size && !f.harness.has(k)) return false;
+    if (f.host.size) {
+      const hs = hostsOf(c);
+      if (![...f.host].some((x) => hs.has(x))) return false;
+    }
+    if (f.q) {
+      const p = c.provenance || {};
+      const hay = [c.subject, c.body, c.authorName, c.sha, c.projectName, c.projectKey, c.originHost,
+        ...(c.branches || []), ...(c.sourceHosts || []), p.model, p.modelId, p.harnessLabel, p.harness, p.reasonText, p.effort, p.decisionId, p.dispatchId]
+        .filter(Boolean).join('\n').toLowerCase();
+      for (const term of f.q.toLowerCase().split(/\s+/).filter(Boolean)) if (!hay.includes(term)) return false;
+    }
+    return true;
+  }
+  const sortedCommits = () => [...S.commits.values()].sort((a, b) => ts(b.committedAt) - ts(a.committedAt));
+
+  // ── Commit cards ───────────────────────────────────────────────────────────
+  function badgeFor(c) {
+    const p = c.provenance || {};
+    const k = classKey(c);
+    const kids = [glyph(HARNESS[k] ? HARNESS[k].glyph : 'hex')];
+    if (isHarnessKey(k)) {
+      kids.push(h('span', { class: 'h-name', text: p.harnessLabel || labelFor(k, p.harness) }));
+      const model = p.model || p.modelId;
+      if (model) kids.push(h('span', { class: 'sep', text: '·' }), h('span', { class: 'model', text: model }));
+      if (p.effort) kids.push(h('span', { class: 'sep', text: '·' }), h('span', { class: 'effort', text: p.effort }));
+    } else {
+      kids.push(h('span', { class: 'h-name', text: HARNESS[k].label }));
+      if (k === 'ungoverned_agent' && (p.harnessLabel || p.model)) {
+        kids.push(h('span', { class: 'sep', text: '·' }), h('span', { class: 'model', text: [p.harnessLabel, p.model].filter(Boolean).join(' ') }));
+      }
+    }
+    const tip = isHarnessKey(k)
+      ? [p.harnessLabel || labelFor(k), p.modelId || p.model, p.effort && `effort ${p.effort}`, p.tier && `tier ${p.tier}`].filter(Boolean).join(' · ')
+      : ({ manual: 'Committed by the owner. No governor decision.', ungoverned_agent: 'Agent commit outside the governor. No governor decision.', not_recorded: 'No governor record for this commit.' })[k];
+    return h('span', { class: 'badge', dataset: { h: k, tip } }, ...kids);
+  }
+
+  function whyFor(c) {
+    const p = c.provenance || {};
+    const k = classKey(c);
+    let head, text, quiet = false;
+    if (isHarnessKey(k)) {
+      head = 'Why this model & harness';
+      text = p.reasonText || 'The governor recorded a decision for this commit, but no reason text was saved with it.';
+      quiet = !p.reasonText;
+    } else if (k === 'manual') {
+      head = 'No governor decision · owner commit';
+      text = p.reasonText || 'Committed directly by the owner, outside any dispatch, so there is no routing decision to show.';
+      quiet = true;
+    } else if (k === 'ungoverned_agent') {
+      head = 'No governor decision · ungoverned agent';
+      text = p.reasonText || 'An agent made this commit without going through the governor, so no model or harness choice was recorded.';
+      quiet = true;
+    } else {
+      head = S.tracking && ts(c.committedAt) < ts(S.tracking) ? 'Pre-tracking · not recorded' : 'Not recorded';
+      text = p.reasonText || (S.tracking && ts(c.committedAt) < ts(S.tracking)
+        ? `This commit predates decision tracking (started ${fullDate(S.tracking)}). No record exists and nothing is inferred.`
+        : 'No governor record was captured for this commit. Nothing is inferred.');
+      quiet = true;
+    }
+
+    const chips = [];
+    if (isHarnessKey(k)) {
+      if (p.jevCalled) {
+        const cp = confPct(p.jevConfidence);
+        chips.push(h('span', { class: 'tchip jev', dataset: { tip: [p.jevModel || 'TypeSafe Jev', p.jevTier && `tier ${p.jevTier}`, cp != null && `confidence ${cp}%`].filter(Boolean).join(' · ') } },
+          'TypeSafe Jev',
+          cp != null ? h('span', { class: 'mini-meter', 'aria-hidden': 'true' }, h('span', { style: { width: `${cp}%` } })) : null,
+          cp != null ? h('b', { text: `${cp}%` }) : null));
+      }
+      if (p.redirectFrom) chips.push(h('span', { class: 'tchip redirect', dataset: { tip: p.redirectReason || 'Redirected by policy' } }, 'Policy redirect ', h('b', { text: `${p.redirectFrom} → ${p.model || p.modelId || '?'}` })));
+      if (p.autoOffloaded) chips.push(h('span', { class: 'tchip offload', dataset: { tip: `Ran on ${c.originHost || 'a paired host'}` } }, icon('offload', 11), 'Auto-offloaded'));
+      if (p.overrideUsed) chips.push(h('span', { class: 'tchip override', text: 'Override' }));
+      if (p.tier) chips.push(h('span', { class: 'tchip' }, 'Tier ', h('b', { text: String(p.tier) })));
+      if (p.downgradeReason) chips.push(h('span', { class: 'tchip redirect', dataset: { tip: p.downgradeReason }, text: 'Downgraded' }));
+      if (p.fallbackReason) chips.push(h('span', { class: 'tchip redirect', dataset: { tip: p.fallbackReason }, text: 'Fallback' }));
+    }
+    return h('div', { class: `why${quiet ? ' is-quiet' : ''}`, dataset: { kind: isHarnessKey(k) ? 'governed' : k } },
+      h('div', { class: 'why-head' }, isHarnessKey(k) ? icon('compass', 13) : icon('info', 13), h('span', { text: head })),
+      h('p', { class: 'why-text', text }),
+      h('div', { class: 'why-chips' }, ...chips));
+  }
+
+  function diffFor(ds) {
+    if (!ds) return null;
+    const ins = Number(ds.insertions) || 0, del = Number(ds.deletions) || 0, files = Number(ds.files) || 0;
+    const total = ins + del;
+    const blocks = [];
+    const filled = total ? Math.max(1, Math.min(5, Math.round(Math.log10(total + 1) * 2))) : 0;
+    const add = total ? Math.round((ins / total) * filled) : 0;
+    for (let i = 0; i < 5; i++) blocks.push(h('i', { class: i < add ? 'a' : i < filled ? 'd' : null }));
+    return h('span', { class: 'diff', dataset: { tip: `${fmtInt(ins)} insertions · ${fmtInt(del)} deletions · ${fmtInt(files)} files` } },
+      h('span', { class: 'add', text: `+${fmtInt(ins)}` }), h('span', { class: 'del', text: `−${fmtInt(del)}` }),
+      h('span', { text: `· ${fmtInt(files)} file${files === 1 ? '' : 's'}` }),
+      h('span', { class: 'diffbar', 'aria-hidden': 'true' }, ...blocks));
+  }
+
+  function shaButton(c) {
+    const label = c.shortSha || String(c.sha || '').slice(0, 7);
+    const btn = h('button', { type: 'button', class: 'sha', 'aria-label': `Copy commit SHA ${label}`, dataset: { tip: 'Copy full SHA' } },
+      label, h('span', { class: 'copied', 'aria-hidden': 'true', text: 'Copied' }));
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const ok = await copyText(c.sha || label);
+      if (!ok) { toast('Copy failed. Select the SHA manually.', 'error'); return; }
+      btn.classList.add('is-copied');
+      clearTimeout(btn._t);
+      btn._t = setTimeout(() => btn.classList.remove('is-copied'), 1300);
+    });
+    return btn;
+  }
+  async function copyText(text) {
+    try { await navigator.clipboard.writeText(text); return true; } catch { /* fall through */ }
+    const ta = h('textarea', { style: { position: 'fixed', opacity: '0', left: '-999px' } });
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
+    ta.remove();
+    return ok;
+  }
+
+  function buildCommit(c) {
+    const key = keyOf(c);
+    const k = classKey(c);
+    const p = c.provenance || {};
+    const drawerId = `drawer-${++drawerSeq}`;
+    const branches = (c.branches || []).filter(Boolean);
+    const branch = c.isMain ? (branches.find((b) => b === 'main' || b === 'master') || branches[0] || 'main') : branches[0];
+    const project = S.projects.get(c.projectKey);
+    const hostTip = [c.originHost && `Origin: ${c.originHost}`, (c.sourceHosts || []).length && `Seen on: ${c.sourceHosts.join(', ')}`, p.autoOffloaded && 'Auto-offloaded to a paired host'].filter(Boolean).join('\n');
+
+    const inspect = h('button', { type: 'button', class: 'inspect', 'aria-expanded': 'false', 'aria-controls': drawerId },
+      icon('chevron', 14), h('span', { text: 'Inspect trace & files' }), h('span', { class: 'hint', text: fullDate(c.committedAt) }));
+    inspect.querySelector('svg').classList.add('chev');
+    const drawerBody = h('div', { class: 'drawer-body' });
+    const drawer = h('div', { class: 'drawer', id: drawerId, role: 'region', 'aria-label': 'Decision trace and changed files' }, h('div', { class: 'drawer-clip' }, drawerBody));
+    const relEl = h('time', { class: 'rel', datetime: c.committedAt || '', dataset: { ts: c.committedAt || '', tip: fullDate(c.committedAt) }, text: rel(c.committedAt) });
+    const clockEl = h('div', { class: 'clock', 'aria-hidden': 'true' });
+
+    const card = h('article', { class: 'ccard' },
+      h('div', { class: 'c-top' },
+        badgeFor(c),
+        c.originHost ? h('span', { class: 'chip host', dataset: { tip: hostTip } }, icon('server', 12), h('span', { text: c.originHost }), p.autoOffloaded ? h('span', { class: 'off', text: '↗' }) : null) : null,
+        h('button', {
+          type: 'button', class: 'chip project', dataset: { tip: 'Focus this project' },
+          onclick: (e) => { e.stopPropagation(); focusProject(c.projectKey); },
+        }, icon('folder', 12), h('span', { text: c.projectName || projectName(project) })),
+        branch ? h('span', { class: `chip branch${c.isMain ? ' is-main' : ''}`, dataset: { tip: branches.length ? `Branches: ${branches.join(', ')}` : null } },
+          icon('branch', 12), h('span', { text: branch }), branches.length > 1 ? h('span', { class: 'more', text: ` +${branches.length - 1}` }) : null) : null,
+        h('span', { class: 'spacer' }),
+        diffFor(c.diffstat),
+        shaButton(c),
+        relEl),
+      h('div', { class: 'c-main' },
+        h('h3', { class: 'c-subject', text: c.subject || '(no subject)' }),
+        c.authorName ? h('div', { class: 'c-author' }, 'by ', h('b', { text: c.authorName })) : null),
+      whyFor(c),
+      inspect,
+      drawer);
+
+    const li = h('li', { class: 'commit', dataset: { h: k, key } }, clockEl, h('span', { class: 'node', 'aria-hidden': 'true' }, glyph(HARNESS[k] ? HARNESS[k].glyph : 'hex')), card);
+    const entry = { li, c, inspect, drawerBody, relEl, clockEl, open: false, loaded: false };
+
+    const toggle = () => toggleDrawer(entry);
+    inspect.addEventListener('click', (e) => { e.stopPropagation(); toggle(); });
+    card.addEventListener('click', (e) => {
+      if (e.target instanceof Element && e.target.closest('button, a, input, .drawer')) return;
+      const sel = window.getSelection && window.getSelection();
+      if (sel && String(sel).length > 0) return;
+      toggle();
+    });
+    setClock(entry);
+    S.cards.set(key, entry);
+    return entry;
+  }
+
+  function setClock(entry) {
+    const g = groupOf(entry.c.committedAt);
+    const kids = [h('span', { text: clockOf(entry.c.committedAt) })];
+    if (g === 'earlier' || g === 'yesterday') kids.push(h('small', { text: dayOf(entry.c.committedAt) }));
+    entry.clockEl.replaceChildren(...kids);
+  }
+
+  function toggleDrawer(entry) {
+    entry.open = !entry.open;
+    entry.li.classList.toggle('is-open', entry.open);
+    entry.inspect.setAttribute('aria-expanded', String(entry.open));
+    if (entry.open && !entry.loaded) loadDrawer(entry);
+  }
+
+  async function loadDrawer(entry) {
+    entry.drawerBody.replaceChildren(h('div', { class: 'd-loading', 'aria-label': 'Loading trace' }, h('i'), h('i'), h('i')));
+    try {
+      const detail = await getDetail(entry.c);
+      entry.loaded = true;
+      entry.drawerBody.replaceChildren(drawerContent(entry.c, detail));
+      requestAnimationFrame(() => entry.drawerBody.querySelectorAll('[data-w]').forEach((el) => { el.style.width = el.dataset.w; }));
+    } catch (err) {
+      entry.drawerBody.replaceChildren(h('div', { class: 'd-error', role: 'alert' },
+        h('span', { text: `Could not load the trace (${err && err.message ? err.message : 'network error'}).` }),
+        h('button', { type: 'button', class: 'btn', text: 'Retry', onclick: (e) => { e.stopPropagation(); loadDrawer(entry); } })));
+    }
+  }
+
+  function getDetail(c) {
+    const key = keyOf(c);
+    if (!S.detail.has(key)) {
+      const req = fetchJSON(`${API}/commit/${encodeURIComponent(c.projectKey)}/${encodeURIComponent(c.sha)}`);
+      S.detail.set(key, req);
+      req.catch(() => S.detail.delete(key));
+    }
+    return S.detail.get(key);
+  }
+
+  function drawerContent(c, d) {
+    const p = Object.assign({}, c.provenance || {}, (d && d.provenance) || {});
+    const k = classKey({ provenance: p });
+    const body = (d && d.body) || c.body;
+    const facts = [];
+    const fact = (label, value, mono) => { if (has(value)) facts.push(h('dt', { text: label }), h('dd', { class: mono ? 'mono' : null }, value)); };
+
+    if (isHarnessKey(k)) {
+      fact('Harness', p.harnessLabel || labelFor(k, p.harness));
+      fact('Model', p.modelId && p.model && p.modelId !== p.model ? `${p.model} (${p.modelId})` : (p.modelId || p.model), true);
+      fact('Effort', p.effort, true);
+      fact('Tier', p.tier, true);
+      fact('Origin', p.origin);
+      if (p.redirectFrom) fact('Redirect', h('span', null, h('span', { text: p.redirectFrom }), h('span', { class: 'arrow', text: '→' }), h('span', { text: p.model || p.modelId || '?' }), p.redirectReason ? h('span', { text: ` · ${p.redirectReason}` }) : null));
+      fact('Downgrade', p.downgradeReason);
+      fact('Fallback', p.fallbackReason);
+      fact('Override', p.overrideUsed ? 'Yes, owner override applied' : null);
+      fact('Offload', p.autoOffloaded ? `Auto-offloaded${c.originHost ? ` to ${c.originHost}` : ''}` : null);
+      if (p.jevCalled) {
+        fact('Jev', [p.jevModel || 'TypeSafe Jev', p.jevTier && `tier ${p.jevTier}`].filter(Boolean).join(' · '), true);
+        const cp = confPct(p.jevConfidence);
+        if (cp != null) {
+          fact('Confidence', h('span', { class: 'conf' },
+            h('span', { class: 'conf-bar', role: 'meter', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(cp), 'aria-label': 'Jev confidence' }, h('span', { dataset: { w: `${cp}%` } })),
+            h('b', { class: 'mono', text: `${cp}%` })));
+        }
+        fact('Latency', fmtMs(p.jevLatencyMs), true);
+        fact('Jev cost', fmtUsd(p.jevCostUsd), true);
+      }
+      fact('Decision', p.decisionId, true);
+      fact('Dispatch', p.dispatchId, true);
+      fact('Matched by', p.matchSource, true);
+    } else {
+      fact('Status', HARNESS[k].label);
+      fact('Matched by', p.matchSource, true);
+      fact('Committed', fullDate(c.committedAt));
+      if (S.tracking) fact('Tracking since', fullDate(S.tracking));
+    }
+
+    const factors = (p.reasonFactors || []).filter(Boolean);
+    const traceSec = h('section', { class: 'd-sec' },
+      h('h4', null, isHarnessKey(k) ? 'Governor decision trace' : 'Provenance'),
+      facts.length ? h('dl', { class: 'facts' }, ...facts) : h('p', { class: 'd-empty', text: 'No decision fields were recorded.' }));
+    const factorSec = isHarnessKey(k) ? h('section', { class: 'd-sec' },
+      h('h4', null, 'Reason factors ', h('span', { class: 'n', text: factors.length ? String(factors.length) : '' })),
+      factors.length ? h('ul', { class: 'factors' }, ...factors.map((t) => h('li', { text: t }))) : h('p', { class: 'd-empty', text: 'The decision recorded no individual factors.' })) : null;
+    const bodySec = body ? h('section', { class: 'd-sec' }, h('h4', null, 'Commit message'), h('pre', { class: 'body-text', text: body })) : null;
+
+    const files = (d && Array.isArray(d.files)) ? d.files : [];
+    const maxChange = Math.max(1, ...files.map((f) => (Number(f.insertions) || 0) + (Number(f.deletions) || 0)));
+    const filesSec = h('section', { class: 'd-sec' },
+      h('h4', null, 'Changed files ', h('span', { class: 'n', text: files.length ? String(files.length) : '' })),
+      files.length ? h('ul', { class: 'files' }, ...files.map((f) => {
+        const ins = Number(f.insertions) || 0, del = Number(f.deletions) || 0;
+        const path = String(f.path || '');
+        const cut = path.lastIndexOf('/');
+        const st = String(f.status || 'M').charAt(0).toUpperCase();
+        const width = ((ins + del) / maxChange) * 100;
+        return h('li', { class: 'file' },
+          h('span', { class: 'fstat', dataset: { s: st, tip: ({ A: 'Added', D: 'Deleted', R: 'Renamed', M: 'Modified', C: 'Copied' })[st] || f.status } , text: st }),
+          h('span', { class: 'fpath', title: path },
+            cut >= 0 ? h('span', { class: 'dir' }, h('bdi', { text: path.slice(0, cut + 1) })) : null,
+            h('span', { class: 'base', text: cut >= 0 ? path.slice(cut + 1) : path })),
+          h('span', { class: 'fnums' }, h('span', { class: 'add', text: `+${fmtInt(ins)}` }), h('span', { class: 'del', text: `−${fmtInt(del)}` })),
+          h('span', { class: 'fbar', 'aria-hidden': 'true', style: { width: `${Math.max(6, width)}%` } },
+            ins ? h('span', { class: 'a', style: { flex: String(ins) } }) : null,
+            del ? h('span', { class: 'd', style: { flex: String(del) } }) : null));
+      })) : h('p', { class: 'd-empty', text: 'No file list is available for this commit.' }));
+
+    return h('div', { class: 'd-grid' },
+      h('div', null, bodySec, traceSec, factorSec),
+      h('div', null, filesSec));
+  }
+
+  // ── Timeline render with FLIP ──────────────────────────────────────────────
+  function measure(els) {
+    const m = new Map();
+    for (const el of els) if (el && el.isConnected) m.set(el, el.getBoundingClientRect());
+    return m;
+  }
+  const inView = (r) => r.bottom > -40 && r.top < window.innerHeight + 40;
+  function flip(before, els, onEnter) {
+    if (!animOK()) return;
+    for (const el of els) {
+      const a = before.get(el);
+      if (!el.isConnected) continue;
+      const b = el.getBoundingClientRect();
+      if (!a) { if (inView(b) && onEnter) onEnter(el); continue; }
+      const dx = a.left - b.left, dy = a.top - b.top;
+      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
+      if (!inView(a) && !inView(b)) continue;
+      el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }], { duration: 420, easing: EASE });
+    }
+  }
+  function fadeIn(el) {
+    el.animate([{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], { duration: 280, easing: EASE });
+  }
+  function arrive(el) {
+    el.animate([
+      { opacity: 0, transform: 'translateY(-20px) scale(0.985)' },
+      { opacity: 1, transform: 'none' },
+    ], { duration: 620, easing: SPRING, fill: 'backwards' });
+  }
+  function staggerIn(els) {
+    if (!animOK()) return;
+    els.slice(0, STAGGER_CAP).forEach((el, i) => {
+      el.animate([{ opacity: 0, transform: 'translateY(10px)' }, { opacity: 1, transform: 'none' }],
+        { duration: 520, delay: i * 40, easing: EASE, fill: 'backwards' });
+    });
+  }
+
+  function renderTimeline({ arrivals = null, initial = false } = {}) {
+    const stream = $.stream;
+    stream.setAttribute('aria-busy', 'false');
+    const all = sortedCommits();
+    const list = all.filter(matches);
+    $.countBadge.textContent = anyFilter() ? `${fmtInt(list.length)} of ${fmtInt(all.length)} commits` : `${fmtInt(all.length)} commits`;
+
+    const tracked = [...stream.querySelectorAll('.commit, .group-head')];
+    const before = initial ? null : measure(tracked);
+
+    const shown = list.slice(0, S.limit);
+    const now = Date.now();
+    const byGroup = new Map();
+    for (const c of shown) {
+      const g = groupOf(c.committedAt, now);
+      if (!byGroup.has(g)) byGroup.set(g, []);
+      byGroup.get(g).push(c);
+    }
+    S.groupSig = shown.map((c) => groupOf(c.committedAt, now)[0]).join('');
+
+    const sections = [];
+    const liveEls = [];
+    for (const g of GROUPS) {
+      const items = byGroup.get(g.key);
+      if (!items) continue;
+      let ge = S.groupEls.get(g.key);
+      if (!ge) {
+        const count = h('span', { class: 'n' });
+        const head = h('h3', { class: 'group-head' }, h('span', { text: g.label }), count);
+        const ol = h('ol', { class: 'rail' });
+        ge = { section: h('section', { class: 'group', dataset: { group: g.key }, 'aria-label': g.label }, head, ol), head, ol, count };
+        S.groupEls.set(g.key, ge);
+      }
+      ge.count.textContent = String(items.length);
+      const lis = items.map((c) => {
+        const entry = S.cards.get(keyOf(c)) || buildCommit(c);
+        return entry.li;
+      });
+      ge.ol.replaceChildren(...lis);
+      sections.push(ge.section);
+      liveEls.push(ge.head, ...lis);
+    }
+
+    const extra = [];
+    if (!list.length) {
+      extra.push(all.length
+        ? h('div', { class: 'empty' }, h('h3', { text: 'Nothing matches' }), h('p', { text: 'No commits fit the current filters.' }),
+          h('button', { type: 'button', class: 'btn', text: 'Clear filters', onclick: clearFilters }))
+        : h('div', { class: 'empty' }, h('h3', { text: 'Quiet on the wire' }), h('p', { text: 'No commits loaded yet. New commits will glide in here the moment they land.' })));
+    } else if (list.length > shown.length) {
+      extra.push(h('div', { class: 'more-row' }, h('button', {
+        type: 'button', class: 'btn',
+        text: `Show ${fmtInt(Math.min(PAGE, list.length - shown.length))} more · ${fmtInt(list.length - shown.length)} hidden`,
+        onclick: () => { S.limit += PAGE; renderTimeline(); },
+      })));
+    }
+    stream.replaceChildren(...sections, ...extra);
+
+    if (initial) { staggerIn(liveEls.filter((el) => el.classList.contains('commit'))); return; }
+    flip(before, liveEls, (el) => {
+      if (arrivals && el.dataset.key && arrivals.has(el.dataset.key)) arrive(el);
+      else fadeIn(el);
+    });
+    if (arrivals) {
+      for (const key of arrivals) {
+        const entry = S.cards.get(key);
+        if (!entry || !entry.li.isConnected) continue;
+        entry.li.classList.remove('is-new');
+        void entry.li.offsetWidth;
+        entry.li.classList.add('is-new');
+        clearTimeout(entry.newTimer);
+        entry.newTimer = setTimeout(() => entry.li.classList.remove('is-new'), 2600);
+      }
+    }
+  }
+
+  // Keep relative times honest; regroup when a commit ages out of "Just now".
+  function tick() {
+    document.querySelectorAll('[data-ts]').forEach((el) => {
+      const t = rel(el.dataset.ts);
+      if (el.textContent !== t) el.textContent = t;
+    });
+    if (S.generatedAt) $.footGenerated.textContent = `Snapshot ${rel(S.generatedAt)}`;
+    if (!S.loaded) return;
+    const now = Date.now();
+    const shown = sortedCommits().filter(matches).slice(0, S.limit);
+    const sig = shown.map((c) => groupOf(c.committedAt, now)[0]).join('');
+    if (sig !== S.groupSig) {
+      for (const entry of S.cards.values()) setClock(entry);
+      renderTimeline();
+    }
+  }
+
+  // ── Data intake ────────────────────────────────────────────────────────────
+  async function fetchJSON(url, opts) {
+    const res = await fetch(url, Object.assign({ headers: { Accept: 'application/json' }, cache: 'no-store' }, opts));
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const type = res.headers.get('content-type') || '';
+    return type.includes('json') ? res.json() : {};
+  }
+
+  function upsertCommit(c) {
+    if (!c || !c.sha || !c.projectKey) return false;
+    const key = keyOf(c);
+    const known = S.commits.has(key);
+    S.commits.set(key, c);
+    if (known) {
+      // Data refresh for a known commit: rebuild its card so badges stay truthful.
+      const entry = S.cards.get(key);
+      if (entry && JSON.stringify(entry.c) !== JSON.stringify(c)) {
+        const wasOpen = entry.open;
+        S.cards.delete(key);
+        S.detail.delete(key);
+        const fresh = buildCommit(c);
+        if (entry.li.isConnected) entry.li.replaceWith(fresh.li);
+        if (wasOpen) toggleDrawer(fresh);
+      }
+    }
+    return !known;
+  }
+  function upsertProject(p) {
+    if (p && p.key) S.projects.set(p.key, p);
+  }
+
+  function applySnapshot(snap, { animateNew = false } = {}) {
+    S.generatedAt = snap.generatedAt || new Date().toISOString();
+    if ('trackingStartedAt' in snap) S.tracking = snap.trackingStartedAt;
+    S.hosts = Array.isArray(snap.hosts) ? snap.hosts : S.hosts;
+    S.stats = snap.stats || null;
+    if (Array.isArray(snap.projects)) {
+      const keep = new Set(snap.projects.map((p) => p.key));
+      for (const k of [...S.projects.keys()]) if (!keep.has(k)) S.projects.delete(k);
+      snap.projects.forEach(upsertProject);
+    }
+    const fresh = [];
+    for (const c of snap.commits || []) if (upsertCommit(c)) fresh.push(keyOf(c));
+    const first = !S.loaded;
+    S.loaded = true;
+    renderHosts();
+    renderKpis();
+    renderProjects({ initial: first });
+    renderFilters();
+    renderFocus();
+    const arrivals = animateNew && !first && fresh.length > 0 && fresh.length <= 6 ? new Set(fresh) : null;
+    renderTimeline({ initial: first, arrivals });
+    if (arrivals) noteArrivals(arrivals.size);
+  }
+
+  async function loadSnapshot(opts) {
+    const snap = await fetchJSON(`${API}/snapshot`);
+    applySnapshot(snap || {}, opts);
+  }
+
+  function showLoadError(err) {
+    const msg = err && err.message ? err.message : 'network error';
+    const panel = (where) => h('div', { class: 'err-panel', role: 'alert' },
+      h('div', null, h('strong', { text: 'The feed server is not answering. ' }), h('span', { text: `(${msg}) ${where}` })),
+      h('button', { type: 'button', class: 'btn', text: 'Try again', onclick: () => boot2() }));
+    $.pgrid.replaceChildren(panel('Projects will appear once it responds.'));
+    $.stream.replaceChildren(panel('The timeline will fill in automatically.'));
+    $.pgrid.setAttribute('aria-busy', 'false');
+    $.stream.setAttribute('aria-busy', 'false');
+  }
+
+  // ── Live events ────────────────────────────────────────────────────────────
+  function connect() {
+    clearTimeout(S.retryTimer);
+    if (S.es) { try { S.es.close(); } catch { /* ignore */ } }
+    if (typeof EventSource !== 'function') { setLive('offline', 'This browser cannot open a live stream.'); return; }
+    setLive(S.connectedOnce ? 'reconnecting' : 'connecting');
+    let es;
+    try { es = new EventSource(`${API}/events`); } catch { scheduleReconnect(); return; }
+    S.es = es;
+    es.onopen = () => { S.backoff = 1000; S.lastBeat = Date.now(); setLive('live'); };
+    es.onerror = () => {
+      if (es !== S.es) return;
+      if (es.readyState === EventSource.CLOSED) scheduleReconnect();
+      else setLive('reconnecting');
+    };
+    const on = (name, fn) => es.addEventListener(name, (ev) => {
+      if (es !== S.es) return;
+      S.lastBeat = Date.now();
+      if ($.live.dataset.state !== 'live') setLive('live');
+      let data = {};
+      try { data = ev.data ? JSON.parse(ev.data) : {}; } catch { return; }
+      try { fn(data || {}); } catch (err) { console.error(`[commit-pulse] ${name} handler failed`, err); }
+    });
+    on('connected', (d) => {
+      if ('trackingStartedAt' in d) S.tracking = d.trackingStartedAt;
+      // A reconnect may have missed commits: catch up quietly from the snapshot.
+      if (S.connectedOnce && S.loaded) loadSnapshot({ animateNew: true }).catch(() => {});
+      S.connectedOnce = true;
+    });
+    on('commit', onCommit);
+    on('project_updated', (d) => {
+      if (d.project) upsertProject(d.project);
+      if (d.stats) S.stats = d.stats;
+      renderKpis();
+      renderProjects({ pulse: d.project ? { key: d.project.key, h: dominantHarness(d.project) } : null });
+      renderFocus();
+    });
+    on('hosts_updated', (d) => {
+      if (Array.isArray(d.hosts)) S.hosts = d.hosts;
+      if (d.stats) S.stats = d.stats;
+      renderHosts();
+      renderKpis();
+      renderFilters();
+    });
+    on('heartbeat', () => {});
+  }
+
+  function scheduleReconnect() {
+    if (S.es) { try { S.es.close(); } catch { /* ignore */ } S.es = null; }
+    const wait = S.backoff;
+    S.backoff = Math.min(S.backoff * 2, 30000);
+    setLive('offline', `Feed server unreachable. Retrying in ${Math.round(wait / 1000)}s.`);
+    clearTimeout(S.retryTimer);
+    S.retryTimer = setTimeout(connect, wait);
+  }
+
+  function onCommit(d) {
+    const c = d.commit;
+    if (!c) return;
+    if (d.project) upsertProject(d.project);
+    if (d.stats) S.stats = d.stats;
+    const isNew = upsertCommit(c);
+    renderKpis();
+    const k = classKey(c);
+    renderProjects({ pulse: isNew ? { key: c.projectKey, h: k } : null });
+    renderFilters();
+    renderFocus();
+    const key = keyOf(c);
+    renderTimeline({ arrivals: isNew ? new Set([key]) : null });
+    if (isNew) noteArrivals(1, matches(c));
+  }
+
+  function noteArrivals(n, visible = true) {
+    if (visible && window.scrollY > SCROLL_PILL_AT) {
+      S.unseen += n;
+      $.newPillText.textContent = `${S.unseen} new commit${S.unseen === 1 ? '' : 's'}`;
+      if ($.newPill.hidden) $.newPill.hidden = false;
+    }
+    if (document.hidden) {
+      S.hiddenArrivals += n;
+      document.title = `(${S.hiddenArrivals}) Commit Pulse · Usage Governor`;
+    }
+  }
+  function clearUnseen() {
+    S.unseen = 0;
+    $.newPill.hidden = true;
+  }
+
+  // ── Actions ────────────────────────────────────────────────────────────────
+  async function refresh() {
+    if ($.refresh.classList.contains('is-busy')) return;
+    $.refresh.classList.add('is-busy');
+    $.refresh.setAttribute('aria-busy', 'true');
+    try {
+      await fetchJSON(`${API}/refresh`, { method: 'POST' });
+      await loadSnapshot({ animateNew: true });
+      toast('Rescanned. Feed is up to date.');
+    } catch (err) {
+      toast(`Refresh failed: ${err && err.message ? err.message : 'network error'}`, 'error');
+    } finally {
+      $.refresh.classList.remove('is-busy');
+      $.refresh.removeAttribute('aria-busy');
+    }
+  }
+
+  function toggleTheme() {
+    const next = root.dataset.theme === 'light' ? 'dark' : 'light';
+    const apply = () => {
+      root.dataset.theme = next;
+      try { localStorage.setItem(THEME_KEY, next); } catch { /* private mode */ }
+      syncThemeButton();
+    };
+    if (document.startViewTransition && animOK()) document.startViewTransition(apply);
+    else apply();
+  }
+  function syncThemeButton() {
+    const light = root.dataset.theme === 'light';
+    $.theme.setAttribute('aria-label', light ? 'Switch to dark theme' : 'Switch to light theme');
+    $.theme.setAttribute('aria-pressed', String(light));
+  }
+
+  // ── Boot ───────────────────────────────────────────────────────────────────
+  function grab() {
+    const id = (x) => document.getElementById(x);
+    $ = {
+      live: id('live'), liveLabel: id('live-label'), hosts: id('hosts'), refresh: id('refresh'), theme: id('theme'),
+      kpiCommits: id('kpi-commits'), kpiCommitsFoot: id('kpi-commits-foot'),
+      kpiProjects: id('kpi-projects'), kpiProjectsFoot: id('kpi-projects-foot'),
+      kpiGoverned: id('kpi-governed'), kpiGovernedPct: id('kpi-governed-pct'), kpiGovernedMeter: id('kpi-governed-meter'), kpiGovernedFoot: id('kpi-governed-foot'),
+      kpiOffloaded: id('kpi-offloaded'), kpiOffloadedPct: id('kpi-offloaded-pct'), kpiOffloadedMeter: id('kpi-offloaded-meter'), kpiOffloadedFoot: id('kpi-offloaded-foot'),
+      harnessBar: id('harness-bar'), harnessLegend: id('harness-legend'), harnessTotal: id('kpi-harness-total'),
+      pgrid: id('pgrid'), projectsNote: id('projects-note'),
+      timeline: id('timeline'), search: id('search'), statusFilter: id('status-filter'), harnessFilter: id('harness-filter'), hostFilter: id('host-filter'),
+      focusRow: id('focus-row'), stream: id('stream'), countBadge: id('count-badge'),
+      newPill: id('new-pill'), newPillText: id('new-pill-text'), tip: id('tip'), toasts: id('toasts'),
+      footTracking: id('foot-tracking'), footGenerated: id('foot-generated'), cmdbar: id('cmdbar'),
+    };
+  }
+
+  function wire() {
+    $.refresh.addEventListener('click', refresh);
+    $.theme.addEventListener('click', toggleTheme);
+    syncThemeButton();
+    wireTips();
+
+    let qTimer = 0;
+    $.search.addEventListener('input', () => {
+      clearTimeout(qTimer);
+      qTimer = setTimeout(() => {
+        S.filters.q = $.search.value.trim();
+        S.limit = PAGE;
+        renderFocus();
+        renderTimeline();
+      }, 90);
+    });
+    $.search.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { $.search.value = ''; S.filters.q = ''; renderFocus(); renderTimeline(); $.search.blur(); }
+    });
+    document.addEventListener('keydown', (e) => {
+      const t = e.target;
+      const typing = t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
+      if (e.key === '/' && !typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        $.search.focus();
+        $.search.select();
+      } else if (e.key === 'Escape' && !typing && S.filters.project) {
+        focusProject(S.filters.project);
+      }
+    });
+
+    $.newPill.addEventListener('click', () => {
+      clearUnseen();
+      const top = $.timeline.getBoundingClientRect().top + window.scrollY - ($.cmdbar.offsetHeight || 0) - 8;
+      window.scrollTo({ top: Math.max(0, top), behavior: reduced() ? 'auto' : 'smooth' });
+    });
+    window.addEventListener('scroll', () => { if (window.scrollY <= SCROLL_PILL_AT && S.unseen) clearUnseen(); }, { passive: true });
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) { S.hiddenArrivals = 0; document.title = 'Commit Pulse · Usage Governor'; tick(); }
+    });
+    window.addEventListener('online', () => connect());
+    window.addEventListener('offline', () => setLive('offline', 'This device is offline.'));
+
+    const setHeader = () => root.style.setProperty('--header-h', `${$.cmdbar.offsetHeight}px`);
+    setHeader();
+    if (typeof ResizeObserver === 'function') new ResizeObserver(setHeader).observe($.cmdbar);
+    else window.addEventListener('resize', setHeader);
+
+    setInterval(tick, 15000);
+    // Watchdog: a silent stream (no event or heartbeat for 75s) is treated as dead.
+    setInterval(() => {
+      if (S.es && $.live.dataset.state === 'live' && Date.now() - S.lastBeat > 75000) {
+        setLive('reconnecting');
+        connect();
+      }
+    }, 10000);
+  }
+
+  async function boot2() {
+    try {
+      await loadSnapshot();
+    } catch (err) {
+      showLoadError(err);
+    }
+  }
+
+  function boot() {
+    grab();
+    wire();
+    renderFilters();
+    boot2();
+    connect();
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });
+  else boot();
+})();
