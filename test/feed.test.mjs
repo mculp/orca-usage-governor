@@ -154,6 +154,7 @@ test('scanner finds linked and detached worktree commits, branch ancestry and fi
   assert.equal(bySha.get(original).isMain, true);
   assert.equal(bySha.get(renamed).isMain, false);
   assert.deepEqual(bySha.get(renamed).diffstat, { files: 1, insertions: 0, deletions: 0 });
+  assert.deepEqual(bySha.get(renamed).files, ['renamed\tfile.txt']);
   assert.deepEqual(bySha.get(detached).branches, []);
   assert.deepEqual(bySha.get(detached).diffstat, { files: 1, insertions: 1, deletions: 0 });
   assert.equal(bySha.get(detached).body, 'Fixture commit body');
@@ -163,6 +164,19 @@ test('scanner finds linked and detached worktree commits, branch ancestry and fi
   assert.deepEqual(await getCommitDetails(repo, original),
     [{ path: 'source.txt', insertions: 1, deletions: 0, status: 'A' }]);
   assert.equal(await getCommitDetails(repo, 'HEAD'), null);
+});
+
+test('summary classification uses changed paths beyond the scanner file preview', async (t) => {
+  const { repo } = await fixture(t);
+  await mkdir(join(repo, 'src', 'core'), { recursive: true });
+  await writeFile(join(repo, 'src', 'core', 'governor.mjs'), 'export const governor = true;\n');
+  for (let i = 0; i < 20; i++) await writeFile(join(repo, `guide-${i}.md`), 'Fixture documentation\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-m', 'Update governor defaults and documentation');
+  const { commits } = await scanRepo(repo, 1);
+  assert.equal(commits[0].files.length, 20);
+  assert.ok(commits[0].files.every((path) => path.endsWith('.md')));
+  assert.deepEqual(summarizeDeterministically(commits).highlights, ['Governor core · 1 commit (+21 / -0)']);
 });
 
 test('remote provenance joins exact dispatch, normalized session and host-scoped isolated worktree', () => {
@@ -234,6 +248,7 @@ test('main serves the dashboard and streams Git and provenance updates with boun
   recordCommitProvenance({ commitSha: next, committedAt: new Date().toISOString(), env: bindingEnv }, { env });
   const updated = await stream.next(({ type, data }) => type === 'commit' && data.commit.provenance.status === 'governed');
   assert.equal(updated.data.commit.provenance.model, 'fixture-model');
+  assert.equal(updated.data.stats.offloadedCount, 0);
   assert.equal((await fetch(feed.url + '/api/refresh', { method: 'POST' })).status, 200);
 });
 
@@ -261,7 +276,7 @@ test('active and quiet projects keep their own stats and a timeline commit under
   assert.equal(Date.parse(quiet.lastCommitAt), Date.parse('2026-11-08T12:00:00Z'));
   assert.deepEqual(quiet.sparkline7d, Array(7).fill(0));
   assert.deepEqual(quiet.harnessMix, [{ key: 'not_recorded', label: 'Not Recorded', count: 2 }]);
-  assert.match(quiet.summary.text, /Last updated November 8:.*across 2 commits\./);
+  assert.match(quiet.summary.text, /^The latest commit was on November 8\..* \(2 commits\)\.$/);
   const active = snapshot.projects.find(({ name }) => name === 'sample-repo');
   assert.equal(active.commits24h, 3);
   assert.equal(active.commits7d, 3);
@@ -351,6 +366,7 @@ test('collector authenticates all routes and bridges remote-only details, duplic
   assert.equal(remote.originHost, 'Paired');
   assert.equal(remote.provenance.autoOffloaded, true);
   assert.equal(remote.provenance.matchSource, 'dispatch_id');
+  assert.equal(merged.stats.offloadedCount, 1);
   const detail = await fetch(main.url + '/api/commit/' + project + '/' + remoteOnly).then((res) => res.json());
   assert.equal(detail.files[0].path, 'collector.txt');
   assert.equal(detail.provenance.model, 'fixture-model');
@@ -406,7 +422,7 @@ test('collector joins paired Orca session facts with primary decisions and verif
   }
   await mkdir(localEnv.ORCA_GOVERNOR_STATE_DIR);
   await writeFile(join(localEnv.ORCA_GOVERNOR_STATE_DIR, 'decisions.jsonl'), JSON.stringify({
-    action: 'launched', dispatchId: 'paired-launch', decisionId: 'paired-decision',
+    action: 'launched', dispatchId: 'paired-launch', decisionId: 'paired-decision', host: 'paired',
     selected: { id: 'claude/claude-opus-5-5', effort: 'high' }, tier: 'fable_complex', downgradeReason: 'model_redirected'
   }) + '\n');
   const key = 'fixture-key';
@@ -430,14 +446,49 @@ test('collector joins paired Orca session facts with primary decisions and verif
   for (const { sourceHosts } of snapshot.commits) assert.deepEqual(sourceHosts, ['paired']);
   const commits = new Map(snapshot.commits.map((row) => [row.sha, row.provenance]));
   assert.equal(commits.get(historical).matchSource, 'historical_worker_report');
+  assert.equal(commits.get(historical).placementHost, hostRef('paired'));
   assert.equal(commits.get(routed).matchSource, 'orca_session_dispatch');
   assert.equal(commits.get(routed).model, 'claude-opus-5-5');
   assert.deepEqual([commits.get(direct).status, commits.get(direct).harness, commits.get(direct).model, commits.get(direct).effort],
     ['ungoverned_agent', 'antigravity', 'gemini-fixture', 'high']);
   assert.equal(snapshot.stats.governedCount, 2);
+  assert.equal(snapshot.stats.offloadedCount, 2);
   assert.equal(snapshot.stats.ungovernedAgentCount, 1);
   assert.deepEqual(snapshot.stats.harnessBreakdown.find(({ key }) => key === 'ungoverned_agent'),
     { key: 'ungoverned_agent', label: 'Ungoverned Agent', count: 1 });
+});
+
+test('offloaded KPI counts paired placements and paired origins for governed commits only', async (t) => {
+  const { root, repo } = await fixture(t);
+  const env = envAt(root, 'placements');
+  const config = { hosts: { paired: { maxConcurrent: 3 } }, feed: {
+    extraRepos: [{ path: repo }], hostLabels: { local: 'Primary', paired: 'Paired runner' }
+  } };
+  const placements = [
+    { name: 'paired-placement', targetHost: 'paired', host: 'local' },
+    { name: 'paired-origin', targetHost: 'local', host: 'paired' },
+    { name: 'local', targetHost: 'local', host: 'local' },
+    { name: 'unknown', targetHost: 'unconfigured', host: 'unconfigured' },
+    { name: 'automatic', targetHost: 'local', host: 'local', autoOffloaded: true }
+  ];
+  const shas = {};
+  for (const { name, targetHost, host, autoOffloaded = false } of placements) {
+    const sha = shas[name] = await commit(repo, name);
+    recordLaunchBinding({ dispatchId: name, targetHost, autoOffloaded }, { env });
+    recordCommitProvenance({ commitSha: sha, host, env: { ORCA_DISPATCH_ID: name } }, { env });
+  }
+  const manual = await commit(repo, 'Manual paired change');
+  recordCommitProvenance({ commitSha: manual, host: 'paired', env: {} }, { env });
+  const main = await start(t, config, env);
+  const snapshot = await fetch(main.url + '/api/snapshot').then((response) => response.json());
+  assert.equal(snapshot.stats.governedCount, 5);
+  assert.equal(snapshot.stats.manualCount, 1);
+  assert.equal(snapshot.stats.offloadedCount, 3);
+  const bySha = new Map(snapshot.commits.map((row) => [row.sha, row]));
+  assert.equal(bySha.get(shas['paired-placement']).originHost, 'Primary');
+  assert.equal(bySha.get(shas['paired-placement']).provenance.placementHost, hostRef('paired'));
+  assert.equal(bySha.get(shas['paired-origin']).originHost, 'Paired runner');
+  assert.equal(bySha.get(shas['paired-origin']).provenance.placementHost, 'local');
 });
 
 test('a failing event stream keeps authenticated collectors online while snapshots are reachable', async (t) => {
@@ -479,7 +530,7 @@ test('summaries stay deterministic and never send repository data to OpenRouter'
   assert.equal(summary.mode, 'deterministic');
   assert.equal(summary.filesChanged, 2);
   assert.match(summary.highlights[0], /Project tooling · 1 commit/);
-  assert.match(summary.text, /improved Project tooling improvements to fix export/);
+  assert.equal(summary.text, 'Recent changes in project tooling focused on fixing export (1 commit).');
   const themes = summarizeDeterministically([
     { subject: 'Merge pull request #41 from example/feature' },
     { subject: '[PRJ-29] Add a live feed', diffstat: { files: 2, insertions: 15669, deletions: 190 } },
@@ -487,9 +538,9 @@ test('summaries stay deterministic and never send repository data to OpenRouter'
     { subject: 'PRJ-31: fix(ui): favicon' },
     { subject: 'Fix favicon.' }
   ]);
-  assert.ok(themes.highlights.length <= 2);
-  assert.match(themes.text, /added Project tooling and added Project tooling/);
-  assert.match(summarizeDeterministically([{ subject: 'Merge pull request #41 from example/feature' }]).text, /Merged pull request|Merged feature/i);
+  assert.deepEqual(themes.highlights, ['Project tooling · 4 commits (+15,669 / -190)']);
+  assert.equal(themes.text, 'Recent changes in project tooling focused on adding a live feed, adding provenance tracking, and fixing favicon (4 commits).');
+  assert.match(summarizeDeterministically([{ subject: 'Merge pull request #41 from example/feature' }]).text, /integrating branches/);
   const settings = { mode: 'openrouter', openRouterModel: 'example/model', minRefreshIntervalMs: 120000, maxDailyCostUsd: 0.01 };
   let calls = 0;
   const opts = {

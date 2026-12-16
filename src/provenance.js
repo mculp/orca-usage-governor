@@ -477,7 +477,7 @@ export function resolveCommitProvenance(commit, store, hostLabels = {}, { orcaFa
     const match = resolveOrcaDecision(commit, row, orcaFacts, sourceHost);
     if (match) {
       row = { ...match.decision, ...formatDecisionReason(match.decision, labels),
-        provenanceStatus: 'governed', matchSource: match.matchSource };
+        placementHost: match.decision.host, provenanceStatus: 'governed', matchSource: match.matchSource };
     }
   }
   if (row && row.provenanceStatus !== 'governed' && bindingFallback) {
@@ -507,8 +507,9 @@ export function resolveCommitProvenance(commit, store, hostLabels = {}, { orcaFa
       : 'Not recorded — no provenance record captured for this commit.',
     reasonFactors: []
   };
-  const hostLabel = row?.placementHost && (label(hostLabels, row.placementHost) ??
-    Object.entries(hostLabels).find(([host]) => hostRef(host) === row.placementHost)?.[1]);
+  const placement = row?.placementHost ?? row?.targetHost;
+  const placementHost = /^remote-[a-f0-9]{64}$/.test(placement) ? placement : hostRef(placement);
+  const hostLabel = placementHost && label(labels, placementHost);
   const withHostLabel = (value) => hostLabel && typeof value === 'string'
     ? value.replace(/(Placed on |Automatically offloaded to )(a paired host|the local host)/g, (_, lead) => lead + hostLabel)
     : value;
@@ -516,6 +517,7 @@ export function resolveCommitProvenance(commit, store, hostLabels = {}, { orcaFa
     ...pick(row ?? {}, decisionFields),
     ...chosen,
     status: row?.provenanceStatus ?? 'not_recorded',
+    placementHost,
     matchSource: row?.matchSource ?? null,
     harnessLabel: label(harnessLabels, chosen.harness) ?? chosen.harness,
     reasonText: withHostLabel(row?.reasonText ?? reason.reasonText),

@@ -2,12 +2,14 @@ import { execFile } from 'node:child_process';
 import { watch } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
+import { classifyCommitArea } from './summarizer.js';
 
 const exec = promisify(execFile);
 const diffFlags = ['--no-ext-diff', '--no-textconv'];
 const refFormat = '%(refname)%09%(objectname)%09%(symref)';
 const branchRefs = ['refs/heads', 'refs/remotes'];
 const checkpointRefs = 'refs/orca/';
+const filePreviewLimit = 20;
 export const isCommitSha = (value) => typeof value === 'string' && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(value);
 export const isCheckpointSubject = (subject) => subject.startsWith('orca checkpoint ref=');
 export const byRecency = (a, b) => Date.parse(b.committedAt) - Date.parse(a.committedAt);
@@ -43,13 +45,19 @@ function parseLog(raw) {
     } else {
       const stat = /^\n?(\d+|-)\t(\d+|-)\t(.*)$/s.exec(token);
       if (!stat || !current) continue;
-      if (!stat[3]) i += 2; // Rename records carry the old and new paths in the next two fields.
+      // Rename records carry the old and new paths in the next two fields.
+      const changedPath = stat[3] || tokens[i + 2];
+      if (!stat[3]) i += 2;
       current.diffstat.files++;
-      const changedPath = stat[3] || tokens[i + 1] || tokens[i + 2];
-      if (changedPath && current.files.length < 20) current.files.push(changedPath);
+      if (changedPath) current.files.push(changedPath);
       current.diffstat.insertions += Number(stat[1]) || 0;
       current.diffstat.deletions += Number(stat[2]) || 0;
     }
+  }
+  for (const commit of commits) {
+    if (commit.files.length <= filePreviewLimit) continue;
+    commit.summaryArea = classifyCommitArea(commit.files, commit.diffstat.files);
+    commit.files = commit.files.slice(0, filePreviewLimit);
   }
   return commits;
 }

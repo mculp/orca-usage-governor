@@ -277,7 +277,7 @@ function activity(project, commits, summarizer, now) {
   };
 }
 
-function statsFor(commits, now) {
+function statsFor(commits, now, pairedPlacements, pairedOrigins) {
   const today = age(commits, now - DAY);
   const count = (status) => commits.filter(({ provenance }) => provenance.status === status).length;
   return {
@@ -287,7 +287,8 @@ function statsFor(commits, now) {
     activeProjects24h: new Set(today.map(({ projectKey }) => projectKey)).size,
     governedCount: count('governed'), manualCount: count('manual'),
     ungovernedAgentCount: count('ungoverned_agent'), notRecordedCount: count('not_recorded'),
-    offloadedCount: commits.filter(({ provenance }) => provenance.status === 'governed' && provenance.autoOffloaded).length,
+    offloadedCount: commits.filter(({ provenance, originHost }) => provenance.status === 'governed' &&
+      (provenance.autoOffloaded === true || pairedPlacements.has(provenance.placementHost) || pairedOrigins.has(originHost))).length,
     harnessBreakdown: harnessMix(commits)
   };
 }
@@ -313,6 +314,13 @@ export function buildSnapshot(local, bridges, config, summarizer, now) {
     ...remotes
   ];
   const labels = Object.fromEntries([...Object.entries(config.feed.hostLabels), ...sources.map((s) => [s.id, s.label])]);
+  const pairedIds = new Set([...Object.keys(labels), ...Object.keys(config.hosts), config.policy.defaultPairedHost]);
+  pairedIds.delete(null);
+  pairedIds.delete('local');
+  const pairedPlacements = new Set([...pairedIds].map(hostRef));
+  const pairedOrigins = new Set([...pairedIds].map((id) => labels[id] ?? id));
+  pairedOrigins.delete(labels.local);
+  pairedOrigins.delete('local');
   const projects = new Map();
   const merged = new Map();
   const trackingStartedAt = sources.map((s) => s.snapshot?.trackingStartedAt).filter(Boolean).sort()[0] ?? null;
@@ -403,6 +411,6 @@ export function buildSnapshot(local, bridges, config, summarizer, now) {
         workerSlots: publicSlots(fleetHost?.available ? fleetHost.workerSlots : online ? snapshot?.host.workerSlots : null)
       };
     }),
-    projects: cards, commits: visible, stats: statsFor(visible, now)
+    projects: cards, commits: visible, stats: statsFor(visible, now, pairedPlacements, pairedOrigins)
   };
 }
