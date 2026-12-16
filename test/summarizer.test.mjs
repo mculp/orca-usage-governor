@@ -18,6 +18,21 @@ test('synthesizes clean project summaries and concise non-repeating area highlig
   assert.ok(summary.highlights.length >= 2 && summary.highlights.every((h) => h.length <= 80 && !summary.text.includes(h)));
 });
 
+test('strips mixed Conventional Commit and ticket prefixes from project summaries', () => {
+  const title = 'Refresh the timeline after a new commit';
+  const updatedAt = '2026-12-16T12:00:00Z';
+  const expected = summarizeDeterministically([commit(title)], updatedAt);
+  for (const subject of [
+    'fix(feed): [TICKET-125] Refresh the timeline after a new commit',
+    `[AIE-2241] feat(feed)!: PLA-34: (CHUNKY-878) fix(feed): ${title}`,
+    `PLA-34: fix(feed): (CHUNKY-878) feat: [AIE-2241] ${title}`
+  ]) {
+    const summary = summarizeDeterministically([commit(subject)], updatedAt);
+    assert.equal(summary.text, expected.text, subject);
+    assert.deepEqual(summary.highlights, expected.highlights, subject);
+  }
+});
+
 test('handles quiet, single-commit, and empty repositories with complete sentences', () => {
   const quiet = summarizeDeterministically([commit('Build 1137 (Wave 147): refactor: Tune observer', ['lib/observer.js'], '2026-11-01T12:00:00Z')], '2026-12-16T12:00:00Z');
   assert.match(quiet.text, /^Last updated November 1:/);

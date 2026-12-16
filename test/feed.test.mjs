@@ -40,7 +40,10 @@ async function commit(repo, subject, filename = 'sample.txt', date) {
 }
 
 const envAt = (root, name) => ({
-  ...process.env, ORCA_CLI_COMMAND: join(root, 'orca-missing-in-fixture'), ORCA_GOVERNOR_STATE_DIR: join(root, name),
+  ...process.env,
+  ORCA_CLI_COMMAND: join(root, name + '-orca'),
+  ORCA_DATA_DIR: join(root, name + '-orca-data'),
+  ORCA_GOVERNOR_STATE_DIR: join(root, name),
   ORCA_GOVERNOR_CONFIG: join(root, name + '.json')
 });
 
@@ -332,7 +335,9 @@ test('collector authenticates all routes and bridges remote-only details, duplic
     } })
   });
   const snapshot = () => fetch(main.url + '/api/snapshot').then((r) => r.json());
-  const merged = await until(snapshot, (data) => data.commits?.length === 2);
+  const merged = await until(snapshot, ({ commits }) => commits?.some(({ sha, provenance }) =>
+    sha === remoteOnly && provenance.matchSource === 'dispatch_id'));
+  assert.equal(merged.commits.length, 2);
   const paired = merged.hosts.find(({ id }) => id === 'paired');
   assert.equal(paired.online, true);
   assert.ok(paired.lastSeenAt);
@@ -371,8 +376,8 @@ test('collector joins paired Orca session facts with primary decisions and verif
   const prefix = historical.slice(0, Math.max(7, historical.search(/[a-f]/) + 1));
   const routed = await commit(repo, 'Late tracked change', 'routed.txt', date);
   const direct = await commit(repo, 'Direct agent change', 'direct.txt', date);
-  const collectorEnv = { ...envAt(root, 'collector'), ORCA_DATA_DIR: join(root, 'orca-fixture') };
-  const localEnv = { ...envAt(root, 'primary'), ORCA_DATA_DIR: join(root, 'missing-orca') };
+  const collectorEnv = envAt(root, 'collector');
+  const localEnv = envAt(root, 'primary');
   await writeFile(collectorEnv.ORCA_CLI_COMMAND, '#!/usr/bin/env node\nconsole.log(' + JSON.stringify(JSON.stringify({
     ok: true, result: { setups: [{ path: repo, repoId: 'repo-fixture' }] }
   })) + ')\n', { mode: 0o700 });
@@ -417,7 +422,12 @@ test('collector joins paired Orca session facts with primary decisions and verif
   const config = normalizeConfig({ feed: { remoteCollectors: [{ host: 'paired', url: collector.url, key }] } });
   const primary = await start(t, config, localEnv);
   const snapshot = await until(() => fetch(primary.url + '/api/snapshot').then((response) => response.json()),
-    (snapshot) => snapshot.commits?.length === 3);
+    ({ commits }) => commits?.some(({ sha, provenance }) =>
+      sha === historical && provenance.matchSource === 'historical_worker_report') &&
+      commits.some(({ sha, provenance }) => sha === routed && provenance.matchSource === 'orca_session_dispatch') &&
+      commits.some(({ sha, provenance }) => sha === direct && provenance.model === 'gemini-fixture'));
+  assert.equal(snapshot.commits.length, 3);
+  for (const { sourceHosts } of snapshot.commits) assert.deepEqual(sourceHosts, ['paired']);
   const commits = new Map(snapshot.commits.map((row) => [row.sha, row.provenance]));
   assert.equal(commits.get(historical).matchSource, 'historical_worker_report');
   assert.equal(commits.get(routed).matchSource, 'orca_session_dispatch');

@@ -11,15 +11,21 @@ const weekMs = 7 * 86400e3;
 const plural = (n, word) => `${n === 1 ? '1' : n} ${word}${n === 1 ? '' : 's'}`;
 
 function cleanSubject(subject = '') {
-  return compact(subject)
+  let title = compact(subject)
     .replace(/^Merge pull request #(\d+)\s+from\s+\S+\/(\S+).*$/i, 'Merged $2')
     .replace(/^Merge pull request #(\d+).*$/i, 'Merged pull request $1')
-    .replace(/^Merge branch ['"]?([^'"]+)['"]?(?:\s+into\s+\S+)?/i, 'Merged branch $1')
-    .replace(/^(?:(?:\[[^\]]+\]|\([A-Z][A-Z\d]*-\d+\)|[A-Z][A-Z\d]*-\d+:|\(#\d+\))\s*[-:]?\s*)+/, '')
+    .replace(/^Merge branch ['"]?([^'"]+)['"]?(?:\s+into\s+\S+)?/i, 'Merged branch $1');
+  let previous;
+  do {
+    previous = title;
+    title = title
+      .replace(/^(?:\[[^\]]+\]|\([A-Z][A-Z\d]*-\d+\)|[A-Z][A-Z\d]*-\d+:|\(#\d+\))\s*[-:]?\s*/, '')
+      .replace(/^Build\s+\d+\s*\([^)]*\):\s*/i, '')
+      .replace(/^(feat|fix|docs|test|refactor|perf|build|ci|chore|style|revert)(?:\([^)]*\))?!?:\s*/i, '');
+  } while (title !== previous);
+  return title
     .replace(/\s*\([A-Z][A-Z\d]*-\d+\)\s*$/i, '')
     .replace(/\s*\(#\d+\)\s*$/i, '')
-    .replace(/^Build\s+\d+\s*\([^)]*\):\s*/i, '')
-    .replace(/^(feat|fix|docs|test|refactor|perf|build|ci|chore|style|revert)(?:\([^)]*\))?!?:\s*/i, '')
     .replace(/[.!?]+$/, '').trim();
 }
 
