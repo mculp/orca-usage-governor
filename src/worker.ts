@@ -177,7 +177,7 @@ export default async function activate(orca: OrcaWorkerApi) {
         const decisionId = generateDecisionId();
         const row: Decision = {
           timestamp: new Date().toISOString(),
-          mode: config.policy.hookMode,
+          mode: 'hook',
           host: 'local',
           action: decision.action,
           reason: decision.reason,
@@ -186,9 +186,10 @@ export default async function activate(orca: OrcaWorkerApi) {
           jevLatencyMs: null,
           jevCostUsd: null
         };
-        if (!sample && output.action !== 'deny' && event.env.ORCA_GOVERNOR_ACTIVE !== '1') {
+        try {
+        if (!sample && event.env?.ORCA_GOVERNOR_ACTIVE !== '1') {
           writeLaunchBinding(
-            { ...(output.launchDecision ?? decision), decisionId, origin: 'hook' },
+            { ...(output.launchDecision ?? decision), decisionId, origin: 'hook', reasonText: decision.action === 'rewrite' ? `Redirected by Usage Governor launch hook from ${decision.redirectFrom ?? 'the requested model'} to ${decision.selected?.id ?? 'the selected model'} per active policy redirect.` : decision.action === 'deny' ? `Denied by Usage Governor launch hook: ${decision.reason}.` : 'Allowed by Usage Governor launch hook (healthy host, quota available, within concurrency limits).' },
             {
               dispatchId: event.env.ORCA_DISPATCH_ID,
               sessionId: event.env.ORCA_AGENT_SESSION_ID,
@@ -200,11 +201,12 @@ export default async function activate(orca: OrcaWorkerApi) {
             }
           );
         }
+        } catch {}
         snapshot = { ...snapshot, decisions: [row, ...snapshot.decisions].slice(0, 40) };
         setTimeout(() => {
           if (!sample) {
             try {
-              appendTelemetry(runtimePaths().logFile, {
+            appendTelemetry(runtimePaths().logFile, {
                 ...row,
                 ...decision,
                 decisionId,
@@ -213,9 +215,7 @@ export default async function activate(orca: OrcaWorkerApi) {
                 selected: decision.selected,
                 launchExecuted: false
               });
-            } catch {
-              orca.log('Could not record launch decision');
-            }
+          } catch {}
           }
           publish();
         }, 0);
