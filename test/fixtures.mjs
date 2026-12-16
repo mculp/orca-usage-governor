@@ -57,7 +57,9 @@ export function fixture(t) {
     readAutomationPrompt: () => 'Saved private prompt',
     exec: (_, args, options) => {
       launches.push({ args, options });
-      if (args[0] === 'orchestration') return success({ state: 'ready', dispatchId: 'ctx_demo', terminal: 'pane' });
+      if (args[0] === 'orchestration') return success({
+        state: 'ready', dispatchId: 'ctx_demo', terminal: 'pane', worktreePath: '/path/to/worktree'
+      });
       const outcome = { kind: 'structured', sessionId: session };
       return success({ outcome, launch: { outcome }, worktree: { id: 'demo::/path/to/repo' } });
     }

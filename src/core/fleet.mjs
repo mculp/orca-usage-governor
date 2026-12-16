@@ -887,11 +887,17 @@ export function startReceipt(raw) {
     const json = JSON.parse(raw);
     const receipt = json?.result;
     const dispatchId = safeDispatch(receipt?.dispatchId);
-    const handle = receipt?.terminal ?? receipt?.sessionHandle ?? receipt?.agentTerminalHandle;
+    const handle = receipt?.terminal?.handle ?? receipt?.terminalHandle ?? receipt?.agentTerminalHandle ??
+      receipt?.sessionHandle ?? receipt?.terminal;
     if (dispatchId)
       return {
         dispatchId,
+        sessionId: receipt.sessionId ?? receipt.terminal?.sessionId,
+        terminalHandle: handle,
         terminalHash: handleHashes(handle)[0] ?? null,
+        worktree: receipt.worktree ?? receipt.workspace,
+        worktreePath: receipt.worktreePath ?? receipt.workspacePath,
+        worktreeId: receipt.worktreeId ?? receipt.workspaceId ?? receipt.worktree?.id ?? receipt.workspace?.id,
         confirmed: json.ok !== false && ['starting', 'ready', 'running'].includes(receipt.state)
       };
   } catch {

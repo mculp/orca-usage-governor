@@ -413,7 +413,19 @@ export async function governWorkers(request = {}, dependencies = {}) {
   const preferred = override ? [override] : preferences(tier, heavy);
   const primary = routeModel(preferred[0], policy);
   const strict = tier === 'fable_complex' || canonicalModel(override?.id) === FABLE;
-  if (primary.redirected) base.downgradeReason = 'model_redirected';
+  const redirect = (choice) => policy.modelRedirects[choice.id] ?? policy.modelRedirects[canonicalModel(choice.id)];
+  const redirectFields = (choice) => {
+    const configuredReason = redirect(choice)?.reason;
+    const redirectSourcePaused = paused(choice.id, policy);
+    return {
+      downgradeReason: 'model_redirected',
+      redirectFrom: choice.id,
+      redirectReason: configuredReason && !containsCredential(configuredReason)
+        ? configuredReason : redirectSourcePaused ? 'the preferred model is paused' : null,
+      redirectSourcePaused
+    };
+  };
+  if (primary.redirected) Object.assign(base, redirectFields(preferred[0]));
   const defer = (reason) => ({ requiredModel: primary.id, reason, substituteAllowed: false, autoRetry: false });
   const readRates = async (name) => {
     if (name !== 'local' && dependencies.dryRun) return null;
@@ -449,12 +461,21 @@ export async function governWorkers(request = {}, dependencies = {}) {
   };
   const allowed = (target, targetRepo, fields) => {
     const { id, agent, model, effort } = fields.assignments[0];
+    const picked = preferred.find((choice) => routeModel(choice, policy)?.id === id);
+    const fallback = fields.candidates.find((candidate) => candidate.id === primary.id);
+    const selectionFallbackReason = id === primary.id
+      ? null : fallback?.reason?.startsWith('model_') ? fallback.reason : 'quota_fallback';
     return {
       leases,
       repo: targetRepo,
       decision: {
         ...base,
         ...fields,
+        ...(selectionFallbackReason ? {
+          selectionFallbackReason,
+          downgradeReason: base.downgradeReason ?? selectionFallbackReason
+        } : {}),
+        ...(picked && redirect(picked) ? redirectFields(picked) : {}),
         host: target,
         action: 'worker',
         reason: override ? 'explicit_override' : 'tier_and_quota',

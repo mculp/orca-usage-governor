@@ -2,6 +2,7 @@
 import { parseArgs } from 'node:util';
 import { runAgentLauncher, runLauncher } from '../src/core/launcher.mjs';
 import { runAutomationGovernor } from '../src/core/automation.mjs';
+import { runGitHooks } from '../src/core/git-hooks.mjs';
 import { runSavingsReport } from '../src/core/savings.mjs';
 import { readConfig } from '../src/core/config.mjs';
 import { capacity, status } from '../src/core/status.mjs';
@@ -15,6 +16,7 @@ const help = `Usage: orca-governor COMMAND [options]
   agent    --worktree SELECTOR | --new-worktree --name NAME [--no-parent]
            [--prompt TEXT | --prompt-file PATH] [--surface chat|terminal]
   job      --job NAME [--automation-id ID] [--precheck | --manual --launch]
+  hooks    install [--force] | status | uninstall [--json]
   savings  [--repo ID] [--host HOST] [--since ISO] [--until ISO] [--json]
   status   Show live quotas, fleet slots, policy and recent decisions
   capacity [--dry-run]   Show sanitized fleet capacity and health (alias: health)
@@ -82,6 +84,7 @@ async function main([command, ...args]) {
     retry: runLauncher,
     agent: runAgentLauncher,
     job: runAutomationGovernor,
+    hooks: runGitHooks,
     savings: runSavingsReport
   };
   if (!Object.hasOwn(handlers, command)) throw new Error();

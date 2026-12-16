@@ -6,7 +6,9 @@ import { installBridge } from './core/bridge.mjs';
 import { appendTelemetry } from './core/launcher.mjs';
 import { evaluateLaunchHook } from './core/launch-hook.mjs';
 import { handleHashes, workspaceRepoId } from './core/fleet.mjs';
+import { isLinkedWorktree, writeLaunchBinding } from './core/launch-provenance.mjs';
 import { background, hasEnvironmentKey, openPanel } from './core/runtime.mjs';
+import { generateDecisionId } from './provenance.js';
 
 let stop: (() => void) | undefined;
 const keyName = 'openrouterApiKey';
@@ -51,7 +53,9 @@ export default async function activate(orca: OrcaWorkerApi) {
   let debounce: ReturnType<typeof setTimeout>;
   let bridge: (() => void) | undefined;
   let refreshing: Promise<PanelState> | undefined;
-  let workspaces = new Map<string, { hostId: string | null; path: string }>();
+  let workspaces = new Map<string, {
+    hostId: string | null; path: string; branch: string | null; projectId?: string | null;
+  }>();
   const [stored, settings, preview, key] = await Promise.all([
     orca.storage.get('config'),
     orca.settings.get(),
@@ -170,6 +174,7 @@ export default async function activate(orca: OrcaWorkerApi) {
       if (!('decision' in output || 'shadowDecision' in output)) return;
       const decision = output.shadowDecision ?? output.decision;
       if (decision) {
+        const decisionId = generateDecisionId();
         const row: Decision = {
           timestamp: new Date().toISOString(),
           mode: config.policy.hookMode,
@@ -181,12 +186,28 @@ export default async function activate(orca: OrcaWorkerApi) {
           jevLatencyMs: null,
           jevCostUsd: null
         };
+        if (!sample && output.action !== 'deny' && event.env.ORCA_GOVERNOR_ACTIVE !== '1') {
+          writeLaunchBinding(
+            { ...(output.launchDecision ?? decision), decisionId, origin: 'hook' },
+            {
+              dispatchId: event.env.ORCA_DISPATCH_ID,
+              sessionId: event.env.ORCA_AGENT_SESSION_ID,
+              terminalHandle: event.env.ORCA_TERMINAL_HANDLE ?? event.terminalId,
+              worktreePath: workspaceHost.path,
+              isIsolatedWorktree: event.workspaceKind === 'worktree' && isLinkedWorktree(workspaceHost.path),
+              repoId: workspaceHost.projectId ?? workspaceRepoId(event.workspaceId),
+              branch: workspaceHost.branch
+            }
+          );
+        }
         snapshot = { ...snapshot, decisions: [row, ...snapshot.decisions].slice(0, 40) };
         setTimeout(() => {
           if (!sample) {
             try {
               appendTelemetry(runtimePaths().logFile, {
                 ...row,
+                ...decision,
+                decisionId,
                 origin: 'hook',
                 repoHash: handleHashes(workspaceRepoId(event.workspaceId))[0],
                 selected: decision.selected,

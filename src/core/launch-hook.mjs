@@ -139,9 +139,28 @@ export function evaluateLaunchHook({ event, snapshot = {}, policy = {}, workspac
     action = 'rewrite';
     reason = 'model_redirected';
   }
-  const decision = { action, reason, host: 'local', selected: target || null, source: known ? source : null };
-  if (policy.hookMode !== 'enforce') return { action: 'pass', shadowDecision: decision };
+  const requested = {
+    agent: parsed.agent,
+    model: parsed.model?.text ?? null,
+    id: known ? source : null,
+    effort: parsed.effort?.text ?? null
+  };
+  const rule = policy.modelRedirects?.[source] ?? policy.modelRedirects?.[canonicalModel(source)];
+  const decision = {
+    action, reason, host: 'local', selected: action === 'pass' ? requested : target || null,
+    source: known ? source : null,
+    ...(action === 'rewrite' ? {
+      downgradeReason: 'model_redirected',
+      redirectFrom: source,
+      redirectReason: rule?.reason ?? (paused(source, policy) ? 'the preferred model is paused' : null),
+      redirectSourcePaused: paused(source, policy)
+    } : {})
+  };
+  if (policy.hookMode !== 'enforce') return {
+    action: 'pass', shadowDecision: decision,
+    launchDecision: { action: 'pass', reason: 'shadow_mode', host: 'local', selected: requested }
+  };
   if (action === 'rewrite') return { action, command, decision };
   if (action === 'deny') return { action, reason, decision };
-  return pass;
+  return { action, decision };
 }

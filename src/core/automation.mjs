@@ -24,6 +24,8 @@ import {
   writeGovernorState
 } from './governor.mjs';
 import { appendTelemetry, callerProvenance, governedChildEnv } from './launcher.mjs';
+import { generateDecisionId, normalizeSessionId } from '../provenance.js';
+import { receiptBinding, writeLaunchBinding } from './launch-provenance.mjs';
 
 const UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const HASH = /^[a-f\d]{64}$/;
@@ -266,8 +268,7 @@ function readLaunchReceipt(raw, manual) {
   const reply = JSON.parse(raw);
   const { launch, agentTerminalHandle, worktree } = reply?.result ?? {};
   const handle = launch?.outcome?.sessionId ?? launch?.outcome?.handle ?? agentTerminalHandle;
-  const sessionId =
-    typeof handle === 'string' ? handle.replace(/^(?:orca_session_id:|structured-agent-session-)/, '') : '';
+  const sessionId = normalizeSessionId(handle);
   const handleHash = (!manual || UUID.test(sessionId)) && handleHashes(handle)[0];
   if (
     launch?.outcome?.kind === 'terminal' ||
@@ -278,7 +279,7 @@ function readLaunchReceipt(raw, manual) {
   ) {
     throw new Error('Unconfirmed automation launch');
   }
-  return { worktreeId: worktree.id, handleHash };
+  return { worktreeId: worktree.id, worktree, handleHash, sessionId };
 }
 
 export async function runAutomationGovernor(argv = process.argv.slice(2), dependencies = {}) {
@@ -336,6 +337,7 @@ export async function runAutomationGovernor(argv = process.argv.slice(2), depend
   const mode = manual ? (dryRun ? 'manual-dry-run' : 'manual') : dryRun ? 'dry-run' : 'precheck';
   const base = {
     job,
+    decisionId: generateDecisionId(),
     date,
     timestamp: new Date(now()).toISOString(),
     host: 'local',
@@ -474,7 +476,13 @@ export async function runAutomationGovernor(argv = process.argv.slice(2), depend
         env: governedChildEnv(env),
         timeout: dependencies.launchTimeout ?? 120_000
       });
-      const { worktreeId, handleHash } = readLaunchReceipt(raw, manual);
+      const receipt = readLaunchReceipt(raw, manual);
+      const { worktreeId, handleHash } = receipt;
+      const binding = writeLaunchBinding(
+        { ...base, ...decision, action: 'launched', reason: 'orca_automation_chat_started' },
+        receiptBinding(receipt, { created: true, repo: resolvedRepo }),
+        context
+      );
       writeGovernorState(stateFile, [...prunedLeases, { ...lease, worktreeId, terminalHash: handleHash }]);
       writeAtomicState(autoStateFile, {
         version: 1,
@@ -489,6 +497,7 @@ export async function runAutomationGovernor(argv = process.argv.slice(2), depend
           action: 'launched',
           reason: 'orca_automation_chat_started',
           launchExecuted: true,
+          ...binding,
           repoHash: handleHashes(resolvedRepo.replace(/^id:/, ''))[0],
           worktreeName: name,
           sessionHash: handleHash

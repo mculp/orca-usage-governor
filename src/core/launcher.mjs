@@ -32,6 +32,8 @@ import {
   writeGovernorState
 } from './governor.mjs';
 import { MODEL_POLICY } from './catalog.mjs';
+import { formatDecisionReason, generateDecisionId } from '../provenance.js';
+import { receiptBinding, writeLaunchBinding } from './launch-provenance.mjs';
 
 const ORCA_FLAGS = [
   'task',
@@ -136,7 +138,14 @@ function agentReceipt(raw) {
     const outcome = result?.launch?.outcome ?? result?.outcome;
     const handle = outcome?.sessionId ?? outcome?.handle ?? result?.agentTerminalHandle;
     const terminalHash = handleHashes(handle)[0];
-    if (terminalHash) return { terminalHash, worktreeId: result?.worktree?.id, confirmed: reply.ok === true };
+    if (terminalHash) return {
+      terminalHash,
+      sessionId: outcome?.sessionId,
+      terminalHandle: outcome?.handle ?? result?.agentTerminalHandle,
+      worktree: result?.worktree,
+      worktreeId: result?.worktree?.id,
+      confirmed: reply.ok === true
+    };
   } catch {
     /* An unconfirmed start keeps its provisional lease. */
   }
@@ -210,6 +219,17 @@ export function appendTelemetry(file, result) {
   row.origin = result.origin === 'hook' || ORIGINS.includes(result.origin) ? result.origin : 'cli';
   row.repoRef = row.repoHash = /^[a-f0-9]{64}$/.test(result.repoHash) ? result.repoHash : null;
   row.model = Object.hasOwn(MODEL_POLICY, result.selected?.id) ? result.selected.id : null;
+  if (!row.model && row.selected !== undefined) row.selected = null;
+  row.decisionId = result.decisionId ?? generateDecisionId();
+  // Render telemetry reasons from policy codes and allowlisted models. The
+  // target host, local paths, and administrator's redirect text stay private.
+  Object.assign(row, formatDecisionReason({
+    ...row,
+    launchAllowed: result.launchAllowed,
+    redirectFrom: Object.hasOwn(MODEL_POLICY, result.redirectFrom) ? result.redirectFrom : null,
+    redirectReason: result.redirectSourcePaused ? 'the preferred model is paused' : null,
+    selectionFallbackReason: result.selectionFallbackReason
+  }));
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW, 0o600);
   try {
@@ -426,6 +446,7 @@ async function runGovernedLaunch(request, values, dependencies) {
   };
   const initial = {
     mode,
+    decisionId: generateDecisionId(),
     trigger: dependencies.trigger === 'manual' ? 'manual' : undefined,
     ...provenance,
     retryOfDispatchId: request.retryOfDispatchId,
@@ -437,6 +458,8 @@ async function runGovernedLaunch(request, values, dependencies) {
       ? agentArgv(values, selected, repo, prompt, host)
       : workerArgv(values, selected, repo, host, Boolean(host) && remoteInput !== undefined);
   let result;
+  let receiptIdentity;
+  let receiptTarget;
 
   if (mode === 'dry-run' || recursionBlocked(env)) {
     const { decision, repo } = await governWorkers(request, context);
@@ -544,6 +567,14 @@ async function runGovernedLaunch(request, values, dependencies) {
             leaseId: lease.id,
             stateWriteFailed
           };
+          if (receipt) {
+            const created = isAgent ? values['new-worktree'] : ['new-child', 'new-top-level'].includes(request.worktree);
+            receiptTarget = target;
+            receiptIdentity = receiptBinding(receipt, {
+              runOrca, context, target, created, repo, dispatchId, retry: Boolean(request.retryOfDispatchId),
+              childEnv: governedChildEnv(env, Boolean(target))
+            });
+          }
         },
         dependencies.lockWaitMs
       );
@@ -562,6 +593,9 @@ async function runGovernedLaunch(request, values, dependencies) {
     }
   }
 
+  if (receiptIdentity) Object.assign(result, writeLaunchBinding(result, receiptIdentity, {
+    ...context, target: receiptTarget, runOrca, childEnv: governedChildEnv(env, Boolean(receiptTarget))
+  }));
   try {
     appendTelemetry(logFile, result);
     result.telemetryWritten = true;
