@@ -4,7 +4,7 @@ import { open } from 'node:fs/promises';
 import { isAbsolute, win32 } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { formatDecisionReason, normalizeSessionId } from '../provenance.js';
-import { isCommitSha, readGit } from './git-scanner.js';
+import { commitSha40, isCommitSha, readGit, recentShaLimit } from './git-scanner.js';
 
 const digest = (value) => createHash('sha256').update(value).digest();
 
@@ -208,7 +208,10 @@ async function *parseEvents(body) {
 
 export function validCollectorSnapshot(data) {
   return Number.isSafeInteger(data?.revision) && typeof data?.host === 'object' && data.host !== null &&
-    Array.isArray(data.projects) && data.projects.every((p) => typeof p?.key === 'string' && typeof p.name === 'string') &&
+    Array.isArray(data.projects) && data.projects.every((p) => typeof p?.key === 'string' && typeof p.name === 'string' &&
+      (p.recentShas === undefined || (Array.isArray(p.recentShas) && p.recentShas.length <= recentShaLimit &&
+        p.recentShas.every((item) => commitSha40(item?.sha) && typeof item.committedAt === 'string' &&
+          Number.isFinite(Date.parse(item.committedAt)))))) &&
     Array.isArray(data.commits) && data.commits.every((c) => typeof c?.projectKey === 'string' && isCommitSha(c.sha) &&
       typeof c.committedAt === 'string' && Array.isArray(c.branches) && typeof c.subject === 'string' &&
       (c.parents === undefined || (Array.isArray(c.parents) && c.parents.every(isCommitSha))) &&
@@ -284,7 +287,16 @@ export function connectCollector(remote, onUpdate, { fetcher = fetch } = {}) {
         for await (const { type, data } of parseEvents(response.body)) {
           touch();
           backoff = 1000;
-          if (type === 'snapshot') update(JSON.parse(data));
+          if (type === 'snapshot') {
+            const incoming = JSON.parse(data);
+            if (!validCollectorSnapshot(incoming)) throw new CollectorError('invalid snapshot');
+            if (incoming.revision > snapshot.revision && incoming.projects.some((project) => project.recentShas === undefined)) {
+              // The activity window travels only in the authenticated snapshot response.
+              await refresh();
+            } else if (incoming.revision > snapshot.revision) {
+              update(incoming);
+            }
+          }
           if (type === 'heartbeat') {
             lastSeenAt = new Date().toISOString();
             onUpdate();

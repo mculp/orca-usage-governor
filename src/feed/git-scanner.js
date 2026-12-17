@@ -11,9 +11,30 @@ const refFormat = '%(refname)%09%(objectname)%09%(symref)';
 const branchRefs = ['refs/heads', 'refs/remotes'];
 const checkpointRefs = 'refs/orca/';
 const filePreviewLimit = 20;
+export const day = 86400e3;
+export const recentShaLimit = 1000;
+export const commitSha40 = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value) ? value.toLowerCase() : null;
 export const isCommitSha = (value) => typeof value === 'string' && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(value);
 export const isCheckpointSubject = (subject) => subject.startsWith('orca checkpoint ref=');
 export const byRecency = (a, b) => Date.parse(b.committedAt) - Date.parse(a.committedAt);
+
+export function indexCommitTimes(commits) {
+  const times = new Map();
+  for (const commit of commits) {
+    const sha = commitSha40(commit?.sha);
+    if (!sha || !Number.isFinite(Date.parse(commit.committedAt))) continue;
+    const existing = times.get(sha);
+    if (!existing || byRecency(commit, existing) < 0) times.set(sha, { sha, committedAt: commit.committedAt });
+  }
+  return times;
+}
+
+export function commitsInWindow(commits, now, duration) {
+  return [...commits].filter(({ committedAt }) => {
+    const time = Date.parse(committedAt);
+    return time >= now - duration && time <= now;
+  });
+}
 
 export async function readGit(path, args) {
   // Hook and agent processes can carry repository overrides in their environment.
@@ -65,14 +86,35 @@ function parseLog(raw) {
   return commits;
 }
 
-export async function scanRepo(path, limit, previous) {
+async function scanRecentShas(path, now) {
+  const raw = await readGit(path, [
+    'log', '--exclude=' + checkpointRefs + '*', '--all', '--since=' + new Date(now - 7 * day).toISOString(),
+    '--format=%H%x1f%cI%x1f%s', '--max-count=' + recentShaLimit, '--no-color', '--no-notes', '--no-show-signature'
+  ]);
+  const commits = raw.trimEnd().split('\n').flatMap((line) => {
+    const [sha, committedAt, subject = ''] = line.split('\x1f');
+    return isCheckpointSubject(subject) ? [] : [{ sha, committedAt }];
+  });
+  return [...indexCommitTimes(commits).values()];
+}
+
+function recentActivity(result, now) {
+  const recentShas = commitsInWindow(result.windowScan, now, 7 * day);
+  const commits24h = commitsInWindow(recentShas, now, day).length;
+  return commits24h === result.commits24h && recentShas.length === result.commits7d &&
+    recentShas.every((item, i) => item === result.recentShas[i]) ? result :
+    { ...result, recentShas, commits24h, commits7d: recentShas.length };
+}
+
+export async function scanRepo(path, limit, previous, now = Date.now()) {
   const [refs, worktrees] = await Promise.all([
     readGit(path, ['for-each-ref', '--format=' + refFormat]),
     readGit(path, ['worktree', 'list', '--porcelain', '-z'])
   ]);
   const publicRefs = refs.trimEnd().split('\n').filter((line) => !line.startsWith(checkpointRefs));
   const signature = limit + '\0' + publicRefs.join('\n') + '\0' + worktrees;
-  if (signature === previous?.signature && previous.commits.every((c) => !c.isMerge || c.mergeConstituentShas)) return previous;
+  if (signature === previous?.signature && now >= previous.windowScannedAt &&
+      previous.commits.every((c) => !c.isMerge || c.mergeConstituentShas)) return recentActivity(previous, now);
   const branches = publicRefs.map((line) => line.split('\t'))
     .filter(([ref]) => branchRefs.some((prefix) => ref.startsWith(prefix + '/')));
   const originDefault = branches.find(([ref]) => ref === 'refs/remotes/origin/HEAD')?.[2];
@@ -126,7 +168,7 @@ export async function scanRepo(path, limit, previous) {
       }
     }));
   }
-  return { signature, defaultBranch, commits };
+  return recentActivity({ signature, defaultBranch, commits, windowScan: await scanRecentShas(path, now), windowScannedAt: now }, now);
 }
 
 export async function getCommitDetails(repoPath, sha) {

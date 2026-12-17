@@ -20,6 +20,9 @@ const assets = new Map([
   ['/app.js', ['app.js', 'text/javascript']]
 ]);
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const collectorEventSnapshot = (snapshot) => ({ ...snapshot,
+  projects: snapshot.projects.map(({ recentShas, ...project }) => project)
+});
 
 function send(res, status, data) {
   res.writeHead(status, {
@@ -90,7 +93,7 @@ export async function startFeedServer(config = {}, {
     if (collector) {
       snapshot = local.snapshot;
       indexed = new Map(snapshot.commits.map((c) => [commitKey(c), c]));
-      events.publish('snapshot', snapshot);
+      events.publish('snapshot', collectorEventSnapshot(snapshot));
       return;
     }
     const previous = snapshot;
@@ -128,21 +131,26 @@ export async function startFeedServer(config = {}, {
     const key = commitKey({ projectKey, sha });
     const commit = indexed.get(key) ?? snapshot?.[fullFeed]?.groups.get(projectKey)?.find((item) => item.sha === sha);
     if (!commit) return null;
-    if (githubSync && commit.originHost === 'github' && !knownGithubShas(local, bridges).has(sha)) {
-      return { ...commit, files: githubSync.getDetails(sha) ?? [] };
+    const members = snapshot[fullFeed]?.membersByProject.get(projectKey) ?? [projectKey];
+    const repoKeys = [projectKey, ...members.filter((key) => key !== projectKey)];
+    let detail;
+    for (const repoKey of repoKeys) {
+      detail = await local.getDetails(repoKey, sha);
+      if (detail) break;
     }
-    let detail = await local.getDetails(projectKey, sha);
     if (!detail && !collector) {
       let unavailable = false;
       for (const bridge of bridges) {
-        if (!bridge.snapshot?.commits.some((remote) => commitKey(remote) === key)) continue;
+        const remote = bridge.snapshot?.commits.find((item) => item.sha === sha && members.includes(item.projectKey));
+        if (!remote) continue;
         try {
-          detail = await bridge.getDetails(projectKey, sha);
+          detail = await bridge.getDetails(remote.projectKey, sha);
           if (detail) break;
         } catch {
           unavailable = true;
         }
       }
+      if (!detail && githubSync && commit.originHost === 'github') return { ...commit, files: githubSync.getDetails(sha) ?? [] };
       if (!detail && unavailable) throw new Error('Remote commit details unavailable');
     }
     if (!detail) return null;
@@ -195,7 +203,7 @@ export async function startFeedServer(config = {}, {
     if (path === route + 'snapshot') return send(res, 200, snapshot);
     if (path === route + 'events') {
       const initial = [['connected', { trackingStartedAt: snapshot.trackingStartedAt, revision: snapshot.revision }]];
-      if (collector) initial.push(['snapshot', snapshot]);
+      if (collector) initial.push(['snapshot', collectorEventSnapshot(snapshot)]);
       return events.add(res, initial);
     }
     const root = route + 'commit/';

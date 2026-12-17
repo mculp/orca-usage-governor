@@ -1,9 +1,9 @@
 import { hostRef, redactSecrets } from '../core/privacy.mjs';
+import { commitsInWindow, commitSha40, day, indexCommitTimes } from './git-scanner.js';
 
 const list = (value) => Array.isArray(value) ? value : [];
 const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const hex = (value) => typeof value === 'string' && /^[\da-f]{7,64}$/i.test(value);
-const day = 86400e3;
 export const fullFeed = Symbol('fullFeed');
 const provenanceText = ['status', 'harness', 'harnessLabel', 'model', 'modelId', 'effort', 'tier',
   'jevTier', 'callerActor', 'overrideReason', 'matchSource', 'reasonText'];
@@ -79,11 +79,11 @@ function context(options, snapshot, extraCommits = []) {
   const aliases = hostAliases({ ...options, hosts });
   const allowed = new Set(list(options.publicProjects).filter((key) =>
     typeof key === 'string' && key.trim() === key && key && !unsafeProjectKey.test(key)));
-  const privateNames = list(snapshot?.projects).filter((project) => project && !allowed.has(project.key))
+  const full = snapshot?.[fullFeed];
+  const privateNames = [...list(snapshot?.projects), ...list(full?.aliasProjects)].filter((project) => project && !allowed.has(project.key))
     .flatMap((project) => [project.key, typeof project.key === 'string' ? project.key.replace(/^\w+:/, '') : null,
       project.name, project.displayName])
     .filter((name) => typeof name === 'string' && name.length >= 3 && ![...allowed].some((key) => key.includes(name)));
-  const full = snapshot?.[fullFeed];
   const knownCommits = full ? [...full.groups.values()].flat() : list(snapshot?.commits);
   const privateIds = [...knownCommits, ...extraCommits].flatMap((commit) => {
     const provenance = commit?.provenance;
@@ -206,6 +206,7 @@ function project(source, ctx) {
     key: source.key,
     ...textFields(source, ['name', 'displayName', 'defaultBranch', 'lastCommitAt'], ctx),
     ...numbers(source, ['commits24h', 'commits7d', 'activeBranches']),
+    ...(source.diffstat && { diffstat: numbers(source.diffstat, ['files', 'insertions', 'deletions']) }),
     hosts: hostIds(source.hosts, ctx),
     sparkline7d: list(source.sparkline7d).filter(Number.isFinite),
     harnessMix: list(source.harnessMix).map((entry) => ({
@@ -220,8 +221,7 @@ function project(source, ctx) {
   };
 }
 
-function statsFor(commits, now) {
-  const today = commits.filter((item) => Date.parse(item.committedAt) >= now - day);
+function statsFor(commits, projects, swarmActivity) {
   const count = (status) => commits.filter((item) => item.provenance.status === status).length;
   const governed = (predicate) => commits.filter((item) => (item.provenance.contributors ?? [item.provenance])
     .some((entry) => entry.status === 'governed' && predicate(entry, item))).length;
@@ -236,9 +236,9 @@ function statsFor(commits, now) {
   }
   return {
     totalCommitsLoaded: commits.length,
-    commits24h: today.length,
-    commits7d: commits.filter((item) => Date.parse(item.committedAt) >= now - 7 * day).length,
-    activeProjects24h: new Set(today.map((item) => item.projectKey)).size,
+    commits24h: swarmActivity.publicCommits24h,
+    commits7d: swarmActivity.publicCommits7d,
+    activeProjects24h: projects.filter((item) => item.commits24h > 0).length,
     governedCount: count('governed'),
     manualCount: count('manual'),
     ungovernedAgentCount: count('ungoverned_agent'),
@@ -250,13 +250,12 @@ function statsFor(commits, now) {
   };
 }
 
-function swarmActivityFor(commits, allowed, now) {
+function swarmActivityFor(commits, publicShas, now) {
   let publicCommits24h = 0, privateCommits24h = 0, publicCommits7d = 0, privateCommits7d = 0;
   let youngestPrivate = Infinity;
-  for (const item of commits) {
-    const elapsed = now - Date.parse(item?.committedAt);
-    if (!hex(item?.sha) || !Number.isFinite(elapsed) || elapsed > 7 * day) continue;
-    if (allowed.has(item.projectKey)) {
+  for (const { sha, committedAt } of commits) {
+    const elapsed = now - Date.parse(committedAt);
+    if (publicShas.has(sha)) {
       publicCommits7d++;
       if (elapsed <= day) publicCommits24h++;
     } else {
@@ -277,23 +276,67 @@ function swarmActivityFor(commits, allowed, now) {
   };
 }
 
+function windowActivity(snapshot, full, allowed, now) {
+  const byProject = new Map();
+  function add(key, entries) {
+    const rows = byProject.get(key) ?? [];
+    for (const item of entries) rows.push(item);
+    byProject.set(key, rows);
+  }
+  for (const item of [...list(snapshot?.distinctWindowCommits), ...list(snapshot?.commits)]) {
+    if (item) add(item.projectKey, [item]);
+  }
+  for (const [key, group] of full?.groups ?? []) add(key, group);
+  for (const [key, window] of full?.projectWindows ?? []) add(key, window);
+
+  const publicShas = new Set();
+  const windows = new Map();
+  const window = [];
+  for (const [key, rows] of byProject) {
+    const recent = commitsInWindow(indexCommitTimes(rows).values(), now, 7 * day);
+    window.push(...recent);
+    if (!allowed.has(key)) continue;
+    windows.set(key, recent);
+    for (const item of recent) publicShas.add(item.sha);
+  }
+  return { windows, swarmActivity: swarmActivityFor(indexCommitTimes(window).values(), publicShas, now) };
+}
+
 export function sanitizePublicSnapshot(snapshot, options = {}) {
   const ctx = context(options, snapshot);
   const full = snapshot?.[fullFeed];
   const publicTimeline = full
     ? full.selectTimeline([...full.groups].filter(([key]) => ctx.allowed.has(key)).map(([, group]) => group))
     : list(snapshot?.commits);
-  const commits = publicTimeline.map((item) => commit(item, ctx)).filter(Boolean);
-  const allCommits = full ? [...full.groups.values()].flat() : list(snapshot?.commits);
   const now = options.now ?? Date.parse(snapshot?.generatedAt);
+  const { windows, swarmActivity } = windowActivity(snapshot, full, ctx.allowed, now);
+  const commits = [];
+  const seen = new Set();
+  for (const item of publicTimeline) {
+    const safe = commit(item, ctx);
+    if (!safe) continue;
+    const key = safe.projectKey + ':' + safe.sha.toLowerCase();
+    if (!seen.has(key)) commits.push(safe);
+    seen.add(key);
+  }
+  const unique = new Map();
+  for (const item of commits) {
+    const sha = commitSha40(item.sha) ?? item.sha;
+    const rank = (value) => ['not_recorded', 'manual', 'ungoverned_agent', 'governed'].indexOf(value.provenance.status);
+    if (!unique.has(sha) || rank(item) > rank(unique.get(sha))) unique.set(sha, item);
+  }
+  const projects = list(snapshot?.projects).map((item) => project(item, ctx)).filter(Boolean).map((card) => {
+    const recent = windows.get(card.key) ?? [];
+    return { ...card, commits24h: commitsInWindow(recent, now, day).length, commits7d: recent.length };
+  });
   return {
     ...textFields(snapshot, ['generatedAt', 'trackingStartedAt'], ctx),
     ...numbers(snapshot, ['revision']),
     hosts: publicHosts(ctx),
-    projects: list(snapshot?.projects).map((item) => project(item, ctx)).filter(Boolean),
+    projects,
     commits,
-    stats: statsFor(commits, now),
-    swarmActivity: swarmActivityFor(allCommits, ctx.allowed, now),
+    stats: statsFor([...unique.values()], projects, swarmActivity),
+    swarmActivity,
     publicView: { enabled: true, omittedFields: [
       'private_repositories', 'host_hardware_and_slots', 'internal_ids_and_paths', 'credentials_and_emails'
     ] }

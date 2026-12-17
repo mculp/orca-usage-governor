@@ -98,7 +98,7 @@ export const feedSummarizerDefaults = Object.freeze({
 function normalizeFeed(feed) {
   keys(feed, [
     'port', 'host', 'collectorPort', 'collectorKey', 'hostLabels', 'extraRepos', 'remoteCollectors',
-    'pollIntervalMs', 'maxCommitsPerRepo', 'maxTotalCommits', 'summarizer', 'remotePublish', 'remoteGithubSync'
+    'pollIntervalMs', 'maxCommitsPerRepo', 'maxTotalCommits', 'summarizer', 'remotePublish', 'remoteGithubSync', 'repoAliases'
   ]);
   const normalized = {
     port: 4177,
@@ -107,6 +107,7 @@ function normalizeFeed(feed) {
     hostLabels: {},
     extraRepos: [],
     remoteCollectors: [],
+    repoAliases: {},
     pollIntervalMs: 4000,
     maxCommitsPerRepo: 60,
     maxTotalCommits: 250,
@@ -116,7 +117,11 @@ function normalizeFeed(feed) {
       ...feed.summarizer
     }
   };
-  const { hostLabels, extraRepos, remoteCollectors, summarizer } = normalized;
+  const { hostLabels, extraRepos, remoteCollectors, summarizer, repoAliases } = normalized;
+  const projectKey = (key) => githubFeedProjectPattern.test(key) ? key.toLowerCase() : key;
+  check(record(repoAliases) && Object.entries(repoAliases).every(([alias, target]) => feedText(alias) && feedText(target)));
+  normalized.repoAliases = Object.fromEntries(Object.entries(repoAliases).map(([alias, target]) =>
+    [projectKey(alias), projectKey(target)]));
   check(integer(normalized.port, 1, 65535) && integer(normalized.collectorPort, 1, 65535));
   check(feedText(normalized.host) && !/\s|[/\\]/.test(normalized.host));
   if (normalized.collectorKey !== undefined) check(feedKey(normalized.collectorKey));

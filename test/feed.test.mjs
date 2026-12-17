@@ -11,6 +11,7 @@ import { getCommitDetails, scanRepo } from '../src/feed/git-scanner.js';
 import { discoverProjects, githubProjectKey } from '../src/feed/projects.js';
 import { joinRemoteProvenance } from '../src/feed/remote-collector.js';
 import { startFeedServer } from '../src/feed/server.js';
+import { buildSnapshot } from '../src/feed/state.js';
 import { createSummarizer, summarizeDeterministically } from '../src/feed/summarizer.js';
 import { recordCommitProvenance, recordLaunchBinding } from '../src/provenance.js';
 
@@ -102,6 +103,10 @@ test('feed config remains optional, receives defaults, and rejects invalid colle
   assert.equal(feed.pollIntervalMs, 4000);
   assert.equal(feed.maxCommitsPerRepo, 60);
   assert.equal(feed.maxTotalCommits, 250);
+  assert.deepEqual(feed.repoAliases, {});
+  assert.deepEqual(normalizeConfig({ feed: { repoAliases: { 'github:Example/Old-Repo': 'github:Example/New-Repo' } } }).feed.repoAliases,
+    { 'github:example/old-repo': 'github:example/new-repo' });
+  assert.throws(() => normalizeConfig({ feed: { repoAliases: { 'github:example/old-repo': 1 } } }));
   assert.equal(feed.summarizer.maxDailyCostUsd, 0.05);
   assert.equal(feed.summarizer.mode, 'deterministic');
   assert.equal(feed.summarizer.codexModel, 'gpt-6-luna');
@@ -214,6 +219,32 @@ test('scanner excludes checkpoint refs and fills the limit past reachable checkp
   const scan = await scanRepo(repo, 2);
   assert.deepEqual(scan.commits.map(({ sha }) => sha), [next, first]);
   for (const { branches } of scan.commits) assert.deepEqual(branches, ['main']);
+});
+
+test('scanner keeps an independent distinct activity window and ages it with unchanged refs', async (t) => {
+  const { repo } = await fixture(t);
+  const now = Date.parse('2026-01-03T12:00:00Z');
+  const recent = '2026-01-03T00:00:00Z';
+  const env = { ...process.env, GIT_AUTHOR_DATE: recent, GIT_COMMITTER_DATE: recent };
+  const older = await commit(repo, 'Older change', 'sample.txt', '2025-12-31T12:00:00Z');
+  const tree = git(repo, 'rev-parse', 'HEAD^{tree}');
+  const shas = [];
+  for (let i = 0; i < 65; i++) {
+    shas.push(gitWithEnv(env, repo, 'commit-tree', tree, '-p', shas.at(-1) ?? older, '-m', `Sample change ${i}`));
+  }
+  const checkpoint = gitWithEnv(env, repo, 'commit-tree', tree, '-p', shas.at(-1), '-m', 'orca checkpoint ref=fixture');
+  git(repo, 'update-ref', 'refs/heads/main', checkpoint);
+  git(repo, 'update-ref', 'refs/heads/other', shas.at(-1));
+
+  const scan = await scanRepo(repo, 60, undefined, now);
+  assert.equal(scan.commits.length, 60);
+  assert.equal(scan.commits24h, 65);
+  assert.equal(scan.commits7d, 66);
+  assert.deepEqual(new Set(scan.recentShas.map(({ sha }) => sha)), new Set([...shas, older]));
+  const aged = await scanRepo(repo, 60, scan, now + 86400e3);
+  assert.equal(aged.commits, scan.commits);
+  assert.equal(aged.commits24h, 0);
+  assert.equal(aged.commits7d, 66);
 });
 
 test('main serves the dashboard and streams Git and provenance updates with bounded history', async (t) => {
@@ -587,6 +618,100 @@ test('collector authenticates all routes and bridges remote-only details, duplic
     collectorEnv, { collector: true, port: collector.address.port });
   const reconnected = await until(snapshot, (data) => data.commits.some(({ sha }) => sha === missedSha));
   assert.equal(reconnected.hosts.find(({ id }) => id === 'paired').online, true);
+});
+
+test('a renamed collector repo contributes activity, provenance and details to the primary project', async (t) => {
+  const { root, repo } = await fixture(t);
+  const now = () => Date.parse('2026-02-08T12:00:00Z');
+  const oldKey = 'github:example/old-repo';
+  const newKey = 'github:example/new-repo';
+  git(repo, 'remote', 'set-url', 'origin', 'https://github.com/example/new-repo.git');
+  const earlier = await commit(repo, 'Earlier shared change', 'sample.txt', '2026-02-06T12:00:00Z');
+  const shared = await commit(repo, 'Recent shared change', 'sample.txt', '2026-02-08T10:00:00Z');
+  const copy = join(root, 'collector-copy');
+  git(root, 'clone', repo, copy);
+  git(copy, 'remote', 'set-url', 'origin', 'https://github.com/example/old-repo.git');
+  git(copy, 'switch', '-c', 'paired-topic');
+  git(copy, 'config', 'core.hooksPath', join(root, 'no-hooks'));
+  const pairedOnly = await commit(copy, 'Paired-only change', 'paired.txt', '2026-02-08T11:00:00Z');
+
+  const collectorEnv = envAt(root, 'collector-state');
+  recordLaunchBinding({ dispatchId: 'fixture-dispatch', decisionId: 'fixture-decision', harness: 'codex',
+    overrideUsed: true, overrideReason: 'Compare output' }, { env: collectorEnv });
+  const provenance = recordCommitProvenance({ commitSha: shared, projectId: oldKey, env: { ORCA_DISPATCH_ID: 'fixture-dispatch' } },
+    { env: collectorEnv });
+  assert.equal(provenance.provenanceStatus, 'governed');
+
+  const key = 'fixture-collector-key';
+  const collector = await start(t, { feed: { collectorKey: key, extraRepos: [{ path: copy }], maxCommitsPerRepo: 2 } },
+    collectorEnv, { collector: true, now });
+  const headers = { Authorization: 'Bearer ' + key };
+  const raw = await fetch(collector.url + '/api/collector/snapshot', { headers }).then((res) => res.json());
+  assert.deepEqual(raw.projects[0].recentShas.map(({ sha }) => sha), [pairedOnly, shared, earlier]);
+  const stream = await eventsAt(collector.url + '/api/collector/events', headers);
+  t.after(stream.close);
+  const event = await stream.next(({ type }) => type === 'snapshot');
+  assert.ok(!JSON.stringify(event).includes('recentShas'));
+  stream.close();
+
+  const main = await start(t, { feed: { extraRepos: [{ path: repo }], hostLabels: { local: 'Primary' },
+    remoteCollectors: [{ host: 'paired', label: 'Paired', url: collector.url, key }] } }, envAt(root, 'primary-state'), { now });
+  const data = await until(() => fetch(main.url + '/api/snapshot').then((res) => res.json()),
+    ({ commits }) => commits.some(({ sha }) => sha === pairedOnly));
+  assert.deepEqual(data.projects.map(({ key }) => key), [newKey]);
+  assert.deepEqual(data.projects[0].hosts, ['Primary', 'Paired']);
+  assert.equal(data.projects[0].commits24h, 2);
+  assert.equal(data.projects[0].commits7d, 3);
+  assert.equal(data.projects[0].diffstat.files, 3);
+  assert.equal(data.projects[0].sparkline7d.reduce((a, b) => a + b), 3);
+  assert.deepEqual(data.commits.map(({ sha }) => sha), [pairedOnly, shared, earlier]);
+  const row = data.commits.find(({ sha }) => sha === shared);
+  assert.deepEqual(row.sourceHosts, ['Primary', 'Paired']);
+  assert.ok(row.branches.includes('main') && row.branches.includes('paired-topic'));
+  assert.equal(row.provenance.status, 'governed');
+  assert.equal(row.provenance.decisionId, 'fixture-decision');
+  assert.equal(row.provenance.overrideReason, 'Compare output');
+  const detail = await fetch(main.url + '/api/commit/' + encodeURIComponent(newKey) + '/' + pairedOnly).then((res) => res.json());
+  assert.equal(detail.files[0].path, 'paired.txt');
+  assert.ok(!/distinctWindowCommits|recentShas/.test(JSON.stringify(data)));
+});
+
+test('rename inference requires verified history and protects owners and separately published projects', () => {
+  const now = Date.parse('2026-02-08T12:00:00Z');
+  const oldKey = 'github:example/old-repo';
+  const newKey = 'github:example/new-repo';
+  const otherKey = 'github:another-example/old-repo';
+  const aliases = { [oldKey]: newKey, [otherKey]: newKey };
+  const time = (id) => new Date(now - id * 60000).toISOString();
+  const row = (id, committedAt = time(id)) => ({ sha: id.toString(16).padStart(40, '0'), committedAt });
+  const run = (left, right, { key = oldKey, recentShas = [], ...feed } = {}, github = []) => {
+    const source = (projectKey, commits, id, recent = []) => ({ host: { id, label: id }, provenance: [],
+      projects: [{ key: projectKey, name: projectKey.split('/').at(-1), recentShas: recent }], commits: commits.map((entry) =>
+        ({ ...entry, projectKey, subject: 'Sample change', branches: ['main'] })) });
+    return buildSnapshot({ snapshot: source(newKey, left, 'local') }, [
+      { remote: { host: 'paired' }, snapshot: source(key, right, 'paired', recentShas) }
+    ], normalizeConfig({ feed }), { summarize() {} }, now, null, false, github);
+  };
+  const keys = (snapshot) => snapshot.projects.map(({ key }) => key).sort();
+  const split = [newKey, oldKey];
+  const left = [row(1), row(4), row(5)];
+  const right = [row(2), row(3), row(4)];
+  assert.deepEqual(keys(run(left, [row(2), row(3)], { repoAliases: aliases })), split);
+  assert.deepEqual(keys(run(left, right)), split);
+  assert.deepEqual(keys(run(left, right, { repoAliases: { [newKey]: oldKey } })), [oldKey]);
+  assert.deepEqual(keys(run(left, [row(4, time(8))])), split);
+  assert.deepEqual(keys(run(left, [row(1), row(6), row(7)])), [newKey]);
+  assert.deepEqual(keys(run(left, right, { recentShas: [row(5)] })), [newKey]);
+  assert.deepEqual(keys(run(left, [row(3), row(4)])), [newKey]);
+  assert.deepEqual(keys(run(left, [row(3), row(4)], { remotePublish: { publicProjects: [oldKey] } })), [oldKey]);
+  assert.deepEqual(keys(run(left, left, { key: otherKey, repoAliases: aliases })), [otherKey, newKey]);
+  assert.deepEqual(keys(run(left, left, { repoAliases: aliases, remotePublish: { publicProjects: split } })), split);
+
+  const merged = run(left, right, { recentShas: [row(5)] }, [{ ...row(6), projectKey: oldKey, projectName: 'old-repo',
+    originHost: 'github', subject: 'GitHub change', branches: ['main'] }]);
+  assert.equal(merged.projects[0].commits24h, 6);
+  assert.equal(merged.distinctWindowCommits.length, 6);
+  assert.ok(!JSON.stringify(merged).includes('distinctWindowCommits'));
 });
 
 test('collector joins paired Orca session facts with primary decisions and verifies reported Git prefixes', async (t) => {

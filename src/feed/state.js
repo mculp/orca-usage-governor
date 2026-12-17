@@ -8,7 +8,8 @@ import { readLocalHealth } from '../core/health.mjs';
 import { hostRef } from '../core/privacy.mjs';
 import { capacity } from '../core/status.mjs';
 import { indexOrcaProvenance, loadProvenanceLaunches, loadProvenanceStore, resolveCommitProvenance, rollupMergeProvenance } from '../provenance.js';
-import { byRecency, getCommitDetails, isCheckpointSubject, scanRepo, watchFeed } from './git-scanner.js';
+import { byRecency, commitsInWindow, commitSha40, day as DAY, getCommitDetails, indexCommitTimes, isCheckpointSubject,
+  recentShaLimit, scanRepo, watchFeed } from './git-scanner.js';
 import { githubSha } from './github-sync.js';
 import { createOrcaDbReader } from './orca-db.js';
 import { createPrMergeCache, parsePrNumber } from './pr-merges.js';
@@ -16,10 +17,9 @@ import { discoverProjects, githubProjectKey } from './projects.js';
 import { fullFeed } from './public-filter.js';
 import { collectorConstituentLookup, collectorOrcaFacts, joinRemoteProvenance, loadLaunchBindings } from './remote-collector.js';
 
-const DAY = 86400e3;
 const exec = promisify(execFile);
 const emptyStore = () => ({ trackingStartedAt: null, commits: new Map() });
-export const commitKey = ({ projectKey, sha }) => projectKey + ':' + sha;
+export const commitKey = ({ projectKey, sha }) => projectKey + ':' + (commitSha40(sha) ?? sha);
 const statuses = new Set(['governed', 'manual', 'ungoverned_agent']);
 const entryKey = ({ projectKey, commitSha }) => commitKey({ projectKey, sha: commitSha });
 
@@ -99,14 +99,16 @@ export function createLocalFeed(config, { env, now, onUpdate, collector, readHea
       if (closed) return;
       let result;
       try {
-        result = await scanRepo(repo.path, config.feed.maxCommitsPerRepo, scans.get(repo.path));
+        result = await scanRepo(repo.path, config.feed.maxCommitsPerRepo, scans.get(repo.path), now());
       } catch {
         continue;
       }
       nextScans.set(repo.path, result);
       if (!projects.has(repo.key)) {
-        projects.set(repo.key, { key: repo.key, name: repo.name, displayName: repo.displayName, defaultBranch: result.defaultBranch });
+        projects.set(repo.key, { key: repo.key, name: repo.name, displayName: repo.displayName,
+          defaultBranch: result.defaultBranch, recentShas: [] });
       }
+      projects.get(repo.key).recentShas.push(...result.recentShas);
       for (const gitCommit of result.commits) {
         const commit = { ...gitCommit, projectKey: repo.key };
         const key = commitKey(commit);
@@ -177,7 +179,9 @@ export function createLocalFeed(config, { env, now, onUpdate, collector, readHea
         workerSlots: publicSlots(fleetHosts.local?.available ? fleetHosts.local.workerSlots : null)
       },
       trackingStartedAt: store.trackingStartedAt,
-      projects: [...projects.values()],
+      projects: [...projects.values()].map(({ recentShas, ...project }) => ({ ...project,
+        recentShas: [...indexCommitTimes(recentShas).values()].sort(byRecency).slice(0, collector ? recentShaLimit : Infinity)
+      })),
       commits: ordered,
       provenance, orcaFacts, launchDecisions,
       ...(collector && { constituentLookup: collectorConstituentLookup(store.commits, new Set(provenance.map((row) => row.commitSha))) })
@@ -241,6 +245,99 @@ function mergeBranches(a, b) {
     ...(constituents && { mergeConstituentShas: [...new Set([...(a.mergeConstituentShas ?? []), ...(b.mergeConstituentShas ?? [])])] }) };
 }
 
+const provenanceOrder = ['not_recorded', 'manual', 'ungoverned_agent', 'governed'];
+function provenanceRichness(provenance) {
+  return ['decisionId', 'dispatchId', 'overrideReason', 'mergedPr'].filter((key) => provenance[key]).length +
+    (provenance.contributors?.length ?? 0) + Number(Boolean(provenance.reasonText && !/^Not recorded — /.test(provenance.reasonText)));
+}
+
+function compareProvenance(a, b) {
+  return provenanceOrder.indexOf(a.status) - provenanceOrder.indexOf(b.status) || provenanceRichness(a) - provenanceRichness(b);
+}
+
+function mergeCommit(a, b) {
+  const winner = compareProvenance(a.provenance, b.provenance) >= 0 ? a : b;
+  const content = a.originHost === 'github' && b.originHost !== 'github' ? b : a;
+  return { ...mergeBranches(content, content === a ? b : a), diffstat: content.diffstat ?? (content === a ? b : a).diffstat,
+    provenance: winner.provenance, originHost: winner.provenance.status === 'not_recorded' ? content.originHost : winner.originHost,
+    sourceHosts: [...new Set([...a.sourceHosts, ...b.sourceHosts])] };
+}
+
+export function canonicalizeRenamedProjects(rawProjects, { repoAliases = {}, publicProjects = [] } = {}) {
+  const publicKeys = new Set(publicProjects);
+  const owner = (key) => /^github:([a-z\d][a-z\d-]*)\/[a-z\d_.-]+$/.exec(key)?.[1];
+  const groups = new Map();
+  const keys = [...rawProjects.keys()].sort();
+  const history = new Map(keys.map((key) => {
+    const project = rawProjects.get(key);
+    const times = indexCommitTimes([...project.commits, ...project.recentShas]);
+    const latest = [...times.values()].sort((a, b) => byRecency(a, b) || a.sha.localeCompare(b.sha))[0];
+    return [key, { times, latest, commitCount: project.commits.length }];
+  }));
+  for (const key of keys) groups.set(key, { key, members: [key] });
+
+  function canMerge(left, right, explicit) {
+    const leftOwner = owner(left);
+    const rightOwner = owner(right);
+    if ((publicKeys.has(left) && publicKeys.has(right)) ||
+        (leftOwner !== rightOwner && (!explicit || (leftOwner && rightOwner))) ||
+        (!explicit && !leftOwner)) return false;
+    const a = history.get(left);
+    const b = history.get(right);
+    const matches = (entry) => Date.parse(a.times.get(entry.sha)?.committedAt) === Date.parse(b.times.get(entry.sha)?.committedAt);
+    if ([a.latest, b.latest].some((entry) => entry && matches(entry))) return true;
+    const minimum = explicit || a.commitCount <= 2 || b.commitCount <= 2 ? 1 : 2;
+    const smaller = a.times.size <= b.times.size ? a.times : b.times;
+    let overlap = 0;
+    for (const entry of smaller.values()) if (matches(entry) && ++overlap === minimum) return true;
+    return false;
+  }
+
+  function merge(left, right, explicit) {
+    const a = groups.get(left);
+    const b = groups.get(right);
+    if (!a || !b || a === b || !a.members.every((x) => b.members.every((y) => canMerge(x, y, explicit)))) return;
+    const preferred = (key) => {
+      const latest = history.get(key).latest;
+      return [Number(publicKeys.has(key)), Number(explicit && key === b.key),
+        Number(Boolean(rawProjects.get(key).local)), latest ? Date.parse(latest.committedAt) : -Infinity];
+    };
+    const aPriority = preferred(a.key);
+    const order = preferred(b.key).map((value, i) => value - aPriority[i]).find(Boolean);
+    const key = (order ?? (a.key < b.key ? -1 : 1)) > 0 ? b.key : a.key;
+    const group = { key, members: [...a.members, ...b.members].sort() };
+    for (const member of group.members) groups.set(member, group);
+  }
+
+  for (const key of keys) {
+    if (Object.hasOwn(repoAliases, key)) merge(key, repoAliases[key], true);
+  }
+  for (const [i, key] of keys.entries()) {
+    for (const other of keys.slice(i + 1)) merge(key, other, false);
+  }
+
+  return new Map([...new Set(groups.values())].map(({ key, members }) => {
+    const canonical = rawProjects.get(key);
+    const commits = new Map();
+    const hosts = new Set();
+    for (const member of [key, ...members.filter((member) => member !== key)]) {
+      const bucket = rawProjects.get(member);
+      for (const host of bucket.hosts) hosts.add(host);
+      for (const commit of bucket.commits) {
+        const sha = commitSha40(commit.sha);
+        const id = sha ?? commitKey(commit);
+        const prior = commits.get(id);
+        commits.set(id, prior ? mergeCommit(prior, commit) : commit);
+      }
+    }
+    return [key, { ...canonical, members, hosts: [...hosts],
+      defaultBranch: canonical.defaultBranch ?? members.map((member) => rawProjects.get(member).defaultBranch).find(Boolean),
+      recentShas: [...indexCommitTimes(members.flatMap((member) => rawProjects.get(member).recentShas)).values()],
+      commits: [...commits.values()].map((commit) => ({ ...commit, sha: commitSha40(commit.sha) ?? commit.sha,
+        projectKey: key, projectName: canonical.displayName ?? canonical.name })).sort(byRecency) }];
+  }));
+}
+
 function harnessMix(commits) {
   const mix = new Map();
   for (const { provenance } of commits) {
@@ -255,11 +352,7 @@ function harnessMix(commits) {
   return [...mix.values()];
 }
 
-function age(commits, since) {
-  return commits.filter((commit) => Date.parse(commit.committedAt) >= since);
-}
-
-function activity(project, commits, summarizer, now, summaryMode) {
+function activity(project, commits, recentShas, summarizer, now, summaryMode) {
   const sparkline7d = Array(7).fill(0);
   const today = new Date(now);
   today.setHours(0, 0, 0, 0);
@@ -268,35 +361,36 @@ function activity(project, commits, summarizer, now, summaryMode) {
     date.setDate(date.getDate() - 6 + i);
     return date.getTime();
   });
-  for (const { committedAt } of commits) {
+  for (const { committedAt } of recentShas) {
     const day = starts.findLastIndex((start) => Date.parse(committedAt) >= start);
     if (day >= 0) sparkline7d[day]++;
   }
-  const week = age(commits, now - DAY * 7);
+  const week = commitsInWindow(commits, now, 7 * DAY);
   // Keep the SHA order stable across hosts even when commits share a timestamp or age out of the week.
   const summaryCommits = summaryMode === 'codex'
     ? commits.toSorted((a, b) => byRecency(a, b) || a.sha.localeCompare(b.sha))
     : (week.length ? week : commits.slice(0, 12));
   return {
     ...project,
-    commits24h: age(week, now - DAY).length,
-    commits7d: week.length,
-    lastCommitAt: commits[0]?.committedAt ?? null,
+    commits24h: commitsInWindow(recentShas, now, DAY).length,
+    commits7d: recentShas.length,
+    lastCommitAt: [commits[0], ...recentShas].filter(Boolean).sort(byRecency)[0]?.committedAt ?? null,
     activeBranches: new Set(week.flatMap(({ branches }) => branches)).size,
     sparkline7d,
     harnessMix: harnessMix(commits),
+    diffstat: Object.fromEntries(['files', 'insertions', 'deletions'].map((field) =>
+      [field, commits.reduce((total, commit) => total + (commit.diffstat?.[field] ?? 0), 0)])),
     summary: summarizer.summarize(project.key, summaryCommits)
   };
 }
 
-function statsFor(commits, now, pairedPlacements, pairedOrigins) {
-  const today = age(commits, now - DAY);
+function statsFor(commits, window, activeProjects24h, now, pairedPlacements, pairedOrigins) {
   const count = (status) => commits.filter(({ provenance }) => provenance.status === status).length;
   return {
     totalCommitsLoaded: commits.length,
-    commits24h: today.length,
-    commits7d: age(commits, now - DAY * 7).length,
-    activeProjects24h: new Set(today.map(({ projectKey }) => projectKey)).size,
+    commits24h: commitsInWindow(window, now, DAY).length,
+    commits7d: window.length,
+    activeProjects24h,
     governedCount: count('governed'), manualCount: count('manual'),
     ungovernedAgentCount: count('ungoverned_agent'), notRecordedCount: count('not_recorded'),
     overrideCount: commits.filter(({ provenance }) => (provenance.contributors ?? [provenance])
@@ -400,9 +494,11 @@ export function buildSnapshot(local, bridges, config, summarizer, now, prMerges,
     const retained = source.id === 'local' ? local.provenanceStore?.commits :
       new Map((source.snapshot.constituentLookup ?? []).map((row) => [row.commitSha, row]));
     ledgers.push({ source, active, retained });
-    for (const { key, name, displayName, defaultBranch } of source.snapshot.projects) {
-      const p = projects.get(key) ?? { key, name, displayName, defaultBranch, hosts: [] };
+    for (const { key, name, displayName, defaultBranch, recentShas = [] } of source.snapshot.projects) {
+      const p = projects.get(key) ?? { key, name, displayName, defaultBranch, hosts: [], recentShas: [] };
       if (!p.hosts.includes(source.label)) p.hosts.push(source.label);
+      p.local ||= source.id === 'local';
+      p.recentShas.push(...recentShas);
       p.defaultBranch ??= defaultBranch;
       projects.set(key, p);
     }
@@ -416,16 +512,12 @@ export function buildSnapshot(local, bridges, config, summarizer, now, prMerges,
       merged.set(key, item);
     }
   }
-  if (githubCommits.length) {
-    const seen = knownGithubShas(local, bridges);
-    for (const commit of githubCommits) {
-      if (seen.has(commit.sha)) continue;
-      seen.add(commit.sha);
-      const { projectKey: key, projectName: name } = commit;
-      if (!projects.has(key)) projects.set(key, { key, name, defaultBranch: 'main', hosts: ['github'] });
-      else if (!projects.get(key).hosts.includes('github')) projects.get(key).hosts.push('github');
-      merged.set(commitKey(commit), { commit, sources: new Set(['github']) });
-    }
+  for (const commit of githubCommits) {
+    if (merged.has(commitKey(commit))) continue;
+    const { projectKey: key, projectName: name } = commit;
+    if (!projects.has(key)) projects.set(key, { key, name, defaultBranch: 'main', hosts: ['github'], recentShas: [] });
+    else if (!projects.get(key).hosts.includes('github')) projects.get(key).hosts.push('github');
+    merged.set(commitKey(commit), { commit, sources: new Set(['github']) });
   }
   const grouped = new Map([...projects.keys()].map((key) => [key, []]));
   const projectShas = new Map([...projects.keys()].map((key) => [key, []]));
@@ -458,17 +550,9 @@ export function buildSnapshot(local, bridges, config, summarizer, now, prMerges,
     const governed = resolved.filter(({ provenance }) => provenance.status === 'governed' &&
       (!newMatch || provenance.matchSource === newMatch));
     const candidates = governed.length ? governed : resolved;
-    // Multiple hosts can report a mirrored commit. A conflicting decision is
-    // ambiguous, so only resolve records that agree on the decision identity.
-    const first = candidates[0];
-    const sameDecision = candidates.every((candidate) => candidate === first ||
-      (candidate.provenance.status === first.provenance.status &&
-        (candidate.provenance.decisionId || candidate.row.bindingId) &&
-        (candidate.provenance.decisionId || candidate.row.bindingId) === (first.provenance.decisionId || first.row.bindingId)));
-    const record = sameDecision ? first : null;
-    const origins = new Set((record ? candidates : []).map(({ row, source }) => recordedOrigin(row, source, labels)).filter(Boolean));
+    const record = candidates.sort((a, b) => compareProvenance(b.provenance, a.provenance))[0];
     const provenance = record?.provenance ?? resolve(null, null, records.length ? null : orcaFacts);
-    return { provenance, originHost: origins.size === 1 ? [...origins][0] : null };
+    return { provenance, originHost: record ? recordedOrigin(record.row, record.source, labels) : null };
   }
 
   const direct = new Map();
@@ -508,13 +592,29 @@ export function buildSnapshot(local, bridges, config, summarizer, now, prMerges,
     });
   }
   if (prMerges && enqueueLookups) prMerges.enqueue([...grouped.values()].flat());
+  for (const [key, commits] of grouped) projects.get(key).commits = commits;
+  const publicProjects = config.feed.remotePublish?.publicProjects ?? [];
+  const publicKeys = new Set(publicProjects);
+  const canonical = canonicalizeRenamedProjects(projects, { repoAliases: config.feed.repoAliases, publicProjects });
   const cards = [];
-  for (const [key, group] of grouped) {
-    group.sort(byRecency);
-    cards.push(activity(projects.get(key), group, summarizer, now, config.feed.summarizer.mode));
+  const projectWindows = new Map();
+  const distinct = new Map();
+  const membersByProject = new Map();
+  grouped.clear();
+  for (const [key, { commits, recentShas, members, local: _local, ...project }] of canonical) {
+    grouped.set(key, commits);
+    membersByProject.set(key, members);
+    const window = commitsInWindow(indexCommitTimes([...recentShas, ...commits]).values(), now, 7 * DAY);
+    projectWindows.set(key, window);
+    for (const item of window) {
+      const prior = distinct.get(item.sha);
+      if (!prior || (!publicKeys.has(prior.projectKey) && publicKeys.has(key))) distinct.set(item.sha, { ...item, projectKey: key });
+    }
+    cards.push(activity(project, commits, window, summarizer, now, config.feed.summarizer.mode));
   }
+  const window = [...distinct.values()];
   const visible = selectTimeline(grouped.values(), config.feed);
-  return {
+  const snapshot = {
     generatedAt: new Date(now).toISOString(),
     trackingStartedAt,
     hosts: sources.map(({ id, label, online, lastSeenAt, snapshot }) => {
@@ -525,8 +625,12 @@ export function buildSnapshot(local, bridges, config, summarizer, now, prMerges,
         workerSlots: publicSlots(fleetHost?.available ? fleetHost.workerSlots : online ? snapshot?.host.workerSlots : null)
       };
     }),
-    projects: cards, commits: visible, stats: statsFor(visible, now, pairedPlacements, pairedOrigins),
-    // The in-process publisher counts all scanned commits and caps the public timeline independently.
-    [fullFeed]: { groups: grouped, selectTimeline: (groups) => selectTimeline(groups, config.feed) }
+    projects: cards, commits: visible, stats: statsFor(visible, window, cards.filter((card) => card.commits24h > 0).length,
+      now, pairedPlacements, pairedOrigins),
+    [fullFeed]: { groups: grouped, projectWindows, membersByProject,
+      aliasProjects: [...projects.values()].filter(({ key }) => !canonical.has(key))
+        .map(({ key, name, displayName }) => ({ key, name, displayName })),
+      selectTimeline: (groups) => selectTimeline(groups, config.feed) }
   };
+  return Object.defineProperty(snapshot, 'distinctWindowCommits', { value: window });
 }

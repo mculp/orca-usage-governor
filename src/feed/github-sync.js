@@ -3,13 +3,13 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { githubFeedProjectPattern, writeAtomicState } from '../core/config.mjs';
-import { byRecency, isCheckpointSubject } from './git-scanner.js';
+import { byRecency, commitSha40, isCheckpointSubject } from './git-scanner.js';
 import { parsePrNumber } from './pr-merges.js';
 
 const exec = promisify(execFile);
 const cacheLimit = 400;
 const shortSha = (sha) => sha.slice(0, 7);
-export const githubSha = (sha) => typeof sha === 'string' && /^[a-f0-9]{40}$/i.test(sha) ? sha.toLowerCase() : null;
+export const githubSha = commitSha40;
 
 function readCache(file) {
   try {
@@ -102,19 +102,11 @@ export function createGithubSync(feed, { stateDir, env = process.env, now = Date
       }
     }
 
-    const seen = new Set();
-    const candidates = [];
-    for (const projectKey of projects) {
-      for (const item of lists.get(projectKey)?.commits ?? []) {
-        if (seen.has(item.sha)) continue;
-        seen.add(item.sha);
-        candidates.push({ ...item, projectKey });
-      }
-    }
+    const candidates = projects.flatMap((projectKey) => (lists.get(projectKey)?.commits ?? []).map((item) => ({ ...item, projectKey })));
     const newest = new Map([...cache, ...candidates.map((item) => [item.sha, item])].sort((a, b) => byRecency(a[1], b[1])));
     const retain = new Set([...newest.keys()].slice(0, cacheLimit));
     const localShas = knownShas();
-    const requests = candidates.sort(byRecency)
+    const requests = [...new Map(candidates.sort(byRecency).map((item) => [item.sha, item])).values()]
       .filter(({ sha }) => retain.has(sha) && !localShas.has(sha) && !cache.has(sha)).slice(0, 20);
     let dirty = false;
     async function fillDetails() {

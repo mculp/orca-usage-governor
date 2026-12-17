@@ -152,6 +152,51 @@ test('swarm activity counts the full feed and exposes only commit counts and coa
   }
 });
 
+test('public activity counts full distinct windows across renamed slugs and gives public membership precedence', () => {
+  const now = Date.parse(date);
+  const ago = (minutes) => new Date(now - minutes * 60000).toISOString();
+  const oldKey = 'github:example/old-repo';
+  const newKey = 'github:example/new-repo';
+  const otherPublic = 'github:example/another-public-repo';
+  const publicRows = Array.from({ length: 70 }, (_, i) => commit(i + 1, { committedAt: ago(i + 2) }));
+  const shared = publicRows.at(-1);
+  const privateRecent = { sha: shaFor(81), committedAt: ago(17.5), projectKey: oldKey };
+  const privateWeek = { sha: shaFor(82), committedAt: ago(10080), projectKey: oldKey };
+  const raw = snapshot(publicRows.slice(0, 60), [project, { key: oldKey, name: 'old-repo' },
+    { key: newKey, name: 'new-repo' }, { key: otherPublic, name: 'Another public repo' }]);
+  Object.defineProperty(raw, 'distinctWindowCommits', { value: [
+    ...publicRows.map(({ sha, committedAt, projectKey }) => ({ sha, committedAt, projectKey })),
+    { sha: shared.sha.toUpperCase(), committedAt: shared.committedAt, projectKey: oldKey },
+    { sha: shared.sha, committedAt: shared.committedAt, projectKey: otherPublic },
+    privateRecent, privateWeek, { ...privateRecent, sha: privateRecent.sha.toUpperCase(), projectKey: newKey },
+    { sha: 'abcdef0', committedAt: ago(1), projectKey: newKey },
+    { sha: shaFor(83), committedAt: ago(10081), projectKey: newKey },
+    { sha: shaFor(84), committedAt: ago(-1), projectKey: newKey }
+  ] });
+  raw.commits.push({ ...publicRows[0], sha: publicRows[0].sha.toUpperCase() });
+  const options = { ...publicOptions, publicProjects: [projectKey, otherPublic], now };
+  const safe = sanitizePublicSnapshot(raw, options);
+  assert.deepEqual(safe.swarmActivity, {
+    publicCommits24h: 70, privateCommits24h: 1, totalCommits24h: 71,
+    publicCommits7d: 70, privateCommits7d: 2, totalCommits7d: 72,
+    privateActivityWindow: 'active_1h', privateActiveRecently: true
+  });
+  assert.equal(safe.commits.length, 60);
+  assert.equal(safe.stats.totalCommitsLoaded, 60);
+  assert.equal(safe.stats.commits24h, 70);
+  assert.equal(safe.stats.commits7d, 70);
+  assert.deepEqual(safe.projects.map(({ key, commits24h, commits7d }) => [key, commits24h, commits7d]), [
+    [projectKey, 70, 70], [otherPublic, 1, 1]
+  ]);
+
+  const event = sanitizePublicEvent({ type: 'snapshot', data: raw }, options);
+  assert.deepEqual(event.data, safe);
+  for (const value of ['distinctWindowCommits', 'recentShas', 'old-repo', 'new-repo', 'privateProjectCount',
+    privateRecent.sha, privateRecent.committedAt, privateWeek.sha, privateWeek.committedAt]) {
+    assert.ok(!JSON.stringify(event).includes(value), `unexpected field or value: ${value}`);
+  }
+});
+
 test('public details and delta events scrub nested values and keep relative file stats', () => {
   const detail = sanitizePublicCommitDetail({ ...contaminated, files: [
     { path: 'src/app.js', status: 'M', insertions: 2, deletions: 1, localPath: path },
