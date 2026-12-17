@@ -18,6 +18,8 @@ const routing = {
   fileCount: { type: 'integer', minimum: 0 },
   preferRemote: boolean,
   noAutoOffload: boolean,
+  priority: { type: 'string', enum: ['express', 'normal', 'background'] },
+  express: boolean,
   override: string,
   overrideReason: { ...string, description: 'Short, non-sensitive reason for an explicit model override.' },
   on: string,

@@ -1,7 +1,8 @@
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
-import { normalizeConfig, readConfig, runtimePaths, safeHost } from './config.mjs';
+import { expressReserveSlots, normalizeConfig, readConfig, runtimePaths, safeHost } from './config.mjs';
 import { MODEL_POLICY } from './catalog.mjs';
 import {
+  activeBotChatCount,
   activeBrowserCount,
   activeHostCount,
   createOrcaReaders,
@@ -10,7 +11,7 @@ import {
   pruneLeases,
   readGovernorState
 } from './fleet.mjs';
-import { healthReason, hostLimits } from './health.mjs';
+import { healthReason, healthWarning, hostLimits } from './health.mjs';
 import { hasCredential, hostRef } from './privacy.mjs';
 import { evaluateQuotas } from './quotas.mjs';
 
@@ -121,17 +122,21 @@ async function fleetSnapshot(dependencies, includeQuotas) {
     }
     const limits = hostLimits(config, name);
     const reason = healthReason(health, limits);
-    const diskWarning =
-      reason !== 'host_low_disk' && Number.isFinite(health?.freeDiskGib) && health.freeDiskGib < limits.warnFreeDiskGib;
+    const active = activeHostCount(name, workers.rows, chats.rows, leases, canonicalHost);
+    const reserve = expressReserveSlots(config.hosts, name);
     hosts[name] = {
-      active: activeHostCount(name, workers.rows, chats.rows, leases, canonicalHost),
+      active,
+      activeBotChats: activeBotChatCount(name, chats.rows, canonicalHost),
+      expressReserveSlots: reserve,
+      expressSlotsRemaining:
+        reserve > 0 && host?.maxConcurrent != null ? Math.min(reserve, Math.max(0, host.maxConcurrent - active)) : 0,
       activeLeases: leases.filter((lease) => canonicalHost(lease.host ?? 'local') === canonicalHost(name)).length,
       maxConcurrent: host?.maxConcurrent ?? null,
       activeBrowser: activeBrowserCount(name, leases, canonicalHost),
       ...limits,
       health,
       healthReason: reason,
-      healthWarning: diskWarning ? 'host_low_disk' : null,
+      healthWarning: healthWarning(health, limits),
       available,
       autoOffload: host?.autoOffload ?? false,
       ...(includeQuotas ? { quotas: evaluateQuotas(rates ?? {}, now()) } : {})
@@ -201,6 +206,8 @@ export async function capacity(dependencies = {}) {
       workerSlots: slots(host.active, host.maxConcurrent, host.available),
       browserSlots: slots(host.activeBrowser, host.maxConcurrentBrowser, host.available),
       activeLeases: host.activeLeases,
+      activeBotChats: host.activeBotChats,
+      expressSlots: { reserved: host.expressReserveSlots, remaining: host.expressSlotsRemaining },
       health: {
         status: healthStatus,
         reason: host.healthReason ?? host.healthWarning,

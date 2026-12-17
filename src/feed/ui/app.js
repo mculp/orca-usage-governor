@@ -82,6 +82,7 @@
     lastBeat: 0,
     connectedOnce: false,
     groupSig: '',
+    stopwatch: null,
   };
   let $ = {};
   let sparkSeq = 0;
@@ -1345,6 +1346,42 @@
     if (p && p.key) S.projects.set(p.key, p);
   }
 
+  // ── Light-Pole Stopwatch (local feed only; the public snapshot never carries it) ──
+  const SW_STAGES = ['queued', 'building', 'testing', 'qa', 'deploying', 'live'];
+  function fmtClock(ms) {
+    const total = Math.max(0, Math.round(Number(ms) / 1000));
+    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+  }
+  function renderStopwatch() {
+    const runs = S.stopwatch;
+    $.swBlock.hidden = S.publicView || !Array.isArray(runs) || runs.length === 0;
+    if ($.swBlock.hidden) { $.swList.replaceChildren(); return; }
+    const now = Date.now();
+    $.swList.replaceChildren(...runs.map((run) => {
+      const elapsed = Number.isFinite(run.elapsedMs) ? run.elapsedMs : now - ts(run.startedAt);
+      const outcome = run.outcome || 'running';
+      const stages = SW_STAGES.filter((stage) => Number.isFinite(run.stageDurationsMs?.[stage]) && (run.stageDurationsMs[stage] > 0
+        || (run.marks || []).some((m) => m.stage === stage && Number.isFinite(m.durationMs))));
+      return h('li', { class: 'swrun', dataset: { outcome, priority: run.priority } },
+        h('span', { class: 'swclock num', text: fmtClock(elapsed), title: 'Elapsed turnaround (m:ss)' }),
+        h('span', { class: `swbadge is-${run.priority === 'express' ? 'express' : 'normal'}`, text: run.priority === 'express' ? 'EXPRESS' : 'NORMAL' }),
+        h('span', { class: 'swlabel', text: run.label || run.id }),
+        run.repo ? h('span', { class: 'swrepo', text: run.repo }) : null,
+        h('span', { class: 'swstages' }, stages.map((stage) => {
+          const tested = (run.marks || []).find((m) => m.stage === stage && m.source);
+          return h('span', { class: 'swchip', dataset: { stage }, text: `${stage} ${fmtClock(run.stageDurationsMs[stage])}${tested ? ` · ${tested.source}` : ''}` });
+        })),
+        h('span', { class: 'swoutcome', text: outcome }));
+    }));
+  }
+  async function pollStopwatch() {
+    if (S.stopwatch === null || S.publicView || document.hidden) return;
+    try {
+      const data = await fetchJSON(`${API}/stopwatch`);
+      if (Array.isArray(data.stopwatch)) { S.stopwatch = data.stopwatch; renderStopwatch(); }
+    } catch { /* The next poll retries. */ }
+  }
+
   function applySnapshot(snap, { animateNew = false, refreshDetails = false } = {}) {
     if (snap.revision < S.revision || (S.lastPublishedAt && ts(snap.lastPublishedAt) < ts(S.lastPublishedAt))) return;
     S.revision = snap.revision || S.revision;
@@ -1354,6 +1391,7 @@
     S.lastPublishedAt = snap.lastPublishedAt || null;
     S.hubStale = snap.hubStale === true;
     S.swarmActivity = snap.swarmActivity || null;
+    if (Array.isArray(snap.stopwatch)) S.stopwatch = snap.stopwatch;
     $.timelineNote.hidden = !S.publicView;
     if ('trackingStartedAt' in snap) S.tracking = snap.trackingStartedAt;
     S.hosts = Array.isArray(snap.hosts) ? snap.hosts : S.hosts;
@@ -1394,6 +1432,7 @@
     S.loaded = true;
     renderFreshness();
     renderHosts();
+    renderStopwatch();
     renderKpis();
     renderProjects({ initial: first });
     renderFilters();
@@ -1581,6 +1620,7 @@
       kpiOffloaded: id('kpi-offloaded'), kpiOffloadedPct: id('kpi-offloaded-pct'), kpiOffloadedMeter: id('kpi-offloaded-meter'), kpiOffloadedFoot: id('kpi-offloaded-foot'),
       harnessBar: id('harness-bar'), harnessLegend: id('harness-legend'), harnessTotal: id('kpi-harness-total'),
       pgrid: id('pgrid'), projectsNote: id('projects-note'),
+      swBlock: id('stopwatch-block'), swList: id('stopwatch-list'),
       timeline: id('timeline'), timelineNote: id('timeline-note'), search: id('search'), statusFilter: id('status-filter'), harnessFilter: id('harness-filter'), hostFilter: id('host-filter'),
       focusRow: id('focus-row'), stream: id('stream'), countBadge: id('count-badge'),
       newPill: id('new-pill'), newPillText: id('new-pill-text'), tip: id('tip'), toasts: id('toasts'),
@@ -1638,6 +1678,7 @@
     else window.addEventListener('resize', setHeader);
 
     setInterval(tick, 15000);
+    setInterval(pollStopwatch, 8000);
     // Watchdog: a silent stream (no event or heartbeat for 75s) is treated as dead.
     setInterval(() => {
       if (S.es && $.live.dataset.state === 'live' && Date.now() - S.lastBeat > 75000) {

@@ -829,3 +829,35 @@ test('the local feed serves both repositories while the publisher and hosted pro
     assert.equal(detail.files[0].path, 'hello.txt');
     assert.equal(detail.files[0].insertions, 1);
   });
+
+const stopwatchRuns = [{
+  id: 'run-private', label: 'Private client launch', priority: 'express', repo: 'closed-repo',
+  startedAt: date, finishedAt: date, outcome: 'live', commit: 'abc1234', elapsedMs: 90000,
+  stageDurationsMs: { testing: 30000 }, marks: [{ stage: 'testing', at: date, durationMs: 30000, source: 'auspecs', note: 'private note' }]
+}];
+
+test('the local Light-Pole Stopwatch never reaches a public snapshot or an unfiltered publish', async () => {
+  const input = { ...snapshot(), stopwatch: stopwatchRuns };
+  const safe = sanitizePublicSnapshot(input, publicOptions);
+  assert.equal('stopwatch' in safe, false);
+  assert.doesNotMatch(JSON.stringify(safe), /Private client launch|closed-repo|private note|auspecs|stopwatch/i);
+  const event = sanitizePublicEvent({ type: 'snapshot', data: input }, publicOptions);
+  assert.doesNotMatch(JSON.stringify(event), /Private client launch|closed-repo|private note|stopwatch/i);
+
+  const clock = new TestClock();
+  const sent = [];
+  const publisher = new RemoteFeedPublisher({
+    url: 'https://hub.example.test', key: secret, publicSafe: false, verifyPublicVisibility: false, publicProjects: []
+  }, {
+    now: clock.now, timers: clock, execGh,
+    fetchImpl: async (url, params) => {
+      sent.push(JSON.parse(params.body));
+      return new Response(null, { status: 204 });
+    }
+  });
+  publisher.start(input);
+  await clock.tick(0);
+  assert.ok(sent.length >= 1);
+  assert.doesNotMatch(JSON.stringify(sent), /Private client launch|closed-repo|private note|stopwatch/i);
+  publisher.stop();
+});

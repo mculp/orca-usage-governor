@@ -150,7 +150,7 @@ test('an explicitly pinned unhealthy host is refused and a host floor override a
 test('a paired Mac with 15 GiB free disk can launch and reports a disk warning', async (t) => {
   const { deps, config } = fixture(t);
   deps.readHealth = only(peer, { ...mac, freeDiskGib: 15 });
-  const { result } = await launch(deps, 'demo', '--needs-browser');
+  const { result } = await launch(deps, 'demo', '--needs-browser', '--on', peer);
   assert.deepEqual([result.host, result.action], [peer, 'launched']);
   const paired = (await status(deps)).hosts[peer];
   assert.deepEqual([paired.healthReason, paired.healthWarning], [null, 'host_low_disk']);

@@ -22,6 +22,7 @@ export type Policy = HealthLimits & {
 export type Host = Partial<HealthLimits> & {
   maxConcurrent: number;
   autoOffload?: boolean;
+  expressReserveSlots?: number;
   repos?: Record<string, string>;
   retiredRepoIds?: string[];
 };
@@ -39,6 +40,9 @@ export type HostStatus = {
   available: boolean;
   activeBrowser?: number;
   activeLeases?: number;
+  activeBotChats?: number;
+  expressReserveSlots?: number;
+  expressSlotsRemaining?: number;
   maxConcurrentBrowser?: number;
   healthReason?: 'host_low_disk' | 'host_low_memory' | 'host_high_swap' | null;
   healthWarning?: 'host_low_disk' | null;

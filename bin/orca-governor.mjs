@@ -4,6 +4,7 @@ import { runAgentLauncher, runLauncher } from '../src/core/launcher.mjs';
 import { runAutomationGovernor } from '../src/core/automation.mjs';
 import { runGitHooks } from '../src/core/git-hooks.mjs';
 import { runSavingsReport } from '../src/core/savings.mjs';
+import { runStopwatch } from '../src/core/stopwatch.mjs';
 import { readConfig } from '../src/core/config.mjs';
 import { capacity, status } from '../src/core/status.mjs';
 import { select, startMcp } from '../src/mcp/server.mjs';
@@ -17,6 +18,11 @@ const help = `Usage: orca-governor COMMAND [options]
            [--prompt TEXT | --prompt-file PATH] [--surface chat|terminal]
   job      --job NAME [--automation-id ID] [--precheck | --manual --launch]
   hooks    install [--force] | status | uninstall [--json]
+  stopwatch start|mark|finish|list   Light-Pole Stopwatch: time a change from request to live
+           start  --id ID --label TEXT [--priority express|normal] [--repo NAME] [--started-at ISO] [--json]
+           mark   --id ID --stage queued|building|testing|qa|deploying|live [--duration-ms N] [--source NAME] [--note TEXT]
+           finish --id ID [--commit SHA] [--outcome live|canceled|failed] [--note TEXT]
+           list   [--limit N] [--json]   Newest first, with elapsed time and per-stage totals
   savings  [--repo ID] [--host HOST] [--since ISO] [--until ISO] [--json]
   status   Show live quotas, fleet slots, policy and recent decisions
   capacity [--dry-run]   Show sanitized fleet capacity and health (alias: health)
@@ -33,6 +39,8 @@ Routing: --summary TEXT [--file-count N] [--needs-browser] [--needs-3d]
   [--is-coordination] [--is-scriptable] [--override AGENT/MODEL[:EFFORT]]
   [--override-reason TEXT]  Record a short reason for an explicit override.
   [--repo SELECTOR] [--on HOST] [--prefer-remote] [--no-auto-offload]
+  [--priority express|normal|background] [--express]  Express may use the slot held back
+  by hosts.local.expressReserveSlots and stays on a healthy local host.
 Workers: --worktree current|new-child|new-top-level|SELECTOR [--name NAME]
   [--keep-open] [--retry-of DISPATCH] [--from HANDLE] [--ticket ID]
 Launch: --origin manual|cli|mcp|automation|worker|retry|agent|builder|qa|owner|BOT
@@ -106,7 +114,8 @@ async function main([command, ...args]) {
     agent: runAgentLauncher,
     job: runAutomationGovernor,
     hooks: runGitHooks,
-    savings: runSavingsReport
+    savings: runSavingsReport,
+    stopwatch: runStopwatch
   };
   if (!Object.hasOwn(handlers, command)) throw new Error();
   if (command === 'retry' && !argv.some((arg) => /^--retry-of(?:=|$)/.test(arg))) throw new Error();

@@ -91,6 +91,27 @@ Pair the host in Orca first. It needs a ready Git setup, Node.js, Orca CLI and a
 
 For new worktrees, `--needs-browser`, `--prefer-remote` or reaching the local threshold can trigger offload. Routine GPT work needs a matching Codex subscription on the remote host unless you explicitly prefer remote execution. Offline, full or incompatible hosts fall back to local evaluation. Use `--no-auto-offload` to opt out or `--on paired-host` to require a specific configured host. A pinned host may show unavailable quota during a dry run.
 
+## Express lane and slot accounting
+
+Chats in Orca bot home folders (`~/.orca/bots/...`) are coordinators, not coding workers. They do not use `maxConcurrent` slots; `status` and `capacity` report them separately as `activeBotChats`. Real worktree sessions, dispatched workers and governor leases still count once each.
+
+`hosts.<name>.expressReserveSlots` holds slots back for urgent work. It defaults to 1 on a configured `local` host with `maxConcurrent` above 1, and to 0 on paired hosts. Launches with `--priority express` (or `--express`) on `select`, `worker`, `agent`, `retry` and MCP may use every slot and stay on a healthy local host unless `--on`, `--prefer-remote`, or an unhealthy or full local host says otherwise. `normal` and `background` launches stop one short and report `local_express_slot_reserved`. The priority is recorded on the lease and in `decisions.jsonl`.
+
+Automatic offload also skips a paired host that is under `warnFreeDiskGib` and falls back to local with `autoOffloadFallback: remote_disk_warning_protect_qa`. Explicit `--on HOST` and express launches still go there while hard health limits hold.
+
+## Light-Pole Stopwatch
+
+`orca-governor stopwatch` times a change from request to live in `<stateDir>/stopwatch.jsonl` (private, sanitized, never published):
+
+```sh
+orca-governor stopwatch start --id ship-42 --label 'Ship the fix' --priority express --repo demo
+orca-governor stopwatch mark --id ship-42 --stage testing --duration-ms 31500 --source auspecs
+orca-governor stopwatch finish --id ship-42 --commit abc1234 --outcome live
+orca-governor stopwatch list --limit 10 --json
+```
+
+Stages are `queued`, `building`, `testing`, `qa`, `deploying` and `live`. A reported `--duration-ms` replaces the time measured between marks for that stage. The local Commit Pulse page shows the latest ten runs; the public hub snapshot never includes them.
+
 ## Host health and browser limits
 
 | Setting | Default | Effect |

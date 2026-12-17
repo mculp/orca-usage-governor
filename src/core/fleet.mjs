@@ -9,6 +9,7 @@ import { probeCodexAuth, probeHealth, probeMemory, readLocalHealth } from './hea
 import { withoutCredentials } from './privacy.mjs';
 
 export const DEFAULT_LEASE_TTL_MS = 15 * 60_000;
+export const PRIORITIES = ['express', 'normal', 'background'];
 const ACTIVE_STATES = new Set(['starting', 'ready', 'running', 'start_unknown']);
 const SETTLED_STATES = new Set(['done', 'completed', 'succeeded', 'stopped', 'failed', 'cancelled', 'abandoned']);
 const SETTLED_WORKTREE_STATES = new Set(['idle', 'inactive', 'exited', ...SETTLED_STATES]);
@@ -137,6 +138,7 @@ export function readGovernorState(file) {
         (lease.terminalHash === null || HASH.test(lease.terminalHash)) &&
         (lease.retryOfDispatchId === undefined || safeDispatch(lease.retryOfDispatchId)) &&
         (lease.host === undefined || safeHost(lease.host)) &&
+        (lease.priority === undefined || PRIORITIES.includes(lease.priority)) &&
         (lease.worktreeId === undefined || (typeof lease.worktreeId === 'string' && lease.worktreeId.length > 0))
     )
   ) {
@@ -223,7 +225,38 @@ function workspaceKeys(...values) {
     });
 }
 
-export function activeHostCount(host, workers, worktrees, leases, canonicalHost = (name) => name) {
+// Orca bot home folders host lightweight coordinator chats, not coding workers.
+export function isBotFolder(row) {
+  return (
+    row?.kind === 'folder' ||
+    [row?.worktreeId, row?.id].some((id) => typeof id === 'string' && id.startsWith('folder:')) ||
+    (typeof row?.path === 'string' && /(?:^|[\\/])\.orca[\\/]bots[\\/]/.test(row.path))
+  );
+}
+
+// Count active chats on bot home folders. They are informational and never occupy a worker slot.
+export function activeBotChatCount(host, worktrees, canonicalHost = (name) => name) {
+  const target = canonicalHost(host);
+  const seen = new Set();
+  let count = 0;
+  for (const row of worktrees) {
+    if (!isBotFolder(row) || canonicalHost(row.host ?? row.hostId ?? 'local') !== target) continue;
+    const active = (row.agents ?? []).filter((agent) => isActiveChatAgent(agent, (entry) => chatStatus(entry, row)));
+    if (!row.agents?.length) {
+      if (isActiveChat(row.status)) count++;
+      continue;
+    }
+    for (const agent of active) {
+      const hashes = [agent.handleHash, agent.terminalHash, ...worktreeAgentHashes(agent)].filter(Boolean);
+      if (hashes.some((hash) => seen.has(hash))) continue;
+      hashes.forEach((hash) => seen.add(hash));
+      count++;
+    }
+  }
+  return count;
+}
+
+export function activeHostCount(host, workers, worktrees, leases, canonicalHost = (name) => name, { includeBots = false } = {}) {
   const target = canonicalHost(host);
   const onHost = (row) => canonicalHost(row.host ?? row.hostId ?? 'local') === target;
   const overlaps = (left, right) => left.some((key) => right.includes(key));
@@ -257,6 +290,7 @@ export function activeHostCount(host, workers, worktrees, leases, canonicalHost 
 
   const chats = [];
   for (const row of worktrees.filter(onHost)) {
+    if (!includeBots && isBotFolder(row)) continue;
     const workspaces = workspaceKeys(row.worktreeId, row.id, row.path);
     for (const agent of row.agents ?? []) {
       if (!isActiveChatAgent(agent, (entry) => chatStatus(entry, row))) continue;
@@ -875,6 +909,7 @@ export function createLease(decision, now, ttl) {
     modelId: decision.selected?.id,
     fable: canonicalModel(decision.selected?.id) === FABLE,
     host: decision.host ?? 'local',
+    priority: PRIORITIES.includes(decision.priority) ? decision.priority : 'normal',
     ...(decision.browser ? { browser: true } : {}),
     expiresAt: now + ttl,
     dispatchId: null,
@@ -946,7 +981,7 @@ export function modelCounts(workers, worktrees, leases, canonicalHost = (name) =
       .filter((row) => row.agents?.length);
     const reservations = leases.filter((row) => canonicalModel(row.modelId ?? (row.fable ? FABLE : null)) === id);
     counts[id] = 0;
-    for (const host of hosts) counts[id] += activeHostCount(host, matching, chats, reservations, canonicalHost);
+    for (const host of hosts) counts[id] += activeHostCount(host, matching, chats, reservations, canonicalHost, { includeBots: true });
   }
   return counts;
 }

@@ -170,6 +170,7 @@ const telemetryFields = [
   'timestamp',
   'mode',
   'dedupKey',
+  'priority',
   'summaryHash',
   'jevCalled',
   'jevModel',
@@ -261,8 +262,9 @@ export function appendTelemetry(file, result, env = process.env) {
   }
 }
 
-export function governedChildEnv(env, remote = false) {
+export function governedChildEnv(env, remote = false, priority = 'normal') {
   const childEnv = { ...withoutCredentials(env), ORCA_GOVERNOR_DEPTH: '1', ORCA_GOVERNOR_ACTIVE: '1' };
+  if (priority === 'express') childEnv.ORCA_GOVERNOR_PRIORITY = 'express';
   if (!remote) {
     for (const key of LOCAL_IPC_TOKENS) {
       if (Object.hasOwn(env, key)) childEnv[key] = env[key];
@@ -300,7 +302,7 @@ function safeOrcaErrorMessage(message, env) {
 
 function tryStart(args, dependencies, remote, readReceipt) {
   const { env } = dependencies;
-  const childEnv = governedChildEnv(env, remote);
+  const childEnv = governedChildEnv(env, remote, dependencies.priority);
   if (remote) delete childEnv.ORCA_ENVIRONMENT;
   try {
     const raw = runOrca(args, {
@@ -456,6 +458,7 @@ async function runGovernedLaunch(request, values, dependencies) {
     throw new Error('State, lock, and telemetry paths must differ');
   const context = { ...dependencies, env, now };
   context.dryRun = mode === 'dry-run';
+  context.priority = request.priority;
   context.prepareRemote = () => {
     try {
       prepareRemoteDispatch();

@@ -130,6 +130,10 @@ export function evaluateLaunchHook({ event, snapshot = {}, policy = {}, workspac
   const target = known && routeModel(tuple(source), policy);
   const local = snapshot.hosts?.local ?? {};
   const hostCap = local.maxConcurrent ?? policy.hosts?.local?.maxConcurrent;
+  // Express launches, and launches the governor already admitted, may use the reserved slots.
+  const reserve = local.expressReserveSlots ?? policy.hosts?.local?.expressReserveSlots ?? 0;
+  const admitted = event.env?.ORCA_GOVERNOR_PRIORITY === 'express' || event.env?.ORCA_GOVERNOR_ACTIVE === '1';
+  const normalCap = hostCap != null && reserve > 0 && !admitted ? Math.max(1, hostCap - reserve) : hostCap;
   const cap = target && modelCap(target.id, policy);
   let action = 'pass';
   let reason = 'no_change';
@@ -137,9 +141,9 @@ export function evaluateLaunchHook({ event, snapshot = {}, policy = {}, workspac
   if (local.healthReason) {
     action = 'deny';
     reason = local.healthReason;
-  } else if (hostCap != null && local.active >= hostCap) {
+  } else if (hostCap != null && local.active >= normalCap) {
     action = 'deny';
-    reason = 'local_host_concurrency_cap';
+    reason = local.active >= hostCap ? 'local_host_concurrency_cap' : 'local_express_slot_reserved';
   } else if (target && paused(target.id, policy)) {
     action = 'deny';
     reason = 'model_paused';

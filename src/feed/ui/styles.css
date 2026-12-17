@@ -891,3 +891,30 @@ kbd {
   .stackbar .seg-fill, .mix-seg { forced-color-adjust: none; }
   .badge, .chip, .fpill, .tchip { border: 1px solid CanvasText; }
 }
+
+/* Light-Pole Stopwatch */
+.swlist { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.swrun {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  padding: 10px 14px; background: linear-gradient(180deg, var(--surface-2), var(--surface) 46%);
+  border: 1px solid var(--line); border-radius: var(--r-md);
+}
+.swclock { font-family: var(--font-mono); font-size: 20px; font-weight: 600; letter-spacing: -0.02em; min-width: 3.4ch; }
+.swbadge {
+  font-size: 10.5px; font-weight: 600; letter-spacing: 0.08em; padding: 2px 7px;
+  border-radius: 999px; border: 1px solid var(--line-2); color: var(--ink-2);
+}
+.swbadge.is-express { color: var(--warn); border-color: currentColor; }
+.swlabel { font-weight: 500; flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.swrepo { color: var(--ink-3); font-size: 12px; font-family: var(--font-mono); }
+.swstages { display: flex; flex-wrap: wrap; gap: 6px; }
+.swchip {
+  font-family: var(--font-mono); font-size: 11px; padding: 2px 8px; border-radius: var(--r-xs);
+  background: var(--inset); border: 1px solid var(--line); color: var(--ink-2);
+}
+.swchip[data-stage="testing"] { color: var(--live); }
+.swoutcome { font-size: 12px; color: var(--ink-3); text-transform: capitalize; }
+.swrun[data-outcome="live"] .swoutcome { color: var(--live); }
+.swrun[data-outcome="failed"] .swoutcome { color: var(--down); }
+.swrun[data-outcome="running"] .swoutcome { color: var(--warn); }
+@media (max-width: 640px) { .swclock { font-size: 17px; } }

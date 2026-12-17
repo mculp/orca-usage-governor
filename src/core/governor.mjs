@@ -1,7 +1,7 @@
 import { askWorker } from './bridge.mjs';
 import { existsSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { normalizeConfig, readConfig, runtimePaths, record, safeHost } from './config.mjs';
+import { expressReserveSlots, normalizeConfig, readConfig, runtimePaths, record, safeHost } from './config.mjs';
 import { localCredentials, sanitizeTaskSummary, hasCredential } from './privacy.mjs';
 import {
   FABLE,
@@ -19,7 +19,7 @@ import {
   tuple
 } from './catalog.mjs';
 import { askJev, NO_JEV, localTier, isUnsafeJevResponse } from './jev.mjs';
-import { healthReason, hostLimits } from './health.mjs';
+import { healthReason, healthWarning, hostLimits } from './health.mjs';
 import { evaluateQuotas } from './quotas.mjs';
 import { resolveLaunchCaller } from '../feed/orca-db.js';
 import { sanitizeOverrideReason } from '../provenance.js';
@@ -37,6 +37,7 @@ import {
   isLeasedCaller,
   matchingWorker,
   modelCounts,
+  PRIORITIES,
   normalizeInventory,
   pruneLeases,
   readGovernorState,
@@ -178,6 +179,8 @@ export async function governWorkers(request = {}, dependencies = {}) {
     ...dependencies
   };
   const host = request.on ?? 'local';
+  const priority = PRIORITIES.includes(request.priority) ? request.priority : 'normal';
+  const express = priority === 'express';
   const credentials = localCredentials(env);
   const containsCredential = (value) => hasCredential(value, env);
   const { stateFile } = runtimePaths(request, env);
@@ -200,6 +203,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
   const base = {
     timestamp: new Date(now()).toISOString(),
     count,
+    priority,
     host: safeHost(host) && !containsCredential(host) ? host : null,
     unavailableHosts: [],
     dedupKey: identity.dedupKey,
@@ -299,14 +303,24 @@ export async function governWorkers(request = {}, dependencies = {}) {
   const active = workers.filter(isActiveWorker);
   const counts = modelCounts(workers, worktrees, leases, canonicalHost);
   base.activeFableCount = counts[FABLE] ?? 0;
-  const slots = (name) => (hosts[name]?.maxConcurrent ?? Infinity) - countOnHost(name);
+  // Normal and background work never take the slots held back for express work.
+  const reserved = (name) => (express ? 0 : expressReserveSlots(hosts, name));
+  const slotsFor = (name, reserve) => {
+    const max = hosts[name]?.maxConcurrent ?? Infinity;
+    return (reserve ? Math.max(1, max - reserve) : max) - countOnHost(name);
+  };
+  const slots = (name) => slotsFor(name, reserved(name));
   const browserSlots = (name) =>
     base.browser
       ? hostLimits(config, name).maxConcurrentBrowser - activeBrowserCount(name, leases, canonicalHost)
       : Infinity;
   const capReason = (name) => {
     const scope = name === 'local' ? 'local' : 'remote';
-    if (slots(name) < 1) return scope + '_host_concurrency_cap';
+    if (slots(name) < 1) {
+      return reserved(name) && slotsFor(name, 0) >= 1
+        ? scope + '_express_slot_reserved'
+        : scope + '_host_concurrency_cap';
+    }
     return browserSlots(name) < 1 ? scope + '_browser_concurrency_cap' : null;
   };
   const healthOn = async (name) => {
@@ -370,9 +384,12 @@ export async function governWorkers(request = {}, dependencies = {}) {
     };
 
   const localHealth = request.on ? null : await healthOn('local');
+  // Express work stays on a healthy local host unless it is full or placement is explicit.
   const tryRemote =
     autoHost &&
-    (base.browser || localHealth || request.preferRemote || countOnHost('local') >= policy.localOffloadThreshold);
+    (express
+      ? localHealth || request.preferRemote || slots('local') < 1 || browserSlots('local') < 1
+      : base.browser || localHealth || request.preferRemote || countOnHost('local') >= policy.localOffloadThreshold);
   if (capReason(host) && !tryRemote) return { leases, decision: blocked('cap_blocked', capReason(host)) };
   if (localHealth && !tryRemote) return { leases, decision: blocked('health_blocked', localHealth) };
   let repo = request.repo;
@@ -493,9 +510,20 @@ export async function governWorkers(request = {}, dependencies = {}) {
   };
   if (tryRemote) {
     base.autoOffloadEligible = true;
+    // A paired host under its disk warning keeps optional offload off so QA keeps its headroom.
+    const diskWarning = async () => {
+      if (express) return null;
+      try {
+        return healthWarning(await readHealth(autoHost), hostLimits(config, autoHost))
+          ? 'remote_disk_warning_protect_qa'
+          : null;
+      } catch {
+        return null;
+      }
+    };
     let fallback = unavailableHosts.some((name) => [canonicalHost(autoHost), 'paired-environments'].includes(name))
       ? 'remote_unavailable'
-      : (capReason(autoHost) ?? (containsCredential(autoHost) ? 'remote_credentials_detected' : null));
+      : (capReason(autoHost) ?? (containsCredential(autoHost) ? 'remote_credentials_detected' : await diskWarning()));
     if (dependencies.dryRun) {
       if (!fallback && !(await remoteRepo(autoHost))) fallback = 'remote_unavailable';
       if (fallback) base.autoOffloadSkippedReason = fallback;
@@ -567,6 +595,8 @@ const commonOptions = {
   ...summaryOptions,
   'prefer-remote': { type: 'boolean' },
   'no-auto-offload': { type: 'boolean' },
+  priority: { type: 'string' },
+  express: { type: 'boolean' },
   help: { type: 'boolean' },
   json: { type: 'boolean' },
   xhigh: { type: 'boolean' },
@@ -602,12 +632,17 @@ export function parseGovernorArgs(argv, extraOptions = {}, { selectOnly = false 
   if (count !== undefined && !positiveInteger(count)) throw new Error('--count expects a positive integer');
   if (fileCount !== undefined && !(Number.isSafeInteger(fileCount) && fileCount >= 0))
     throw new Error('--file-count expects a nonnegative integer');
+  if (values.priority !== undefined && !PRIORITIES.includes(values.priority))
+    throw new Error('--priority expects express, normal or background');
+  if (values.express && values.priority !== undefined && values.priority !== 'express')
+    throw new Error('--express conflicts with --priority');
   const worktree =
     values.worktree ?? (values['new-worktree'] ? (values['no-parent'] ? 'new-top-level' : 'new-child') : undefined);
   const request = {
     count,
     xhigh: values.xhigh,
     preferRemote: values['prefer-remote'],
+    priority: values.express ? 'express' : (values.priority ?? 'normal'),
     noAutoOffload: values['no-auto-offload'],
     override,
     overrideReason: values['override-reason'],

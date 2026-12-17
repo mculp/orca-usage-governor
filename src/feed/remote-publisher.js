@@ -124,7 +124,9 @@ export class RemoteFeedPublisher {
     try {
       const confirmedPublicProjects = this.projects.filter((key) => this.visibility?.isPublic(key));
       const options = { ...this.filterOptions, publicProjects: confirmedPublicProjects, snapshot: input, now: this.now() };
-      const snapshot = this.publicSafe ? sanitizePublicSnapshot(input, options) : input;
+      // The Light-Pole Stopwatch is local-only, even when public-safe filtering is off.
+      const { stopwatch: _localOnly, ...publishable } = input;
+      const snapshot = this.publicSafe ? sanitizePublicSnapshot(input, options) : publishable;
       const resetDetails = !this.previous || version !== this.publishedVisibilityVersion;
       const urgent = Boolean(this.previous && resetDetails);
       const events = resetDetails ? [{ type: 'snapshot', data: snapshot }] : changes(this.previous, snapshot);

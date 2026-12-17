@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { hostname } from 'node:os';
 import { normalizeConfig, runtimePaths } from '../core/config.mjs';
+import { listStopwatch } from '../core/stopwatch.mjs';
 import { localCredentials } from '../core/privacy.mjs';
 import { resolveCommitProvenance } from '../provenance.js';
 import { isCommitSha } from './git-scanner.js';
@@ -211,7 +212,11 @@ export async function startFeedServer(config = {}, {
       return send(res, 405, { error: 'Method not allowed' });
     }
     await ready;
-    if (path === route + 'snapshot') return send(res, 200, snapshot);
+    if (path === route + 'snapshot') {
+      // The stopwatch is local-only: it never enters the snapshot that the publisher sees.
+      return send(res, 200, collector ? snapshot : { ...snapshot, stopwatch: listStopwatch({ limit: 10, stateDir, env }) });
+    }
+    if (!collector && path === route + 'stopwatch') return send(res, 200, { stopwatch: listStopwatch({ limit: 10, stateDir, env }) });
     if (path === route + 'events') {
       const initial = [['connected', { trackingStartedAt: snapshot.trackingStartedAt, revision: snapshot.revision }]];
       if (collector) initial.push(['snapshot', collectorEventSnapshot(snapshot)]);

@@ -45,6 +45,15 @@ export function writePrivate(file, contents) {
 
 export const writeAtomicState = (file, state) => writePrivate(file, JSON.stringify(state, null, 2) + '\n');
 
+// Slots held back for --priority express work. Unset means one on a configured
+// local host with room to spare, and none on paired hosts.
+export function expressReserveSlots(hosts, name) {
+  const host = hosts?.[name];
+  if (!host || !Number.isSafeInteger(host.maxConcurrent)) return 0;
+  if (host.expressReserveSlots !== undefined) return host.expressReserveSlots;
+  return name === 'local' && host.maxConcurrent > 1 ? 1 : 0;
+}
+
 export function defaultConfig() {
   return {
     hosts: {},
@@ -220,9 +229,10 @@ export function normalizeConfig(config = {}, { migrate = false } = {}) {
   const policy = { ...defaults.policy, ...config.policy };
   check(record(hosts) && record(automations));
   for (const [name, host] of Object.entries(hosts)) {
-    keys(host, ['maxConcurrent', 'autoOffload', 'repos', 'retiredRepoIds', ...Object.keys(HEALTH_LIMITS)]);
+    keys(host, ['maxConcurrent', 'autoOffload', 'expressReserveSlots', 'repos', 'retiredRepoIds', ...Object.keys(HEALTH_LIMITS)]);
     for (const [key, valid] of Object.entries(HEALTH_LIMITS)) check(host[key] === undefined || valid(host[key]));
     check(safeHost(name) && integer(host.maxConcurrent));
+    check(host.expressReserveSlots === undefined || integer(host.expressReserveSlots, 0, Math.max(0, host.maxConcurrent - 1)));
     check(host.autoOffload === undefined || typeof host.autoOffload === 'boolean');
     if (host.repos !== undefined)
       check(record(host.repos) && Object.entries(host.repos).every(([a, b]) => repo(a) && repo(b)));

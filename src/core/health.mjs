@@ -106,3 +106,10 @@ export function healthReason(health, limits) {
   }
   return null;
 }
+
+// A soft warning that stops short of the hard block: optional offload avoids the host.
+export function healthWarning(health, limits) {
+  return !healthReason(health, limits) && Number.isFinite(health?.freeDiskGib) && health.freeDiskGib < limits.warnFreeDiskGib
+    ? 'host_low_disk'
+    : null;
+}

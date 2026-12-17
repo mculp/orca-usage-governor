@@ -80,6 +80,14 @@ function cleanText(value) {
     .trim();
 }
 
+// Short plain-text labels and notes: secrets, URLs with credentials and filesystem paths are removed.
+export function sanitizeShortText(value, maxChars = 120, env = process.env) {
+  const credentials = localCredentials(env);
+  const text = cleanText(credentials.reduce((v, key) => v.replaceAll(key, ''), typeof value === 'string' ? value : ''));
+  if (hasCredential(text, env)) return '';
+  return text.slice(0, maxChars).trim().replace(/[\uD800-\uDBFF]$/, '');
+}
+
 export function sanitizeTaskSummary(input, maxChars = 480) {
   if (!record(input)) return '';
   const limit = Number.isFinite(maxChars) ? Math.max(0, Math.min(480, Math.floor(maxChars))) : 480;
