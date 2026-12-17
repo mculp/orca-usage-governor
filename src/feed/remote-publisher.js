@@ -1,4 +1,5 @@
 import { sanitizePublicCommitDetail, sanitizePublicEvent, sanitizePublicSnapshot } from './public-filter.js';
+import { PublicVisibilityGate } from './public-visibility.js';
 
 const retryDelays = [2000, 5000, 15000, 30000];
 const keyOf = (commit) => JSON.stringify([commit.projectKey, commit.sha]);
@@ -40,12 +41,19 @@ function changes(previous, snapshot) {
 export class RemoteFeedPublisher {
   constructor(settings, {
     getCommitDetail, internalHostNames, primaryHostNames, sensitiveValues, fetchImpl = fetch, now = Date.now,
-    timers = globalThis
+    timers = globalThis, visibilityGate, execGh, env
   } = {}) {
     this.url = settings.url.replace(/\/+$/, '') + '/internal/publish';
     this.key = settings.key;
-    this.publicSafe = settings.publicSafe !== false;
-    this.filterOptions = { publicProjects: settings.publicProjects, publicHostLabels: settings.publicHostLabels,
+    const verify = settings.verifyPublicVisibility ?? (settings.publicSafe !== false);
+    this.publicSafe = settings.publicSafe !== false || verify;
+    this.projects = settings.publicProjects ?? [];
+    this.projectKeys = new Set(this.projects.map((key) => key.toLowerCase()));
+    this.ownsGate = verify && !visibilityGate;
+    this.visibility = verify ? visibilityGate ?? new PublicVisibilityGate(settings, { execGh, env, fetchImpl, now, timers }) : null;
+    this.visibilityVersion = 0;
+    this.filterOptions = { candidateProjects: [...this.projects, ...(this.visibility?.projects ?? [])],
+      publicHostLabels: settings.publicHostLabels,
       internalHostNames, primaryHostNames, sensitiveValues: [settings.key, ...(sensitiveValues ?? [])] };
     this.heartbeatIntervalMs = settings.heartbeatIntervalMs ?? 30000;
     this.minPushIntervalMs = settings.minPushIntervalMs ?? 1000;
@@ -66,6 +74,24 @@ export class RemoteFeedPublisher {
     }, this.heartbeatIntervalMs);
     this.heartbeatTimer?.unref?.();
     this.update(snapshot);
+    this.unsubscribe = this.visibility?.subscribe((key) => {
+      if (!this.projectKeys.has(key)) return;
+      this.visibilityVersion++;
+      if (this.requestTimer == null) this.running?.abort();
+      this.nextPushAt = -Infinity;
+      if (this.pushTimer != null) this.timers.clearTimeout(this.pushTimer);
+      this.pushTimer = null;
+      this.schedule();
+    });
+    if (this.visibility) {
+      void this.visibility.start().then(() => {
+        this.ready = true;
+        this.schedule();
+      });
+    } else {
+      this.ready = true;
+      this.schedule();
+    }
   }
 
   update(snapshot) {
@@ -75,7 +101,7 @@ export class RemoteFeedPublisher {
   }
 
   schedule() {
-    if (this.stopped || this.running || this.pushTimer != null || !this.latest) return;
+    if (!this.ready || this.stopped || this.running || this.pushTimer != null || !this.latest) return;
     const delay = Math.max(0, this.nextPushAt - this.now());
     this.pushTimer = this.timers.setTimeout(() => {
       this.pushTimer = null;
@@ -85,24 +111,33 @@ export class RemoteFeedPublisher {
   }
 
   async push() {
-    if (this.running || this.stopped) return;
+    if (!this.ready || this.running || this.stopped) return;
     const input = this.latest;
+    const version = this.visibilityVersion;
     const heartbeat = this.heartbeat;
     this.heartbeat = false;
     const controller = new AbortController();
     this.running = controller;
+    let cancelDetails;
+    const canceled = new Promise((resolve) => { cancelDetails = () => resolve(null); });
+    controller.signal.addEventListener('abort', cancelDetails, { once: true });
     try {
-      const options = { ...this.filterOptions, snapshot: input, now: this.now() };
+      const confirmedPublicProjects = this.projects.filter((key) => this.visibility?.isPublic(key));
+      const options = { ...this.filterOptions, publicProjects: confirmedPublicProjects, snapshot: input, now: this.now() };
       const snapshot = this.publicSafe ? sanitizePublicSnapshot(input, options) : input;
-      const events = changes(this.previous, snapshot);
-      if (!events.length && !heartbeat && !this.failures) return;
+      const resetDetails = !this.previous || version !== this.publishedVisibilityVersion;
+      const urgent = Boolean(this.previous && resetDetails);
+      const events = resetDetails ? [{ type: 'snapshot', data: snapshot }] : changes(this.previous, snapshot);
+      if (!events.length && !heartbeat && !this.failures && !this.backfill) return;
 
-      const candidates = snapshot.commits.filter((item) => !equal(this.detailVersions.get(keyOf(item)), item))
+      // Send revocations immediately, even when loading details from collectors is slow.
+      const candidates = (urgent ? [] : snapshot.commits).filter((item) => resetDetails ||
+        !equal(this.detailVersions.get(keyOf(item)), item))
         .slice(0, this.previous ? Infinity : 250);
       const versions = new Map();
       const commitDetails = [];
       for (let start = 0; this.details && start < candidates.length && !controller.signal.aborted; start += 8) {
-        const batch = await Promise.all(candidates.slice(start, start + 8).map(async (item) => {
+        const pending = Promise.all(candidates.slice(start, start + 8).map(async (item) => {
           try {
             const raw = await this.details(item.projectKey, item.sha);
             if (raw?.projectKey !== item.projectKey || raw?.sha !== item.sha) return null;
@@ -113,6 +148,8 @@ export class RemoteFeedPublisher {
             return null;
           }
         }));
+        const batch = await Promise.race([pending, canceled]);
+        if (!batch || version !== this.visibilityVersion) return;
         commitDetails.push(...batch.filter(Boolean));
       }
       if (controller.signal.aborted) return;
@@ -125,13 +162,16 @@ export class RemoteFeedPublisher {
       const response = await this.fetch(this.url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-swarm-publish-key': this.key },
-        body: JSON.stringify({ snapshot, events: outboundEvents, commitDetails, publishedAt }),
+        body: JSON.stringify({ snapshot, events: outboundEvents, commitDetails, publishedAt, resetDetails }),
         redirect: 'error',
         signal: controller.signal
       });
       await response.body?.cancel().catch(() => {});
       if (!response.ok) throw new Error('Remote publish failed');
       this.previous = snapshot;
+      this.publishedVisibilityVersion = version;
+      this.backfill = urgent && Boolean(this.details) && snapshot.commits.length > 0;
+      if (resetDetails) this.detailVersions.clear();
       const retained = new Set(snapshot.commits.map(keyOf));
       for (const key of this.detailVersions.keys()) if (!retained.has(key)) this.detailVersions.delete(key);
       for (const [key, value] of versions) this.detailVersions.set(key, value);
@@ -140,15 +180,21 @@ export class RemoteFeedPublisher {
     } catch {
       this.nextPushAt = this.now() + retryDelays[Math.min(this.failures++, retryDelays.length - 1)];
     } finally {
+      controller.signal.removeEventListener('abort', cancelDetails);
       if (this.requestTimer != null) this.timers.clearTimeout(this.requestTimer);
       this.requestTimer = null;
       this.running = null;
-      if (this.latest !== input || this.heartbeat || this.failures) this.schedule();
+      if (version !== this.visibilityVersion) this.nextPushAt = -Infinity;
+      if (version !== this.visibilityVersion || this.latest !== input || this.heartbeat || this.failures || this.backfill) {
+        this.schedule();
+      }
     }
   }
 
   stop() {
     this.stopped = true;
+    this.unsubscribe?.();
+    if (this.ownsGate) this.visibility.stop();
     this.running?.abort();
     if (this.requestTimer != null) this.timers.clearTimeout(this.requestTimer);
     if (this.pushTimer != null) this.timers.clearTimeout(this.pushTimer);

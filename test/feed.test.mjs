@@ -704,6 +704,11 @@ test('rename inference requires verified history and protects owners and separat
   assert.deepEqual(keys(run(left, right, { recentShas: [row(5)] })), [newKey]);
   assert.deepEqual(keys(run(left, [row(3), row(4)])), [newKey]);
   assert.deepEqual(keys(run(left, [row(3), row(4)], { remotePublish: { publicProjects: [oldKey] } })), [oldKey]);
+  const hosted = run(left, [row(3), row(4)], { repoAliases: aliases, remotePublish: {
+    enabled: true, url: 'https://hub.example.test', key: 'fixture-key', publicProjects: [newKey]
+  } });
+  assert.deepEqual(keys(hosted), split);
+  assert.equal(hosted.commits.find((commit) => commit.sha === row(3).sha).projectKey, oldKey);
   assert.deepEqual(keys(run(left, left, { key: otherKey, repoAliases: aliases })), [otherKey, newKey]);
   assert.deepEqual(keys(run(left, left, { repoAliases: aliases, remotePublish: { publicProjects: split } })), split);
 

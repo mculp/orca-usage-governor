@@ -170,13 +170,19 @@ function normalizeFeed(feed) {
 
 function normalizeRemotePublish(settings) {
   keys(settings, ['enabled', 'url', 'key', 'publicSafe', 'publicProjects', 'publicHostLabels',
-    'heartbeatIntervalMs', 'minPushIntervalMs']);
+    'heartbeatIntervalMs', 'minPushIntervalMs', 'verifyPublicVisibility', 'visibilityCheckIntervalMs',
+    'anonymousVerifyIntervalMs']);
   const normalized = {
     enabled: false, publicSafe: true, publicProjects: [], publicHostLabels: {},
-    heartbeatIntervalMs: 30000, minPushIntervalMs: 1000, ...settings
+    heartbeatIntervalMs: 30000, minPushIntervalMs: 1000,
+    verifyPublicVisibility: settings.publicSafe !== false, visibilityCheckIntervalMs: 60000,
+    anonymousVerifyIntervalMs: 600000, ...settings
   };
   const { enabled, publicSafe, publicProjects, publicHostLabels, url, key } = normalized;
   check(typeof enabled === 'boolean' && typeof publicSafe === 'boolean');
+  check(typeof normalized.verifyPublicVisibility === 'boolean');
+  check(integer(normalized.visibilityCheckIntervalMs, 1, 2147483647));
+  check(integer(normalized.anonymousVerifyIntervalMs, 1, 2147483647));
   check(Array.isArray(publicProjects) && publicProjects.every(feedText));
   check(record(publicHostLabels) && Object.values(publicHostLabels).every(feedText));
   check(integer(normalized.heartbeatIntervalMs, 1, 2147483647));

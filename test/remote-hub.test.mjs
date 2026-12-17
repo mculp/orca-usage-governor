@@ -15,6 +15,11 @@ import { startFeedServer } from '../src/feed/server.js';
 
 const projectKey = 'github:example/ship';
 const hiddenKey = 'github:example/closed';
+const publicRepo = (full_name) => ({ full_name, private: false, visibility: 'public' });
+const ghOk = (metadata) => ({ stdout: 'HTTP/2.0 200 OK\r\n\r\n' + JSON.stringify(metadata) });
+const execGh = async ([, path]) => ghOk(publicRepo(path.slice('repos/'.length)));
+const anonymousRepo = (url) => url.startsWith('https://api.github.com/repos/')
+  ? Response.json(publicRepo(url.split('/').slice(-2).join('/'))) : null;
 const primaryHost = 'builder-echo.test';
 const pairedHost = 'builder-delta.test';
 const lan = [192, 168, 100, 200].join('.');
@@ -226,7 +231,13 @@ test('public details and delta events scrub nested values and keep relative file
 test('feed config defaults to a disabled, fail-closed remote publisher and keeps configured keys intact', () => {
   const settings = normalizeConfig({ feed: { remotePublish: {} } }).feed.remotePublish;
   assert.deepEqual(settings, { enabled: false, publicSafe: true, publicProjects: [], publicHostLabels: {},
-    heartbeatIntervalMs: 30000, minPushIntervalMs: 1000 });
+    heartbeatIntervalMs: 30000, minPushIntervalMs: 1000, verifyPublicVisibility: true,
+    visibilityCheckIntervalMs: 60000, anonymousVerifyIntervalMs: 600000 });
+  assert.equal(normalizeConfig({ feed: { remotePublish: { publicSafe: false } } })
+    .feed.remotePublish.verifyPublicVisibility, false);
+  for (const settings of [{ verifyPublicVisibility: 'true' }, { visibilityCheckIntervalMs: 0 }, { anonymousVerifyIntervalMs: 1.5 }]) {
+    assert.throws(() => normalizeConfig({ feed: { remotePublish: settings } }), /Invalid governor configuration/);
+  }
   assert.equal(normalizeConfig({ feed: { remotePublish: {
     enabled: true, url: 'https://hub.example.test', key: secret, publicProjects: [projectKey]
   } } }).feed.remotePublish.key, secret);
@@ -250,6 +261,7 @@ class TestClock {
   clearInterval = this.clearTimeout;
   async tick(ms) {
     const end = this.time + ms;
+    await new Promise((resolve) => setImmediate(resolve));
     for (;;) {
       const next = [...this.tasks].sort((a, b) => a[1].time - b[1].time)[0];
       if (!next || next[1].time > end) break;
@@ -264,17 +276,110 @@ class TestClock {
   }
 }
 
+test('publisher gates the first snapshot and purges a revoked project while a detail lookup is still running', async (t) => {
+  const clock = new TestClock();
+  const newlyPrivate = 'github:example/newly-private-repo';
+  const mention = 'example/newly-private-repo';
+  const hidden = commit(2, { projectKey: newlyPrivate });
+  const sibling = commit(1, { subject: 'Sync ' + mention, body: 'See NEWLY-PRIVATE-REPO',
+    branches: ['main', 'feature/newly-private-repo-fix'],
+    provenance: { ...provenance, reasonText: mention, overrideReason: 'newly-private-repo' } });
+  const input = snapshot([sibling, hidden, hidden], [
+    { ...project, summary: { text: mention, highlights: ['newly-private-repo'] } },
+    { key: newlyPrivate, name: 'Newly Private Repo' }
+  ]);
+  let ghPrivate = false;
+  let releaseInitial;
+  const initial = new Promise((resolve) => { releaseInitial = resolve; });
+  let status = 200;
+  let blockDetails = false;
+  const sent = [];
+  const publisher = new RemoteFeedPublisher({
+    ...publicOptions, publicProjects: [projectKey, newlyPrivate, 'local:fixture'],
+    url: hubUrl, key: secret, visibilityCheckIntervalMs: 1000, minPushIntervalMs: 500
+  }, {
+    now: clock.now, timers: clock,
+    execGh: async ([, path]) => path.endsWith(mention)
+      ? ghOk({ ...publicRepo(mention), private: ghPrivate })
+      : execGh(['api', path]),
+    getCommitDetail: async (key, sha) => {
+      if (blockDetails) return new Promise(() => {});
+      return input.commits.find((item) => item.projectKey === key && item.sha === sha);
+    },
+    fetchImpl: async (url, options) => {
+      if (url.endsWith('/' + mention)) {
+        await initial;
+        if (status !== 200) return new Response(null, { status });
+      }
+      const repo = anonymousRepo(url);
+      if (repo) return repo;
+      sent.push(JSON.parse(options.body));
+      return new Response(null, { status: 204 });
+    }
+  });
+  t.after(() => publisher.stop());
+  publisher.start(input);
+  await clock.tick(0);
+  assert.deepEqual(sent, []);
+  releaseInitial();
+  await new Promise((resolve) => setImmediate(resolve));
+  await clock.tick(0);
+  assert.deepEqual(sent[0].snapshot.projects.map(({ key }) => key), [projectKey, newlyPrivate]);
+  assert.equal(sent[0].commitDetails.length, 2);
+
+  blockDetails = true;
+  publisher.update({ ...input, commits: [{ ...sibling, subject: mention + ' update' }, hidden, hidden] });
+  await clock.tick(999);
+  assert.equal(sent.length, 1);
+  ghPrivate = true;
+  await clock.tick(1);
+  const purge = sent[1];
+  assert.deepEqual(purge.snapshot.projects.map(({ key }) => key), [projectKey]);
+  assert.equal(purge.snapshot.swarmActivity.privateCommits24h, 1);
+  assert.equal(purge.snapshot.swarmActivity.privateCommits7d, 1);
+  assert.equal(purge.resetDetails, true);
+  assert.deepEqual(purge.events, [{ type: 'snapshot', data: purge.snapshot }]);
+  assert.deepEqual(purge.snapshot.commits[0].branches, ['main']);
+  assert.doesNotMatch(JSON.stringify(purge), /newly[- ]private[- ]repo/i);
+  assert.ok(!JSON.stringify(purge).includes(hidden.sha));
+
+  ghPrivate = false;
+  status = 404;
+  await clock.tick(1000);
+  assert.equal(sent.length, 2);
+  status = 200;
+  blockDetails = false;
+  await clock.tick(1000);
+  assert.deepEqual(sent[2].snapshot.projects.map(({ key }) => key), [projectKey, newlyPrivate]);
+  assert.equal(sent[2].resetDetails, true);
+});
+
+test('scrubbing covers configured exclusions without a project card and branch names containing the private slug', () => {
+  const privateName = 'newly-private-repo';
+  const row = commit(1, { subject: 'Sync ' + privateName, body: 'See example/' + privateName,
+    branches: ['main', 'feature/prefix' + privateName + 'suffix'],
+    provenance: { ...provenance, reasonText: privateName, overrideReason: privateName } });
+  const input = snapshot([row], [{ ...project, summary: { text: privateName, highlights: [privateName] } }]);
+  const options = { ...publicOptions, snapshot: input, candidateProjects: [projectKey, 'github:example/' + privateName] };
+  const safe = sanitizePublicSnapshot(input, options);
+  assert.doesNotMatch(JSON.stringify(safe), /newly-private-repo/i);
+  assert.doesNotMatch(JSON.stringify(sanitizePublicCommitDetail(row, options)), /newly-private-repo/i);
+  assert.deepEqual(safe.commits[0].branches, ['main']);
+});
+
 test('publisher starts with details, ignores edits to hidden metadata, coalesces deltas, heartbeats and stops', async () => {
   const clock = new TestClock();
   const sent = [], requested = [];
   let source = mixed;
   const publisher = new RemoteFeedPublisher({ ...publicOptions, url: 'https://hub.example.test/', key: secret }, {
-    ...publicOptions, now: clock.now, timers: clock,
+    ...publicOptions, now: clock.now, timers: clock, execGh,
     getCommitDetail: async (key, sha) => {
       requested.push([key, sha]);
       return source.commits.find((item) => item.sha === sha && item.projectKey === key);
     },
     fetchImpl: async (url, params) => {
+      const repo = anonymousRepo(url);
+      if (repo) return repo;
       assert.equal(url, 'https://hub.example.test/internal/publish');
       assert.equal(params.headers['x-swarm-publish-key'], secret);
       sent.push(JSON.parse(params.body));
@@ -327,9 +432,11 @@ test('publisher limits startup details, retries failed writes at 2/5/15/30 secon
   const input = snapshot(commits);
   let signal;
   const publisher = new RemoteFeedPublisher({ ...publicOptions, url: 'https://hub.example.test', key: secret }, {
-    ...publicOptions, now: clock.now, timers: clock,
+    ...publicOptions, now: clock.now, timers: clock, execGh,
     getCommitDetail: async (_, sha) => commits.find((item) => item.sha === sha),
-    fetchImpl: async (_, params) => {
+    fetchImpl: async (url, params) => {
+      const repo = anonymousRepo(url);
+      if (repo) return repo;
       attempts.push(clock.now() - start);
       const body = JSON.parse(params.body);
       if (attempts.length <= 5) assert.equal(body.commitDetails.length, 250);
@@ -368,8 +475,10 @@ test('a new private commit updates only aggregate activity over live hub SSE and
   const hub = createFeedHub({ read: () => saved, write: (value) => { saved = value; } }, { now: clock.now, timers: clock });
   const publications = [];
   const publisher = new RemoteFeedPublisher({ ...publicOptions, url: hubUrl, key: env.SWARM_PUBLISH_KEY }, {
-    ...publicOptions, now: clock.now, timers: clock,
+    ...publicOptions, now: clock.now, timers: clock, execGh,
     fetchImpl: (url, options) => {
+      const repo = anonymousRepo(url);
+      if (repo) return repo;
       publications.push(JSON.parse(options.body));
       return routeThrough(hub, new Request(url, options));
     }
@@ -472,7 +581,7 @@ test('SQLite persists oversized snapshots, prunes to 400 details, supports prefi
     assert.equal((await send(read('/api/commits/' + shaFor(1)))).status, 200);
     assert.equal((await send(read('/api/refresh', { method: 'POST' }))).status, 200);
     await routeThrough(reopened, write(snapshot([commit(401)])));
-    assert.equal((await (await send(read('/api/commits/' + shaFor(1).slice(0, 7)))).json()).files[0].path, 'src/detail.js');
+    assert.equal((await send(read('/api/commits/' + shaFor(1).slice(0, 7)))).status, 404);
     await routeThrough(reopened, write(snapshot([], [])));
     assert.equal((await send(read('/api/commits/' + shaFor(1)))).status, 404);
     const publicOnly = sanitizePublicSnapshot(snapshot([commit(1)]), publicOptions);
@@ -519,6 +628,56 @@ test('hub SSE persists before fanout, sends heartbeats, rotates at 240 seconds a
   assert.equal((await stream.read()).done, true);
   assert.equal(hub.clientCount, 0);
   assert.equal(clock.tasks.size, 0);
+});
+
+test('a dropped project purges SQLite details without an explicit reset and immediately replaces the live snapshot',
+  { skip: !Sqlite }, async (t) => {
+    const storage = sqliteStorage(t);
+    const store = createSqliteStore(storage);
+    const clock = new TestClock();
+    const hub = createFeedHub(store, { now: clock.now, timers: clock });
+    const send = (req) => routeThrough(hub, req);
+    const detail = (row) => ({ ...row, files: [{ path: 'src/detail.js' }] });
+    const sibling = commit(1);
+    const sameProjectOld = commit(3);
+    const shared = { ...privateCommit, sha: shaFor(4) };
+    const before = snapshot([sibling, sameProjectOld, privateCommit, shared], [project, privateProject]);
+    await send(write(before, [], before.commits.map(detail)));
+    assert.equal((await send(read('/api/commits/' + privateCommit.sha))).status, 200);
+
+    const stream = (await send(read('/api/events'))).body.getReader();
+    t.after(() => stream.cancel());
+    await stream.read();
+    await stream.read();
+    const later = snapshot([sibling, { ...shared, projectKey }, privateCommit], [project]);
+    assert.equal((await send(write(later, [], [detail(privateCommit)]))).status, 200);
+    assert.deepEqual([...storage.sql.exec('SELECT sha FROM commit_details')].map(({ sha }) => sha), [sibling.sha]);
+    for (const path of [
+      '/api/projects/' + encodeURIComponent(hiddenKey),
+      '/api/commits/' + privateCommit.sha,
+      '/api/commits/' + privateCommit.sha.slice(0, 7),
+      '/api/commits/' + sameProjectOld.sha
+    ]) assert.equal((await send(read(path))).status, 404);
+    assert.equal((await (await send(read('/api/commits/' + shared.sha))).json()).files[0].path, 'src/app.js');
+    const frame = new TextDecoder().decode((await stream.read()).value);
+    assert.match(frame, /^event: snapshot\n/);
+    assert.deepEqual(JSON.parse(frame.split('\n')[1].slice(6)).projects.map(({ key }) => key), [projectKey]);
+    assert.ok(!frame.includes(hiddenKey) && !frame.includes(privateCommit.sha));
+  });
+
+test('hub commit routes fail closed for stale exact and prefix detail rows under a retained project', async () => {
+  const retained = snapshot([commit(1)]);
+  const stale = commit(3);
+  let detail = { ...privateCommit, sha: retained.commits[0].sha };
+  const hub = createFeedHub({ read: () => ({ snapshot: retained, receivedAt: Date.parse(date) }),
+    detail: (sha) => sha === stale.sha ? stale : detail, detailPrefix: () => [stale] });
+  for (const sha of [stale.sha, stale.sha.slice(0, 7), detail.sha]) {
+    assert.equal((await routeThrough(hub, read('/api/commits/' + sha))).status, 404);
+  }
+  detail = null;
+  const valid = await routeThrough(hub, read('/api/commits/' + retained.commits[0].sha));
+  assert.equal(valid.status, 200);
+  assert.equal((await valid.json()).sha, retained.commits[0].sha);
 });
 
 test('Vercel proxy forwards only read routes, streams without buffering and keeps the read key server-side', async () => {
@@ -641,10 +800,12 @@ test('the local feed serves both repositories while the publisher and hosted pro
     const feed = await startFeedServer({ feed: { extraRepos: repos, remoteGithubSync: { enabled: false }, remotePublish: {
       enabled: true, url: hubUrl, key: env.SWARM_PUBLISH_KEY, publicProjects: [projectKey]
     } } }, {
-      port: 0, env: { ...process.env, ORCA_CLI_COMMAND: join(root, 'unused-cli'),
+      port: 0, execGh, env: { ...process.env, ORCA_CLI_COMMAND: join(root, 'unused-cli'),
         ORCA_GOVERNOR_STATE_DIR: join(root, 'state'), ORCA_DATA_DIR: join(root, 'orca') },
       readHealth: () => ({ freeDiskGib: 40 }), readCapacity: async () => ({ hosts: {} }),
       fetcher: async (url, options) => {
+        const repo = anonymousRepo(url);
+        if (repo) return repo;
         const res = await routeThrough(hub, new Request(url, options));
         complete(res.status);
         return res;

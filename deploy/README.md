@@ -29,3 +29,5 @@ Commit Pulse can publish a public view to a Cloudflare hub. The hub keeps the la
 5. Start the feed with `bin/orca-governor.mjs feed`. Keep that process running to publish updates. Opening the local feed still shows its full data.
 
 `publicSafe` defaults to `true`. Set it to `false` only for a separate hub behind an authenticated private deployment. `publicHostLabels` can name the opaque `primary` and `paired` host IDs. `heartbeatIntervalMs` defaults to 30,000 ms and `minPushIntervalMs` defaults to 1,000 ms. The hosted Refresh button reads the latest persisted snapshot.
+
+Public publishing requires an authenticated GitHub CLI and anonymous access to the GitHub repository API. The feed checks configured repositories at startup and every `visibilityCheckIntervalMs` (60,000 ms by default). It checks anonymously on initial confirmation, on recovery, and every `anonymousVerifyIntervalMs` (600,000 ms by default). If `verifyPublicVisibility` is disabled in public-safe mode, the hosted feed publishes only aggregate activity and sanitized host status. Ineligible repositories remain available on the local feed.

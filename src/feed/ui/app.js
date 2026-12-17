@@ -699,6 +699,7 @@
   function renderProjects({ pulse, initial = false } = {}) {
     const grid = $.pgrid;
     grid.setAttribute('aria-busy', 'false');
+    grid.classList.toggle('has-focus', !!S.filters.project);
     const list = [...S.projects.values()].sort((a, b) => (ts(b.lastCommitAt) - ts(a.lastCommitAt)) || projectName(a).localeCompare(projectName(b)));
     if (!list.length) {
       grid.replaceChildren(h('div', { class: 'empty', style: { 'margin-left': '0', 'grid-column': '1 / -1' } },
@@ -710,7 +711,6 @@
     const fresh = list.map((p, i) => fillProjectCard(states[i], p, { lead: i === 0 && list.length > 2 }));
     for (const [k, st] of S.pcards) if (!S.projects.has(k)) { st.el.remove(); S.pcards.delete(k); }
     grid.replaceChildren(...states.map((st) => st.el));
-    grid.classList.toggle('has-focus', !!S.filters.project);
     $.projectsNote.textContent = `${list.length} project${list.length === 1 ? '' : 's'} · latest activity first. Select one to focus the timeline.`;
 
     if (before) flip(before, states.map((st) => st.el), (el) => fadeIn(el));
@@ -1065,13 +1065,16 @@
   }
 
   async function loadDrawer(entry) {
+    const current = () => S.cards.get(keyOf(entry.c)) === entry;
     entry.drawerBody.replaceChildren(h('div', { class: 'd-loading', 'aria-label': 'Loading trace' }, h('i'), h('i'), h('i')));
     try {
       const detail = await getDetail(entry.c);
+      if (!current()) return;
       entry.loaded = true;
       entry.drawerBody.replaceChildren(drawerContent(entry.c, detail));
       requestAnimationFrame(() => entry.drawerBody.querySelectorAll('[data-w]').forEach((el) => { el.style.width = el.dataset.w; }));
     } catch (err) {
+      if (!current()) return;
       entry.drawerBody.replaceChildren(h('div', { class: 'd-error', role: 'alert' },
         h('span', { text: `Could not load the trace (${err && err.message ? err.message : 'network error'}).` }),
         h('button', { type: 'button', class: 'btn', text: 'Retry', onclick: (e) => { e.stopPropagation(); loadDrawer(entry); } })));
@@ -1085,7 +1088,7 @@
         : `commit/${encodeURIComponent(c.projectKey)}/${encodeURIComponent(c.sha)}`;
       const req = fetchJSON(`${API}/${path}`);
       S.detail.set(key, req);
-      req.catch(() => S.detail.delete(key));
+      req.catch(() => { if (S.detail.get(key) === req) S.detail.delete(key); });
     }
     return S.detail.get(key);
   }
@@ -1316,7 +1319,7 @@
     return type.includes('json') ? res.json() : {};
   }
 
-  function upsertCommit(c) {
+  function upsertCommit(c, refreshDetail = false) {
     if (!c || !c.sha || !c.projectKey) return false;
     const key = keyOf(c);
     const previous = S.commits.get(key);
@@ -1324,11 +1327,12 @@
     S.commits.set(key, c);
     if (known) {
       const changed = JSON.stringify(previous) !== JSON.stringify(c);
-      if (S.hosted && changed) S.detail.delete(key);
+      if (S.hosted && (changed || refreshDetail)) S.detail.delete(key);
       // Data refresh for a known commit: rebuild its card so badges stay truthful.
       const entry = S.cards.get(key);
-      if (entry && changed) {
+      if (entry && (changed || refreshDetail)) {
         const wasOpen = entry.open;
+        entry.drawerBody.replaceChildren();
         S.cards.delete(key);
         const fresh = buildCommit(c);
         if (entry.li.isConnected) entry.li.replaceWith(fresh.li);
@@ -1341,7 +1345,7 @@
     if (p && p.key) S.projects.set(p.key, p);
   }
 
-  function applySnapshot(snap, { animateNew = false } = {}) {
+  function applySnapshot(snap, { animateNew = false, refreshDetails = false } = {}) {
     if (snap.revision < S.revision || (S.lastPublishedAt && ts(snap.lastPublishedAt) < ts(S.lastPublishedAt))) return;
     S.revision = snap.revision || S.revision;
     S.hosted = 'hubStale' in snap;
@@ -1354,22 +1358,38 @@
     if ('trackingStartedAt' in snap) S.tracking = snap.trackingStartedAt;
     S.hosts = Array.isArray(snap.hosts) ? snap.hosts : S.hosts;
     S.stats = snap.stats || null;
+    let projectRemoved = false;
     if (Array.isArray(snap.projects)) {
       const keep = new Set(snap.projects.map((p) => p.key));
-      for (const k of [...S.projects.keys()]) if (!keep.has(k)) S.projects.delete(k);
+      for (const k of S.projects.keys()) {
+        if (keep.has(k)) continue;
+        S.projects.delete(k);
+        S.pcards.get(k)?.el.remove();
+        S.pcards.delete(k);
+        projectRemoved = true;
+      }
       snap.projects.forEach(upsertProject);
+      if (S.filters.project && !S.projects.has(S.filters.project)) S.filters.project = null;
     }
     const fresh = [];
     if (Array.isArray(snap.commits)) {
       const keep = new Set(snap.commits.map(keyOf));
       for (const key of S.commits.keys()) {
         if (keep.has(key)) continue;
+        const entry = S.cards.get(key);
+        if (entry) {
+          if (entry.open) toggleDrawer(entry);
+          entry.drawerBody.replaceChildren();
+          entry.li.remove();
+        }
         S.commits.delete(key);
         S.cards.delete(key);
         S.detail.delete(key);
       }
     }
-    for (const c of snap.commits || []) if (upsertCommit(c)) fresh.push(keyOf(c));
+    for (const c of snap.commits || []) {
+      if (upsertCommit(c, S.hosted && (projectRemoved || refreshDetails))) fresh.push(keyOf(c));
+    }
     const first = !S.loaded;
     S.loaded = true;
     renderFreshness();
@@ -1438,7 +1458,7 @@
     });
     on('commit', onCommit);
     on('commit_updated', onCommit);
-    on('snapshot', (snapshot) => applySnapshot(snapshot, { animateNew: true }));
+    on('snapshot', (snapshot) => applySnapshot(snapshot, { animateNew: true, refreshDetails: true }));
     on('project_updated', (d) => {
       if (d.project) upsertProject(d.project);
       if (d.stats) S.stats = d.stats;

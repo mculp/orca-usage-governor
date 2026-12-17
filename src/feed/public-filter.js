@@ -9,6 +9,7 @@ const provenanceText = ['status', 'harness', 'harnessLabel', 'model', 'modelId',
   'jevTier', 'callerActor', 'overrideReason', 'matchSource', 'reasonText'];
 const internalFields = ['decisionId', 'dispatchId', 'callerSessionHash', 'sessionId', 'terminalHandle'];
 const unsafeProjectKey = /^(?:\/|\s)|[%\\?#\p{Cc}]|(?:^|[/:])\.{1,2}(?:\/|$)/u;
+const normalizeText = (value) => value.normalize('NFKC').replace(/[\p{Cf}\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/gu, '');
 
 function hostAliases({ hosts = [], internalHostNames = [], primaryHostNames = [] } = {}) {
   const aliases = new Map();
@@ -37,7 +38,7 @@ function pattern(values, flags, wholeWords = true) {
   return new RegExp(wholeWords ? `(?<![\\w-])(?:${parts.join('|')})(?![\\w-])` : parts.join('|'), flags);
 }
 
-function textScrubber(aliases, sensitive = [], knownSecrets = []) {
+function textScrubber(aliases, sensitive = [], knownSecrets = [], projectMentions) {
   const hosts = pattern([...aliases.keys()].filter((name) => name !== 'primary' && name !== 'paired'), 'gi');
   const secrets = [...new Set(knownSecrets.filter((value) => typeof value === 'string' && value.trim()))];
   const credentials = pattern(secrets.filter((value) => value.length >= 8), 'gi', false);
@@ -45,7 +46,8 @@ function textScrubber(aliases, sensitive = [], knownSecrets = []) {
     ...secrets.filter((value) => value.length < 8)]), 'gi');
   return (value) => {
     if (typeof value !== 'string') return value;
-    let result = value.normalize('NFKC').replace(/[\p{Cf}\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/gu, '');
+    let result = normalizeText(value);
+    if (projectMentions) result = result.replace(projectMentions, '[redacted]');
     if (credentials) result = result.replace(credentials, '[redacted]');
     if (identifiers) result = result.replace(identifiers, '[redacted]');
     return redactSecrets(result, null, { redactOpaque: false })
@@ -80,20 +82,41 @@ function context(options, snapshot, extraCommits = []) {
   const allowed = new Set(list(options.publicProjects).filter((key) =>
     typeof key === 'string' && key.trim() === key && key && !unsafeProjectKey.test(key)));
   const full = snapshot?.[fullFeed];
-  const privateNames = [...list(snapshot?.projects), ...list(full?.aliasProjects)].filter((project) => project && !allowed.has(project.key))
-    .flatMap((project) => [project.key, typeof project.key === 'string' ? project.key.replace(/^\w+:/, '') : null,
-      project.name, project.displayName])
-    .filter((name) => typeof name === 'string' && name.length >= 3 && ![...allowed].some((key) => key.includes(name)));
   const knownCommits = full ? [...full.groups.values()].flat() : list(snapshot?.commits);
+  const privateNames = new Set();
+  function addPrivateNames(key, ...labels) {
+    if (allowed.has(key)) return;
+    if (typeof key === 'string') {
+      const slug = key.replace(/^\w+:/, '');
+      labels.push(key, slug, slug.split('/').at(-1));
+    }
+    for (const label of labels) {
+      if (typeof label === 'string' && label) privateNames.add(label.normalize('NFKC'));
+    }
+  }
+  for (const item of [...list(snapshot?.projects), ...list(full?.aliasProjects)]) {
+    if (item) addPrivateNames(item.key, item.name, item.displayName);
+  }
+  for (const key of list(options.candidateProjects)) addPrivateNames(key);
+  for (const item of [...knownCommits, ...extraCommits]) {
+    if (item) addPrivateNames(item.projectKey, item.projectName);
+  }
   const privateIds = [...knownCommits, ...extraCommits].flatMap((commit) => {
     const provenance = commit?.provenance;
     return [provenance, ...list(provenance?.contributors)].flatMap((item) => internalFields.map((key) => item?.[key]));
   });
-  const scrub = textScrubber(aliases, [...privateNames, ...privateIds], list(options.sensitiveValues));
+  const scrubText = textScrubber(aliases, privateIds, list(options.sensitiveValues));
   for (const key of allowed) {
     const name = key.replace(/^(?:github|local):/, '');
-    if (scrub(name) !== name) allowed.delete(key);
+    if (scrubText(name) !== name) {
+      allowed.delete(key);
+      addPrivateNames(key);
+    }
   }
+  const names = [...privateNames].sort((a, b) => b.length - a.length).map(escape);
+  const mention = names.length ? new RegExp(`(?<!\\w)(?:${names.join('|')})(?!\\w)`, 'gi') : null;
+  const branch = pattern(privateNames, 'gi', false);
+  const scrub = mention ? textScrubber(aliases, privateIds, list(options.sensitiveValues), mention) : scrubText;
   const hostId = (value) => typeof value === 'string'
     ? (value === 'github' ? value :
       aliases.get(value.toLowerCase()) ?? (/^remote-[\da-f]{64}$/i.test(value) ? 'paired' : null)) : null;
@@ -103,7 +126,7 @@ function context(options, snapshot, extraCommits = []) {
       .find((value) => typeof value === 'string' && value);
     return scrub(label) || `${id} host`;
   };
-  return { allowed, scrub, hosts, hostId, publicLabel };
+  return { allowed, scrub, branch, hosts, hostId, publicLabel };
 }
 
 function fields(source, names, transform) {
@@ -159,7 +182,8 @@ function commit(source, ctx) {
     ...booleans(source, ['isMerge', 'isMain']),
     ...(Array.isArray(source.parents) && { parents: source.parents.filter(hex) }),
     ...(Array.isArray(source.mergeConstituentShas) && { mergeConstituentShas: source.mergeConstituentShas.filter(hex) }),
-    branches: texts(source.branches, ctx),
+    branches: texts(list(source.branches).filter((name) => typeof name === 'string' &&
+      !normalizeText(name).match(ctx.branch ?? /$^/)), ctx),
     originHost: ctx.hostId(source.originHost),
     sourceHosts: hostIds(source.sourceHosts, ctx),
     diffstat: numbers(source.diffstat, ['files', 'insertions', 'deletions']),

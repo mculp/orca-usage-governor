@@ -7,11 +7,14 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { normalizeConfig } from '../src/core/config.mjs';
 import { createGithubSync, githubSha } from '../src/feed/github-sync.js';
+import { PublicVisibilityGate } from '../src/feed/public-visibility.js';
 import { startFeedServer } from '../src/feed/server.js';
 import { buildSnapshot } from '../src/feed/state.js';
 import { recordCommitProvenance } from '../src/provenance.js';
 
 const key = 'github:example/public-feed';
+const metadata = { full_name: key.slice('github:'.length), private: false, visibility: 'public' };
+const confirmed = { start: async () => {}, subscribe: () => () => {}, isPublic: () => true };
 const now = Date.parse('2026-04-02T12:30:00Z');
 const date = new Date(now - 1000).toISOString();
 const shaFor = (n) => n.toString(16).padStart(40, 'a');
@@ -49,6 +52,47 @@ test('GitHub sync opts into configured repositories and respects explicit disabl
   assert.throws(() => normalizeConfig({ feed: { remoteGithubSync: { maxCommitsPerRepo: 101 } } }));
 });
 
+test('GitHub polling stops for a revoked candidate, retains its local history, and resumes on anonymous confirmation',
+  async (t) => {
+    const stateDir = await tempDir(t);
+    let isPrivate = true;
+    let anonymousStatus = 404;
+    const gate = new PublicVisibilityGate({ publicProjects: [key] }, {
+      execGh: async () => ok({ ...metadata, private: isPrivate }),
+      fetchImpl: async () => anonymousStatus === 200 ? Response.json(metadata) : new Response(null, { status: anonymousStatus })
+    });
+    const sha = shaFor(1);
+    const calls = [];
+    const sync = createGithubSync({ remotePublish: { enabled: true, publicProjects: [key] } }, {
+      stateDir, visibilityGate: gate, knownShas: () => new Set([sha]), onUpdate() {},
+      execGh: async (args) => { calls.push(args); return ok([apiCommit(sha)]); }
+    });
+    t.after(() => { sync.stop(); gate.stop(); });
+    sync.start();
+    await sync.refresh();
+    assert.deepEqual(calls, []);
+
+    isPrivate = false;
+    await gate.refresh();
+    await sync.refresh();
+    assert.deepEqual(calls, []);
+    anonymousStatus = 200;
+    await gate.refresh();
+    await delay(0);
+    assert.equal(calls.length, 1);
+    assert.equal(sync.commits[0].sha, sha);
+
+    isPrivate = true;
+    await gate.refresh();
+    await sync.refresh();
+    assert.equal(calls.length, 1);
+    assert.equal(sync.commits[0].sha, sha);
+    isPrivate = false;
+    await gate.refresh();
+    await delay(0);
+    assert.equal(calls.length, 2);
+  });
+
 test('conditional read-only polling handles gh 304 exits, honors exact SHA matches, and reuses a private cache after restart', async (t) => {
   const stateDir = await tempDir(t);
   const exact = shaFor(1), remoteOnly = shaFor(2);
@@ -62,7 +106,7 @@ test('conditional read-only polling handles gh 304 exits, honors exact SHA match
       if (listPolls++ === 1) throw Object.assign(new Error('HTTP 304'), { stdout: 'HTTP/2.0 304 Not Modified\n\n' });
       return ok(list);
     }
-    assert.deepEqual(args, ['api', 'repos/example/public-feed/commits/' + remoteOnly]);
+    assert.deepEqual(args, ['api', 'repos/example/public-feed/commits/' + remoteOnly, '--hostname', 'github.com']);
     return { stdout: JSON.stringify(detail(list[1], [
       { filename: ['..', 'hidden.txt'].join('/'), status: 'added' },
       ...Array.from({ length: 65 }, (_, i) => ({ filename: `src/file-${i}.js`, status: 'added', additions: 1 }))
@@ -70,11 +114,11 @@ test('conditional read-only polling handles gh 304 exits, honors exact SHA match
   };
   const settings = { remotePublish: { enabled: true, publicProjects: [key, 'local:sample'] } };
   const syncOptions = { stateDir, now: () => time, knownShas: () => new Set([githubSha(exact.toUpperCase()), remoteOnly.slice(0, 7)]),
-    onUpdate: () => updates.push(true), execGh };
+    onUpdate: () => updates.push(true), execGh, visibilityGate: confirmed };
   const sync = createGithubSync(settings, syncOptions);
   t.after(() => sync.stop());
   await sync.refresh();
-  assert.deepEqual(calls[0], ['api', '-i', 'repos/example/public-feed/commits?per_page=30']);
+  assert.deepEqual(calls[0], ['api', '-i', 'repos/example/public-feed/commits?per_page=30', '--hostname', 'github.com']);
   assert.equal(calls.length, 2);
   assert.equal(sync.getDetails(remoteOnly).length, 60);
   assert.equal(sync.getDetails(remoteOnly)[0].path, 'src/file-0.js');
@@ -111,7 +155,7 @@ test('detail requests run two at a time, stop after twenty, and prune the oldest
   await writeFile(cachePath, JSON.stringify(cache), { mode: 0o600 });
   let active = 0, peak = 0, calls = 0;
   const sync = createGithubSync({ remoteGithubSync: { repos: [key] } }, {
-    stateDir, knownShas: () => new Set(), onUpdate() {},
+    stateDir, knownShas: () => new Set(), onUpdate() {}, visibilityGate: confirmed,
     async execGh(args) {
       if (args[1] === '-i') return ok(list);
       calls++;
@@ -138,7 +182,7 @@ test('the poll timer reuses a running poll and stop cancels the timer and API re
   let calls = 0;
   const pending = deferred();
   const sync = createGithubSync({ remoteGithubSync: { repos: [key], pollIntervalMs: 45000 } }, {
-    stateDir, knownShas: () => new Set(), onUpdate() {},
+    stateDir, knownShas: () => new Set(), onUpdate() {}, visibilityGate: confirmed,
     timers: {
       setInterval(callback, ms) { assert.equal(ms, 45000); runTimer = callback; return 1; },
       clearInterval(id) { cleared = id; }
@@ -153,11 +197,13 @@ test('the poll timer reuses a running poll and stop cancels the timer and API re
   t.after(() => { sync.stop(); pending.resolve(); });
   sync.start();
   const first = sync.refresh();
+  await delay(0);
   runTimer();
   assert.equal(calls, 1);
   pending.resolve();
   await first;
   runTimer();
+  await delay(0);
   assert.equal(calls, 2);
   sync.stop();
   assert.equal(cleared, 1);
@@ -211,7 +257,12 @@ test('startup serves local snapshots during a GitHub poll, then streams remote c
       prompts.push(prompt);
       return { text: 'Fixture summary.', highlights: ['One change', 'Two changes'] };
     },
+    fetcher: async (url) => {
+      assert.equal(url, 'https://api.github.com/repos/example/public-feed');
+      return Response.json(metadata);
+    },
     async execGh(args) {
+      if (args[1] === 'repos/example/public-feed') return ok(metadata);
       if (args[0] === 'pr') {
         prCalls.push(args);
         const isMerge = args[2] === '18';

@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { githubFeedProjectPattern, writeAtomicState } from '../core/config.mjs';
 import { byRecency, commitSha40, isCheckpointSubject } from './git-scanner.js';
 import { parsePrNumber } from './pr-merges.js';
+import { PublicVisibilityGate, readGhResponse } from './public-visibility.js';
 
 const exec = promisify(execFile);
 const cacheLimit = 400;
@@ -54,24 +55,16 @@ function commitDetail(item, sha) {
   };
 }
 
-function httpResponse(stdout) {
-  const separator = /\r?\n\r?\n/.exec(stdout);
-  const head = separator ? stdout.slice(0, separator.index) : stdout;
-  return {
-    status: Number(/^HTTP\/\S+\s+(\d{3})\b/.exec(head)?.[1]),
-    etag: /^etag:[ \t]*([^\r\n]+)/im.exec(head)?.[1].trim(),
-    body: separator ? stdout.slice(separator.index + separator[0].length) : ''
-  };
-}
-
 export function createGithubSync(feed, { stateDir, env = process.env, now = Date.now, knownShas, onUpdate,
-  execGh = (args, options) => exec('gh', args, options), timers = globalThis }) {
+  execGh = (args, options) => exec('gh', args, options), fetchImpl, timers = globalThis, visibilityGate }) {
   const { enabled, repos = [], pollIntervalMs = 60000, maxCommitsPerRepo = 30 } = feed.remoteGithubSync ?? {};
   const auto = feed.remotePublish?.enabled ? feed.remotePublish.publicProjects ?? [] : [];
   const projects = [...new Set([...auto.filter((key) => githubFeedProjectPattern.test(key)), ...repos]
     .map((key) => key.toLowerCase()))];
   if (enabled === false || !projects.length) return null;
 
+  const visibility = visibilityGate ?? new PublicVisibilityGate(
+    { ...feed.remotePublish, publicProjects: projects }, { execGh, fetchImpl, env, now, timers });
   const controller = new AbortController();
   const options = { env: { ...env, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1' }, timeout: 8000,
     maxBuffer: 16 * 1024 * 1024, windowsHide: true, signal: controller.signal };
@@ -81,19 +74,25 @@ export function createGithubSync(feed, { stateDir, env = process.env, now = Date
   let commits = [];
   let timer;
   let running;
+  let waitingForVisibility = false;
+  let pollAgain = false;
   let lastPollAt = -Infinity;
 
   async function poll() {
+    waitingForVisibility = true;
+    await visibility.start();
+    waitingForVisibility = false;
     for (const project of projects) {
       if (controller.signal.aborted) return;
-      const args = ['api', '-i', `repos/${project.slice(7)}/commits?per_page=${maxCommitsPerRepo}`];
+      if (!visibility.isPublic(project)) continue;
+      const args = ['api', '-i', `repos/${project.slice(7)}/commits?per_page=${maxCommitsPerRepo}`, '--hostname', 'github.com'];
       const etag = lists.get(project)?.etag;
       if (etag) args.push('-H', 'If-None-Match: ' + etag);
       try {
         // gh can exit nonzero for 304 even when it prints the response headers.
         const { stdout } = await execGh(args, options).catch((error) => ({ stdout: error.stdout ?? '' }));
-        const response = httpResponse(stdout);
-        if (response.status !== 200) continue;
+        const response = readGhResponse(stdout);
+        if (response.status !== 200 || !visibility.isPublic(project)) continue;
         const items = JSON.parse(response.body).slice(0, maxCommitsPerRepo);
         lists.set(project, { etag: response.etag,
           commits: items.map(commitFields).filter((item) => item && !isCheckpointSubject(item.subject)) });
@@ -106,16 +105,18 @@ export function createGithubSync(feed, { stateDir, env = process.env, now = Date
     const newest = new Map([...cache, ...candidates.map((item) => [item.sha, item])].sort((a, b) => byRecency(a[1], b[1])));
     const retain = new Set([...newest.keys()].slice(0, cacheLimit));
     const localShas = knownShas();
-    const requests = [...new Map(candidates.sort(byRecency).map((item) => [item.sha, item])).values()]
+    const requests = [...new Map(candidates.sort(byRecency).filter((item) => visibility.isPublic(item.projectKey))
+      .map((item) => [item.sha, item])).values()]
       .filter(({ sha }) => retain.has(sha) && !localShas.has(sha) && !cache.has(sha)).slice(0, 20);
     let dirty = false;
     async function fillDetails() {
       while (!controller.signal.aborted && requests.length) {
         const { sha, projectKey } = requests.shift();
+        if (!visibility.isPublic(projectKey)) continue;
         try {
-          const { stdout } = await execGh(['api', `repos/${projectKey.slice(7)}/commits/${sha}`], options);
+          const { stdout } = await execGh(['api', `repos/${projectKey.slice(7)}/commits/${sha}`, '--hostname', 'github.com'], options);
           const detail = commitDetail(JSON.parse(stdout), sha);
-          if (detail) {
+          if (detail && visibility.isPublic(projectKey)) {
             cache.set(sha, detail);
             dirty = true;
           }
@@ -149,20 +150,37 @@ export function createGithubSync(feed, { stateDir, env = process.env, now = Date
   function refresh(manual = false) {
     if (controller.signal.aborted || running || (manual && now() - lastPollAt < 10000)) return running;
     lastPollAt = now();
-    running = poll().finally(() => { running = undefined; });
+    running = poll().finally(() => {
+      running = undefined;
+      if (pollAgain) {
+        pollAgain = false;
+        void refresh()?.catch(() => {});
+      }
+    });
     return running;
   }
 
+  const unsubscribe = visibility.subscribe((key, isPublic) => {
+    if (!isPublic || !projects.includes(key) || timer == null || waitingForVisibility) return;
+    if (running) pollAgain = true;
+    else void refresh()?.catch(() => {});
+  });
   return {
     get commits() { return commits; },
     getDetails(sha) { return cache.get(sha)?.files; },
     refresh,
     start() {
       if (timer != null || controller.signal.aborted) return;
+      // The first poll waits for visibility, including for explicitly configured repositories.
       void refresh()?.catch(() => {});
       timer = timers.setInterval(() => { void refresh()?.catch(() => {}); }, pollIntervalMs);
       timer?.unref?.();
     },
-    stop() { controller.abort(); if (timer != null) timers.clearInterval(timer); }
+    stop() {
+      controller.abort();
+      unsubscribe();
+      if (!visibilityGate) visibility.stop();
+      if (timer != null) timers.clearInterval(timer);
+    }
   };
 }

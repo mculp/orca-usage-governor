@@ -4,6 +4,7 @@ const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosnif
 const eventTypes = new Set(['commit', 'commit_updated', 'project_updated', 'hosts_updated', 'snapshot']);
 const emptySnapshot = { revision: 0, generatedAt: null, hosts: [], projects: [], commits: [], stats: null };
 const keyOf = (item) => JSON.stringify([item?.projectKey, item?.sha]);
+const normalizedSha = (item) => typeof item?.sha === 'string' ? item.sha.toLowerCase() : undefined;
 
 function json(value, status = 200, extraHeaders) {
   return Response.json(value, { status, headers: { ...headers, ...extraHeaders } });
@@ -77,7 +78,20 @@ export function createSqliteStore(storage, { detailLimit = 400 } = {}) {
     },
     write({ snapshot, receivedAt, lastPublishedAt }, details, resetDetails) {
       storage.transactionSync(() => {
-        if (resetDetails) sql.exec('DELETE FROM commit_details');
+        const allowedShas = new Set((snapshot.commits ?? []).map(normalizedSha));
+        const allowedProjects = new Set((snapshot.projects ?? []).map((item) => item?.key));
+        allowedShas.delete(undefined);
+        allowedProjects.delete(undefined);
+        const allowed = (sha, detail) => allowedShas.has(sha) && allowedProjects.has(detail?.projectKey);
+        if (resetDetails || allowedShas.size === 0) {
+          sql.exec('DELETE FROM commit_details');
+        } else {
+          for (const row of [...sql.exec('SELECT sha, json FROM commit_details')]) {
+            let detail;
+            try { detail = JSON.parse(row.json); } catch { /* Purge malformed stored details. */ }
+            if (!allowed(row.sha.toLowerCase(), detail)) sql.exec('DELETE FROM commit_details WHERE sha = ?', row.sha);
+          }
+        }
         sql.exec("DELETE FROM kv WHERE k LIKE 'snapshot:%'");
         // Stay below the SQLite row size limit even for a feed with large commit messages.
         const text = JSON.stringify(snapshot);
@@ -90,10 +104,12 @@ export function createSqliteStore(storage, { detailLimit = 400 } = {}) {
         }
         put('meta', JSON.stringify({ receivedAt, lastPublishedAt }));
         for (const detail of details.toReversed()) {
+          const sha = normalizedSha(detail);
+          if (!allowed(sha, detail)) continue;
           const value = JSON.stringify(detail);
           if (encoder.encode(value).byteLength > 1_900_000) continue;
           sql.exec('INSERT OR REPLACE INTO commit_details (sha, updated_at, json) VALUES (?, ?, ?)',
-            detail.sha, snapshot.revision, value);
+            sha, snapshot.revision, value);
         }
         sql.exec(`DELETE FROM commit_details WHERE sha IN (
           SELECT sha FROM commit_details ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET ?
@@ -166,16 +182,18 @@ export function createFeedHub(store, {
     }
     const receivedAt = now();
     const revision = Math.max(receivedAt, (cached?.snapshot.revision ?? 0) + 1);
-    const snapshot = { ...input, revision };
-    const commits = new Map(snapshot.commits.filter((item) => shaPattern.test(item?.sha ?? ''))
-      .map((item) => [keyOf(item), item]));
-    const projects = new Map(snapshot.projects.filter((item) => typeof item?.key === 'string')
+    const projects = new Map(input.projects.filter((item) => typeof item?.key === 'string')
       .map((item) => [item.key, item]));
+    const snapshot = { ...input, revision, commits: input.commits.filter((item) =>
+      shaPattern.test(item?.sha ?? '') && projects.has(item.projectKey)) };
+    const commits = new Map(snapshot.commits.map((item) => [keyOf(item), item]));
     const details = batch.commitDetails.filter((item) => item && Array.isArray(item.files) &&
       commits.has(keyOf(item)) && typeof item.projectKey === 'string');
     const lastPublishedAt = new Date(receivedAt).toISOString();
     const wasStale = view().hubStale;
-    const resetDetails = cached?.snapshot.publicView?.enabled !== snapshot.publicView?.enabled;
+    const viewChanged = cached?.snapshot.publicView?.enabled !== snapshot.publicView?.enabled;
+    const resetDetails = batch.resetDetails === true || viewChanged;
+    const projectRemoved = cached?.snapshot.projects.some((item) => item && !projects.has(item.key));
     const retained = { snapshot, receivedAt, lastPublishedAt };
     store.write(retained, details, resetDetails);
     cached = retained;
@@ -184,7 +202,7 @@ export function createFeedHub(store, {
     const hostUpdate = snapshot.publicView?.enabled
       ? { hosts: snapshot.hosts, stats: snapshot.stats, swarmActivity: snapshot.swarmActivity, lastPublishedAt }
       : { ...meta, hosts: snapshot.hosts, lastPublishedAt };
-    const batches = snapshot.publicView?.enabled && resetDetails ? [{ type: 'snapshot' }] : batch.events;
+    const batches = projectRemoved || (snapshot.publicView?.enabled && resetDetails) ? [{ type: 'snapshot' }] : batch.events;
     for (const event of batches) {
       if (!eventTypes.has(event?.type)) continue;
       const current = event.data;
@@ -232,17 +250,19 @@ export function createFeedHub(store, {
         }
         case 'commit': {
           const projectKeys = new Set(snapshot.projects.map((item) => item.key));
-          const visible = (item) => item && projectKeys.has(item.projectKey);
-          const exactDetail = store.detail(route.key);
-          const exactCommit = snapshot.commits.find((item) => item.sha === route.key && visible(item));
-          let item = exactCommit ?? (visible(exactDetail) ? exactDetail : null);
+          const visible = snapshot.commits.filter((item) => shaPattern.test(item?.sha ?? '') && projectKeys.has(item.projectKey));
+          let item = visible.find((item) => item.sha.toLowerCase() === route.key);
           if (!item) {
-            const matches = new Map([...store.detailPrefix(route.key), ...snapshot.commits]
-              .filter((commit) => visible(commit) && commit.sha.startsWith(route.key)).map((commit) => [commit.sha, commit]));
+            const matches = new Map(visible.filter((commit) => commit.sha.toLowerCase().startsWith(route.key))
+              .map((commit) => [commit.sha.toLowerCase(), commit]));
             if (matches.size !== 1) return error(404, 'Commit not found');
             item = matches.values().next().value;
           }
-          const detail = item.sha === route.key ? exactDetail : store.detail(item.sha);
+          const sha = item.sha.toLowerCase();
+          const detail = store.detail(sha);
+          if (detail && (normalizedSha(detail) !== sha || !projectKeys.has(detail.projectKey))) {
+            return error(404, 'Commit not found');
+          }
           const files = detail?.projectKey === item.projectKey ? detail.files : item.files;
           return json({ ...item, files: (files ?? []).map((file) => typeof file === 'string' ? { path: file } : file) });
         }

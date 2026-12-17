@@ -75,6 +75,10 @@ class TestElement {
     this.children.push(...nodes);
   }
   replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+  remove() {
+    if (this.parent) this.parent.children = this.parent.children.filter((node) => node !== this);
+    this.isConnected = false;
+  }
   replaceWith(node) {
     const i = this.parent.children.indexOf(this);
     this.parent.children[i] = node;
@@ -229,6 +233,44 @@ test('hosted SSE reconnect loads the current snapshot and keeps the feed visible
   assert.equal(S.commits.get(keyOf(hostedCommit)).subject, 'Missed during rotation');
   assert.equal(fields.live.dataset.state, 'live');
   assert.equal(fields.stream.querySelector('.err-panel'), undefined);
+});
+
+test('a live snapshot clears the removed project selection, cards, and open or pending drawers', async () => {
+  const projectKey = 'github:example/newly-private-repo';
+  const removed = { ...hostedCommit, projectKey, sha: 'a'.repeat(40), subject: 'Fixture change' };
+  const pending = { ...removed, sha: 'b'.repeat(40) };
+  let finishDetail;
+  const delayDetail = new Promise((resolve) => { finishDetail = resolve; });
+  const { S, fields, applySnapshot, buildCommit, toggleDrawer, connect, keyOf } = browser(async (url) => {
+    if (url.endsWith(pending.sha)) await delayDetail;
+    return Response.json({ body: 'Fixture commit detail', files: [] });
+  });
+  const project = { key: hostedCommit.projectKey, name: 'Public repo' };
+  applySnapshot({ ...hostedSnapshot, projects: [project, { key: projectKey, name: 'Fixture repo' }],
+    commits: [hostedCommit, removed, pending] });
+  S.filters.project = projectKey;
+  const entries = [removed, pending].map((commit) => buildCommit(commit));
+  fields.stream.append(...entries.map((entry) => entry.li));
+  entries.forEach(toggleDrawer);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(entries[0].drawerBody.textContent, /Fixture commit detail/);
+  assert.equal(entries[1].inspect.attrs.get('aria-expanded'), 'true');
+
+  connect();
+  S.es.listeners.get('snapshot')({ data: JSON.stringify({ ...hostedSnapshot, revision: 2, projects: [project] }) });
+  finishDetail();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(S.filters.project, null);
+  assert.deepEqual([...S.projects.keys()], [project.key]);
+  assert.deepEqual([...S.commits.keys()], [keyOf(hostedCommit)]);
+  assert.equal(fields.focusRow.textContent, '');
+  assert.equal(fields.stream.children.length, 0);
+  for (const entry of entries) {
+    assert.equal(entry.inspect.attrs.get('aria-expanded'), 'false');
+    assert.equal(entry.drawerBody.textContent, '');
+    assert.equal(S.cards.has(keyOf(entry.c)), false);
+    assert.equal(S.detail.has(keyOf(entry.c)), false);
+  }
 });
 
 test('public feed separates freshness from commit age and updates swarm activity live without a reload', () => {

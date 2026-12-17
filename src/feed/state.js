@@ -263,7 +263,9 @@ function mergeCommit(a, b) {
     sourceHosts: [...new Set([...a.sourceHosts, ...b.sourceHosts])] };
 }
 
-export function canonicalizeRenamedProjects(rawProjects, { repoAliases = {}, publicProjects = [] } = {}) {
+export function canonicalizeRenamedProjects(rawProjects, {
+  repoAliases = {}, publicProjects = [], protectPublicProjects = false
+} = {}) {
   const publicKeys = new Set(publicProjects);
   const owner = (key) => /^github:([a-z\d][a-z\d-]*)\/[a-z\d_.-]+$/.exec(key)?.[1];
   const groups = new Map();
@@ -279,7 +281,9 @@ export function canonicalizeRenamedProjects(rawProjects, { repoAliases = {}, pub
   function canMerge(left, right, explicit) {
     const leftOwner = owner(left);
     const rightOwner = owner(right);
-    if ((publicKeys.has(left) && publicKeys.has(right)) ||
+    const leftCandidate = publicKeys.has(left);
+    const rightCandidate = publicKeys.has(right);
+    if ((leftCandidate && rightCandidate) || (protectPublicProjects && (leftCandidate || rightCandidate)) ||
         (leftOwner !== rightOwner && (!explicit || (leftOwner && rightOwner))) ||
         (!explicit && !leftOwner)) return false;
     const a = history.get(left);
@@ -595,7 +599,10 @@ export function buildSnapshot(local, bridges, config, summarizer, now, prMerges,
   for (const [key, commits] of grouped) projects.get(key).commits = commits;
   const publicProjects = config.feed.remotePublish?.publicProjects ?? [];
   const publicKeys = new Set(publicProjects);
-  const canonical = canonicalizeRenamedProjects(projects, { repoAliases: config.feed.repoAliases, publicProjects });
+  const remote = config.feed.remotePublish;
+  // A published key must never inherit commits or summaries from another repository.
+  const canonical = canonicalizeRenamedProjects(projects, { repoAliases: config.feed.repoAliases, publicProjects,
+    protectPublicProjects: remote?.enabled && (remote.publicSafe !== false || remote.verifyPublicVisibility) });
   const cards = [];
   const projectWindows = new Map();
   const distinct = new Map();

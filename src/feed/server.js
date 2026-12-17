@@ -8,6 +8,7 @@ import { resolveCommitProvenance } from '../provenance.js';
 import { isCommitSha } from './git-scanner.js';
 import { createGithubSync } from './github-sync.js';
 import { fullFeed } from './public-filter.js';
+import { PublicVisibilityGate } from './public-visibility.js';
 import { collectorAuth, connectCollector, createEventStream } from './remote-collector.js';
 import { RemoteFeedPublisher } from './remote-publisher.js';
 import { createSummarizer } from './summarizer.js';
@@ -71,6 +72,16 @@ export async function startFeedServer(config = {}, {
   let closed = false;
   let ready;
   let publisher;
+  const publishSettings = feed.remotePublish;
+  const githubSettings = feed.remoteGithubSync;
+  const publishProjects = publishSettings?.enabled ? publishSettings.publicProjects : [];
+  const visibility = collector ? null : new PublicVisibilityGate({
+    ...publishSettings,
+    publicProjects: [
+      ...(publishSettings?.verifyPublicVisibility || githubSettings?.enabled !== false ? publishProjects : []),
+      ...(githubSettings?.enabled !== false ? githubSettings?.repos ?? [] : [])
+    ]
+  }, { execGh, fetchImpl: fetcher, env, now });
   const stateDir = runtimePaths({}, env).dir;
   const prMerges = collector ? null : createPrMergeQueue({ stateDir, env, now, execGh, onUpdate: () => publish(false) });
   const summarizer = !collector && createSummarizer(feed.summarizer, {
@@ -84,7 +95,7 @@ export async function startFeedServer(config = {}, {
     }
   });
   const githubSync = collector ? null : createGithubSync(feed, {
-    stateDir, env, now, execGh,
+    stateDir, env, now, execGh, visibilityGate: visibility,
     knownShas: () => knownGithubShas(local, bridges), onUpdate: publish
   });
 
@@ -226,6 +237,7 @@ export async function startFeedServer(config = {}, {
     closed = true;
     githubSync?.stop();
     publisher?.stop();
+    visibility?.stop();
     events.close();
     local.close();
     prMerges?.close();
@@ -245,6 +257,7 @@ export async function startFeedServer(config = {}, {
         publisher = new RemoteFeedPublisher(feed.remotePublish, {
           getCommitDetail: details,
           fetchImpl: fetcher,
+          visibilityGate: visibility,
           now,
           internalHostNames: [hostname(), ...Object.keys(config.hosts).filter((id) => id !== 'local'),
             ...Object.entries(feed.hostLabels).filter(([id]) => id !== 'local').flat(), config.policy.defaultPairedHost],
