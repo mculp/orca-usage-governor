@@ -26,7 +26,7 @@ function applySetting(policy: Policy, key: string, value: JsonValue) {
 function pill(snapshot: Snapshot, mode: string) {
   const hosts = Object.values(snapshot.hosts);
   const remaining = hosts.flatMap((host) =>
-    Object.values(host.quotas).flatMap((quota) =>
+    Object.entries(host.quotas).filter(([pool]) => pool !== 'opencode_free').flatMap(([, quota]) =>
       [quota.shortLeftPct, quota.weeklyLeftPct, quota.monthlyLeftPct].filter((n): n is number => n !== null)
     )
   );

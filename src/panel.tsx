@@ -184,6 +184,12 @@ function overview(data: PanelState) {
             {quotaRow('Gemini', host.quotas.gemini)}
             {quotaRow('Antigravity 3P', host.quotas['3p'])}
             {quotaRow('Cursor', host.quotas.cursor)}
+            <Row justify="between" wrap>
+              <Text weight="medium">OpenCode DeepSeek Free</Text>
+              <Text size="sm" tone={host.quotas.opencode_free?.eligible ? 'neutral' : 'warning'}>
+                {host.quotas.opencode_free?.eligible ? '$0 · zero retention' : 'Unavailable'}
+              </Text>
+            </Row>
           </Stack>
         </Card>
       ))}

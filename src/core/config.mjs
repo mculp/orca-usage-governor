@@ -229,11 +229,12 @@ export function normalizeConfig(config = {}, { migrate = false } = {}) {
   const policy = { ...defaults.policy, ...config.policy };
   check(record(hosts) && record(automations));
   for (const [name, host] of Object.entries(hosts)) {
-    keys(host, ['maxConcurrent', 'autoOffload', 'expressReserveSlots', 'repos', 'retiredRepoIds', ...Object.keys(HEALTH_LIMITS)]);
+    keys(host, ['maxConcurrent', 'autoOffload', 'opencodeAvailable', 'expressReserveSlots', 'repos', 'retiredRepoIds', ...Object.keys(HEALTH_LIMITS)]);
     for (const [key, valid] of Object.entries(HEALTH_LIMITS)) check(host[key] === undefined || valid(host[key]));
     check(safeHost(name) && integer(host.maxConcurrent));
     check(host.expressReserveSlots === undefined || integer(host.expressReserveSlots, 0, Math.max(0, host.maxConcurrent - 1)));
     check(host.autoOffload === undefined || typeof host.autoOffload === 'boolean');
+    check(host.opencodeAvailable === undefined || typeof host.opencodeAvailable === 'boolean');
     if (host.repos !== undefined)
       check(record(host.repos) && Object.entries(host.repos).every(([a, b]) => repo(a) && repo(b)));
     if (host.retiredRepoIds !== undefined) check(Array.isArray(host.retiredRepoIds) && host.retiredRepoIds.every(repo));

@@ -14,6 +14,11 @@ function resetLabel(bucket, now) {
   return hours >= 24 ? `${(hours / 24).toFixed(1)}d` : `${hours.toFixed(1)}h`;
 }
 
+function runway(effectiveLeftPct, windowBucket, window, now) {
+  const daysUntilReset = Math.max(0.25, (hoursUntil(windowBucket, now) ?? (window === 'monthly' ? 360 : 168)) / 24);
+  return Number((effectiveLeftPct / daysUntilReset).toFixed(4));
+}
+
 function evaluatePool(
   {
     provider,
@@ -71,16 +76,19 @@ function evaluatePool(
   }
   const shortCap = shortLeftPct === null ? Infinity : Math.floor((shortLeftPct - 10) / 15);
   const windowCap = windowLeft === null ? Infinity : Math.floor((windowLeft - (100 - maxWindowUsed)) / laneWindowCost);
+  const effectiveLeftPct = Math.min(shortLeftPct ?? 100, windowLeft ?? 100);
   return {
     eligible,
     capped,
+    paidUsage,
     reason,
     tier,
     score: Number(score.toFixed(4)),
     shortLeftPct,
     weeklyLeftPct: window === 'monthly' ? null : windowLeft,
     monthlyLeftPct: window === 'monthly' ? windowLeft : null,
-    effectiveLeftPct: Math.min(shortLeftPct ?? 100, windowLeft ?? 100),
+    effectiveLeftPct,
+    runwayPctPerDay: eligible ? runway(effectiveLeftPct, windowBucket, window, now) : -1,
     shortReset: resetLabel(shortBucket, now),
     weeklyReset: resetLabel(window === 'monthly' ? null : windowBucket, now),
     monthlyReset: resetLabel(window === 'monthly' ? windowBucket : null, now),
@@ -88,7 +96,7 @@ function evaluatePool(
   };
 }
 
-export function evaluateQuotas(rateLimits = {}, now = Date.now()) {
+export function evaluateQuotas(rateLimits = {}, now = Date.now(), { host = 'local', opencodeAvailable } = {}) {
   const { antigravity, codex, claude, cursor } = rateLimits;
   const bucket = (provider, field, value) =>
     Array.isArray(provider?.buckets) ? provider.buckets.find((entry) => entry?.[field] === value) : undefined;
@@ -131,5 +139,25 @@ export function evaluateQuotas(rateLimits = {}, now = Date.now()) {
       laneWindowCost: 8
     }
   };
-  return Object.fromEntries(Object.entries(specs).map(([pool, spec]) => [pool, evaluatePool(spec, now)]));
+  const eligible = host === 'local' ? opencodeAvailable !== false : opencodeAvailable === true;
+  return {
+    ...Object.fromEntries(Object.entries(specs).map(([pool, spec]) => [pool, evaluatePool(spec, now)])),
+    opencode_free: {
+      eligible,
+      capped: false,
+      paidUsage: false,
+      tier: eligible ? 2 : 0,
+      score: eligible ? 1 : -1,
+      effectiveLeftPct: 100,
+      shortLeftPct: null,
+      weeklyLeftPct: null,
+      monthlyLeftPct: null,
+      shortReset: 'n/a',
+      weeklyReset: 'n/a',
+      monthlyReset: 'n/a',
+      runwayPctPerDay: eligible ? runway(100, null, 'weekly', now) : -1,
+      safeParallelCapacity: eligible ? 4 : 0,
+      reason: eligible ? 'eligible (free zero-retention pool)' : 'opencode unavailable on host'
+    }
+  };
 }

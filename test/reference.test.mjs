@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { ASTRA, DEEPSEEK_FREE, FABLE, HYDROGEN, NEON, OPUS, SOL, SONNET } from '../src/core/catalog.mjs';
 import {
   createOrcaReaders,
   evaluateQuotas,
@@ -42,7 +43,6 @@ const config = {
 };
 const now = () => 1_797_100_000_000;
 const opus = 'claude/claude-opus-5-5';
-const pauseReason = 'model_redirected';
 const bucket = (usedPercent, hours) => ({
   usedPercent,
   resetsAt: hours === undefined ? null : now() + hours * 3_600_000
@@ -88,6 +88,7 @@ const deps = (patch = {}) => ({
   cwd: '/project/current',
   fetch: respond('gpt_routine'),
   readQuotas: quotas,
+  opencodeAvailable: true,
   readHealth: () => null,
   readWorkers: () => [],
   readWorktreeChats: () => [],
@@ -197,6 +198,7 @@ test('Jev receives only the allowed model, typed questions, and the short summar
         );
         assert.deepEqual(Object.keys(body.questions.tier.criteria), [
           'script',
+          'fast_inference',
           'gpt_routine',
           'neon_coord',
           'fable_complex'
@@ -281,7 +283,7 @@ test('missing key, router model, completion URL, credential URL, and redirect ta
     });
     assert.equal(decision.jevCalled, false);
     assert.equal(decision.fallbackReason, fallbackReason);
-    assert.equal(decision.selected.id, 'codex/gpt-6-luna');
+    assert.equal(decision.selected.id, SONNET);
   }
   assert.equal(calls, 0);
 });
@@ -352,10 +354,11 @@ test('HTTP, network, malformed responses and low confidence fall back with safe 
 test('routing covers all tiers, heavy threshold and the legacy xhigh flag', async () => {
   for (const [tier, heavy, chosen, effort] of [
     ['script', 0, null, null],
-    ['gpt_routine', 0.59, 'codex/gpt-6-luna', 'medium'],
-    ['gpt_routine', 0.6, 'codex/gpt-6.2-sol', 'high'],
-    ['neon_coord', 0, 'antigravity/gemini-4-neon', 'high'],
-    ['fable_complex', 0, opus, 'high']
+    ['fast_inference', 0, DEEPSEEK_FREE, null],
+    ['gpt_routine', 0.59, SONNET, 'medium'],
+    ['gpt_routine', 0.6, OPUS, 'medium'],
+    ['neon_coord', 0, NEON, 'xhigh'],
+    ['fable_complex', 0, ASTRA, 'max']
   ]) {
     const decision = await select(undefined, { fetch: respond(tier, 1, heavy) });
     assert.equal(decision.selected?.id ?? null, chosen);
@@ -366,6 +369,11 @@ test('routing covers all tiers, heavy threshold and the legacy xhigh flag', asyn
   for (const [task, tier] of [
     [{ summary: 'git status --short' }, 'script'],
     [{ summary: 'Run tests and fix failures' }, 'gpt_routine'],
+    [{ summary: 'Quick status blurb' }, 'fast_inference'],
+    [{ summary: 'Triage the logs and fix the parser' }, 'gpt_routine'],
+    [{ summary: 'Build a barn and place 3D props' }, 'gpt_routine'],
+    [{ summary: 'Review multi-system architecture' }, 'neon_coord'],
+    [{ summary: 'Sculpt hero viewmodels in Blender' }, 'fable_complex'],
     [{ needs3d: true }, 'fable_complex'],
     [{ isCoordination: true }, 'neon_coord']
   ]) {
@@ -377,18 +385,71 @@ test('routing covers all tiers, heavy threshold and the legacy xhigh flag', asyn
   assert.equal(legacy.values.xhigh, true);
   for (const inputs of [{}, legacy.request]) {
     const { selected } = await select(undefined, { readQuotas: () => snapshot }, inputs);
-    assert.equal(selected.id, 'antigravity/gemini-4-neon');
-    assert.equal(selected.effort, 'high');
+    assert.equal(selected.id, SONNET);
+    assert.equal(selected.effort, 'medium');
   }
 });
 
-test('Antigravity Gemini overrides accept only low, medium and high', () => {
+test('Antigravity Gemini overrides accept low, medium, high and xhigh', () => {
   for (const model of ['gemini-4-neon', 'gemini-4-hydrogen']) {
     const id = `antigravity/${model}`;
     assert.equal(resolveOverride(id).effort, 'high');
-    for (const effort of ['low', 'medium', 'high']) assert.equal(resolveOverride(`${id}:${effort}`).effort, effort);
-    assert.equal(resolveOverride(`${id}:xhigh`), null);
+    for (const effort of ['low', 'medium', 'high', 'xhigh']) assert.equal(resolveOverride(`${id}:${effort}`).effort, effort);
+    assert.equal(resolveOverride(`${id}:max`), null);
   }
+});
+
+test('runway follows reset timing and spreads a multi-lane batch across comparable pools', async () => {
+  const snapshot = quotas();
+  const readQuotas = () => snapshot;
+  const decide = (heavy, count = 1) => select(undefined, { readQuotas, fetch: respond('gpt_routine', 1, heavy) }, { count });
+  assert.deepEqual((await decide(0.6, 3)).assignments.map(({ id, effort }) => [id, effort]),
+    [[OPUS, 'medium'], [SOL, 'xhigh'], [NEON, 'high']]);
+  snapshot.antigravity.buckets.find(({ id }) => id === 'gemini-weekly').resetsAt = bucket(10, 12).resetsAt;
+  assert.equal(evaluateQuotas(snapshot, now()).gemini.runwayPctPerDay, 180);
+  assert.equal((await decide(0.59)).selected.id, HYDROGEN);
+  snapshot.codex.weekly = bucket(10, 6);
+  assert.equal((await decide(0.6)).selected.id, SOL);
+  assert.equal((await decide(0.59)).selected.id, HYDROGEN);
+});
+
+test('paid Codex with tight weekly quota yields to peers with at least 30% remaining', async () => {
+  const snapshot = quotas();
+  snapshot.codex.extraUsage = { enabled: true };
+  snapshot.codex.weekly = bucket(81, 1);
+  snapshot.claude.weekly = bucket(70, 168);
+  snapshot.antigravity.buckets.find(({ id }) => id === 'gemini-weekly').usedPercent = 71;
+  const decide = () => select(undefined, { readQuotas: () => snapshot, fetch: respond('gpt_routine', 1, 0.6) });
+  assert.equal(evaluateQuotas(snapshot, now()).codex.runwayPctPerDay, 76);
+  assert.equal((await decide()).selected.id, NEON);
+  snapshot.antigravity.buckets.find(({ id }) => id === 'gemini-weekly').resetsAt = bucket(71, 168).resetsAt;
+  assert.equal((await decide()).selected.id, OPUS);
+  snapshot.claude.weekly.usedPercent = 71;
+  assert.equal((await decide()).selected.id, SOL);
+  snapshot.claude.weekly.usedPercent = 70;
+  snapshot.codex.weekly.usedPercent = 80;
+  assert.equal((await decide()).selected.id, SOL);
+});
+
+test('fast inference uses capacity independently of subscriptions and follows ordered fallbacks', async () => {
+  const free = evaluateQuotas({}, now()).opencode_free;
+  assert.deepEqual([free.eligible, free.effectiveLeftPct, free.safeParallelCapacity, free.tier, free.score, free.runwayPctPerDay],
+    [true, 100, 4, 2, 1, 14.2857]);
+  assert.equal(evaluateQuotas({}, now(), { host: remoteHost }).opencode_free.eligible, false);
+  assert.equal(evaluateQuotas({}, now(), { host: remoteHost, opencodeAvailable: true }).opencode_free.eligible, true);
+  const request = { task: { isFast: true } };
+  const unmetered = (await governWorkers(request, deps({ fetch: assert.fail, readQuotas: () => null }))).decision;
+  assert.equal(unmetered.selected.id, DEEPSEEK_FREE);
+  const wave = (await governWorkers({ ...request, count: 5 }, deps({ fetch: assert.fail }))).decision;
+  assert.deepEqual(wave.assignments.map(({ id }) => id), [...Array(4).fill(DEEPSEEK_FREE), SONNET]);
+  const snapshot = quotas();
+  const patch = { readQuotas: () => snapshot, fetch: assert.fail, opencodeAvailable: false };
+  const fallback = () => governWorkers(request, deps(patch)).then(({ decision }) => decision.selected);
+  assert.deepEqual(await fallback(), resolveOverride(SONNET + ':medium'));
+  snapshot.claude.weekly = bucket(95);
+  assert.deepEqual(await fallback(), resolveOverride(HYDROGEN + ':high'));
+  snapshot.antigravity.buckets.find(({ id }) => id === 'gemini-weekly').usedPercent = 95;
+  assert.deepEqual(await fallback(), resolveOverride('codex/gpt-6-luna:medium'));
 });
 
 test('quota snapshots preserve reset urgency and separate 5h, weekly, Fable-weekly, 3p and Cursor buckets', () => {
@@ -435,16 +496,16 @@ test('paid Codex uses a 90% weekly cap and fails closed if weekly quota is missi
   assert.match(evaluateQuotas(snapshot, now()).codex.reason, /missing weekly quota/);
 });
 
-test('complex waves use Opus quota and mark Fable ineligible even with quota and slots', async () => {
+test('complex waves use Astra when an administrator redirects Fable outside the tier', async () => {
   const complex = await select(undefined, { fetch: respond('fable_complex') }, { count: 3 });
   assert.equal(complex.action, 'worker');
   assert.equal(complex.launchAllowed, true);
   assert.equal(complex.tier, 'fable_complex');
-  assert.equal(complex.downgradeReason, pauseReason);
-  assert.deepEqual(complex.selected, resolveOverride(opus));
+  assert.equal(complex.downgradeReason, null);
+  assert.deepEqual(complex.selected, resolveOverride(ASTRA + ':max'));
   assert.deepEqual(
     complex.assignments.map(({ id, effort }) => [id, effort]),
-    Array(3).fill([opus, 'high'])
+    Array(3).fill([ASTRA, 'max'])
   );
   const fableCandidate = complex.candidates.find(({ id }) => id === 'claude/claude-fable-5-2');
   assert.deepEqual(
@@ -454,43 +515,29 @@ test('complex waves use Opus quota and mark Fable ineligible even with quota and
   assert.equal(complex.deferral, undefined);
 });
 
-test('complex waves use third-party Opus capacity after Claude capacity is exhausted', async () => {
+test('complex waves respect Fable capacity and defer when both intensive models are exhausted', async () => {
   const snapshot = quotas();
-  snapshot.claude.session = bucket(89);
+  snapshot.codex.session = bucket(90);
   const inputs = { task: { needs3d: true }, count: 3 };
-  const patch = { readQuotas: () => snapshot };
+  const patch = { config: {}, readQuotas: () => snapshot };
   const wave = await select(undefined, patch, inputs);
   assert.deepEqual(
     wave.assignments.map(({ id, effort }) => [id, effort]),
-    [
-      [opus, 'high'],
-      ['antigravity/claude-opus-5-5', 'high'],
-      ['antigravity/claude-opus-5-5', 'high']
-    ]
+    [[FABLE, 'max']]
   );
+  assert.equal(wave.deferredCount, 2);
+  assert.deepEqual(wave.deferral.requiredModels, [FABLE, ASTRA]);
   snapshot.claude.session = bucket(90);
-  const fallback = await select(undefined, patch, inputs);
-  assert.deepEqual(fallback.selected, resolveOverride('antigravity/claude-opus-5-5'));
-  assert.equal(fallback.downgradeReason, pauseReason);
-  snapshot.claude.status = 'unavailable';
   const unavailable = await select(undefined, patch, inputs);
   assert.equal(unavailable.action, 'deferred');
   assert.deepEqual(unavailable.assignments, []);
-  snapshot.claude.status = 'ok';
-  snapshot.claude.session = bucket(89);
-  snapshot.antigravity.buckets.find(({ id }) => id === '3p-weekly').usedPercent = 95;
-  const partial = await select(undefined, patch, inputs);
-  assert.deepEqual(
-    partial.assignments.map(({ id }) => id),
-    [opus]
-  );
-  assert.equal(partial.deferredCount, 2);
-  assert.deepEqual(partial.deferral, {
-    requiredModel: opus,
-    reason: 'required_model_quota_unavailable',
-    substituteAllowed: false,
-    autoRetry: false
-  });
+  snapshot.claude.session = bucket(5, 3);
+  snapshot.codex.session = bucket(5, 3);
+  patch.readWorkers = () => [fable()];
+  assert.equal((await select(undefined, patch, inputs)).selected.id, ASTRA);
+  const pinned = await select(undefined, patch, { override: FABLE + ':max' });
+  assert.equal(pinned.action, 'deferred');
+  assert.equal(pinned.deferral.requiredModel, FABLE);
 });
 
 test('routine waves follow policy fallbacks within shared capacity', async () => {
@@ -503,7 +550,7 @@ test('routine waves follow policy fallbacks within shared capacity', async () =>
   const routine = await select(undefined, { readQuotas }, { count: 8 });
   assert.deepEqual(
     routine.assignments.map((entry) => entry.id),
-    ['codex/gpt-6-luna', 'antigravity/gemini-4-neon', 'claude/claude-opus-5-5', 'cursor/default']
+    [HYDROGEN, SONNET, SOL, 'cursor/default']
   );
 });
 
@@ -540,7 +587,7 @@ test('explicit Codex Astra persistent override is allowed while routine routing 
     'quota_blocked'
   );
   const routine = await select(undefined, { fetch: respond('gpt_routine', 0.9, 0.3) });
-  assert.equal(routine.selected.id, 'codex/gpt-6-luna');
+  assert.equal(routine.selected.id, SONNET);
 });
 
 test('inventory paginates fleet rows unbound and fails closed on partial or malformed results', async () => {
@@ -854,10 +901,11 @@ test('launch issues argv once and records the dispatch, telemetry, and defensive
   assert.doesNotMatch(JSON.stringify(log), /do-not-execute|same-job/);
 });
 
-test('same-tick complex requests use Opus without creating Fable reservations', async (t) => {
+test('same-tick complex requests reserve one Fable slot and send the other worker to Astra', async (t) => {
   const files = paths(t);
   const started = [];
   const d = launcherDeps({
+    config: {},
     readWorkers: async () => {
       await delay(30);
       return [];
@@ -872,16 +920,16 @@ test('same-tick complex requests use Opus without creating Fable reservations', 
     runLauncher(launcherArgs(files, '--launch', '--dedup-key', 'job-one'), d),
     runLauncher(launcherArgs(files, '--launch', '--dedup-key', 'job-two'), d)
   ]);
-  assert.deepEqual(started, ['claude-opus-5-5', 'claude-opus-5-5']);
+  assert.deepEqual(started, ['claude-fable-5-2', 'gpt-6.3-astra']);
   for (const { exitCode, result } of [a, b]) {
-    assert.deepEqual(
-      [exitCode, result.action, result.activeFableCount, result.downgradeReason],
-      [0, 'launched', 0, pauseReason]
-    );
+    assert.equal(exitCode, 0);
+    assert.equal(result.action, 'launched');
+    assert.equal(result.activeFableCount, Number(result.selected.id === ASTRA));
+    assert.equal(result.downgradeReason, null);
   }
   assert.deepEqual(
     readGovernorState(files.state).map(({ fable }) => fable),
-    [false, false]
+    [true, false]
   );
 });
 

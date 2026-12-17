@@ -8,14 +8,14 @@ import { activeBotChatCount, activeHostCount, readGovernorState } from '../src/c
 import { evaluateLaunchHook } from '../src/core/launch-hook.mjs';
 import { healthWarning, hostLimits } from '../src/core/health.mjs';
 import { parseGovernorArgs } from '../src/core/governor.mjs';
-import { runLauncher } from '../src/core/launcher.mjs';
+import { runAgentLauncher, runLauncher } from '../src/core/launcher.mjs';
 import { capacity, status } from '../src/core/status.mjs';
 import {
   finishStopwatch, listStopwatch, markStopwatch, startStopwatch, stopwatchFile
 } from '../src/core/stopwatch.mjs';
 import { callTool, tools } from '../src/mcp/server.mjs';
 import { startFeedServer } from '../src/feed/server.js';
-import { fixture, peer } from './fixtures.mjs';
+import { fixture, peer, rates } from './fixtures.mjs';
 
 const home = ['', 'home', 'sample'].join('/');
 const bin = join(import.meta.dirname, '../bin/orca-governor.mjs');
@@ -129,6 +129,49 @@ test('a paired host under its disk warning skips optional offload but keeps expl
   const hard = await launch(deps, 'hard', '--prefer-remote');
   assert.deepEqual([hard.result.host, hard.result.autoOffloadFallback], ['local', 'host_low_disk']);
   assert.equal((await launch(deps, 'hard-pinned', '--on', peer, '--express')).result.reason, 'host_low_disk');
+});
+
+test('optional offload checks paired disk health populated by the quota probe', async (t) => {
+  const { deps } = fixture(t);
+  let probed = false;
+  deps.readHealth = (host) => host === peer && !probed ? null
+    : { freeDiskGib: host === peer ? 28 : 500, swapUsedPct: 0 };
+  deps.readQuotas = (host) => {
+    if (host === peer) probed = true;
+    return rates();
+  };
+  const { result } = await launch(deps, 'paired-health', '--prefer-remote');
+  assert.equal(probed, true);
+  assert.deepEqual([result.host, result.autoOffloadFallback], ['local', 'remote_disk_warning_protect_qa']);
+});
+
+test('fast inference stays on local OpenCode until the paired host confirms availability', async (t) => {
+  const { deps, config } = fixture(t);
+  deps.opencodeAvailable = true;
+  const local = (await launch(deps, 'local-fast', '--fast', '--prefer-remote')).result;
+  assert.deepEqual([local.host, local.selected.agent, local.autoOffloadFallback],
+    ['local', 'opencode', 'remote_opencode_unavailable']);
+  config.hosts[peer].opencodeAvailable = true;
+  const remote = await callTool('governor_select', { summary: 'Quick summary', fast: true, preferRemote: true }, deps);
+  assert.deepEqual([remote.host, remote.selected.agent, remote.autoOffloaded], [peer, 'opencode', true]);
+});
+
+test('fast flags and the fast tier reach select, worker, agent and retry previews', async (t) => {
+  const { deps, launches } = fixture(t);
+  deps.fetch = assert.fail;
+  deps.opencodeAvailable = true;
+  for (const fast of [{ fast: true }, { isFast: true }, { tier: 'fast_inference' }]) {
+    const selected = await callTool('governor_select', { summary: 'Brief', ...fast }, deps);
+    assert.deepEqual([selected.tier, selected.selected.agent, selected.jevCalled], ['fast_inference', 'opencode', false]);
+    const launched = await callTool('governor_launch', { spec: 'Private instructions', ...fast }, deps);
+    assert.equal(launched.tier, 'fast_inference');
+    assert.equal(launched.mode, 'dry-run');
+  }
+  const retry = (await runLauncher(['--task', 'task_demo', '--retry-of', 'ctx_old', '--tier', 'fast_inference'], deps)).result;
+  assert.deepEqual([retry.tier, retry.selected.agent], ['fast_inference', 'opencode']);
+  const agent = (await runAgentLauncher(['--worktree', 'id:demo', '--fast'], deps)).result;
+  assert.deepEqual([agent.tier, agent.selected.agent], ['fast_inference', 'opencode']);
+  assert.deepEqual(launches, []);
 });
 
 test('the launch hook keeps the express slot back from ordinary launches', () => {

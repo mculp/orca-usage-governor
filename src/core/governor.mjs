@@ -5,7 +5,11 @@ import { expressReserveSlots, normalizeConfig, readConfig, runtimePaths, record,
 import { localCredentials, sanitizeTaskSummary, hasCredential } from './privacy.mjs';
 import {
   FABLE,
+  ASTRA,
   NEON,
+  HYDROGEN,
+  SONNET,
+  DEEPSEEK_FREE,
   SOL,
   OPUS,
   CURSOR,
@@ -39,6 +43,7 @@ import {
   modelCounts,
   PRIORITIES,
   normalizeInventory,
+  opencodeOnHost,
   pruneLeases,
   readGovernorState,
   recursionBlocked,
@@ -58,28 +63,20 @@ const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
 const newTree = (request) => ['new-child', 'new-top-level'].includes(request.worktree);
 
 function preferences(tier, heavyCoding) {
-  if (tier === 'fable_complex') return [tuple(FABLE)];
-  if (tier === 'neon_coord') return [tuple(NEON, 'high'), tuple(SOL), tuple(OPUS), tuple(CURSOR)];
-  const codex = heavyCoding >= 0.6 ? [tuple(SOL), tuple(LUNA, 'high')] : [tuple(LUNA), tuple(SOL)];
-  return [...codex, tuple(NEON, 'high'), tuple(OPUS), tuple(CURSOR)];
+  const code = [tuple(OPUS, 'medium'), tuple(SOL, 'xhigh'), tuple(NEON, 'high')];
+  const light = [tuple(SONNET, 'medium'), tuple(HYDROGEN, 'high')];
+  const cursor = [tuple(CURSOR)];
+  if (tier === 'fable_complex') return [[tuple(FABLE, 'max'), tuple(ASTRA, 'max')]];
+  if (tier === 'neon_coord') return [[tuple(NEON, 'xhigh')], [code[2]], code.slice(0, 2), cursor];
+  if (tier === 'fast_inference') return [[tuple(DEEPSEEK_FREE)], ...light.map((pick) => [pick]), [tuple(LUNA, 'medium')]];
+  if (heavyCoding >= 0.6) {
+    return [code, [tuple(SONNET, 'high')], [tuple(HYDROGEN, 'high')], [tuple(LUNA, 'high')], cursor];
+  }
+  return [light, code, [tuple(LUNA, 'medium')], cursor];
 }
 
-function selectModels(rates, preferred, { now, policy, counts, count, unavailable, primaryOnly, complex }) {
-  const quotas = evaluateQuotas(rates, now);
-  const choices = preferred.map((choice) => routeModel(choice, policy)).filter(Boolean);
-  const primary = choices[0];
-  // A second subscription may serve the identical Opus model. Never cross a
-  // pause, concurrency cap, missing Claude snapshot or explicit provider pin.
-  if (
-    complex &&
-    primary?.id === OPUS &&
-    primary.effort === 'high' &&
-    !paused(OPUS, policy) &&
-    modelCap(OPUS, policy) === undefined &&
-    (quotas.claude.eligible || quotas.claude.capped)
-  ) {
-    choices.push(tuple('antigravity/claude-opus-5-5'));
-  }
+function selectModels(quotas, groups, { policy, counts, count, unavailable }) {
+  const choices = groups.flat();
   const candidates = Object.entries(MODEL_POLICY)
     .map(([id, { pool }]) => {
       const pick = choices.find((choice) => choice.id === id) ?? tuple(id);
@@ -96,24 +93,31 @@ function selectModels(rates, preferred, { now, policy, counts, count, unavailabl
               : cap !== undefined && unavailable.length
                 ? 'cross_host_state_unavailable'
                 : null;
-      if (reason) return { ...candidate, eligible: false, reason, safeParallelCapacity: 0 };
+      if (reason) return { ...candidate, eligible: false, reason, safeParallelCapacity: 0, runwayPctPerDay: -1 };
       if (cap !== undefined) candidate.safeParallelCapacity = Math.min(candidate.safeParallelCapacity, cap - active);
       return candidate;
     })
     .sort((a, b) => Number(b.eligible) - Number(a.eligible) || b.tier - a.tier || b.score - a.score);
-  const ordered = choices
-    .filter((choice) => !primaryOnly || choice.agent === primary.agent)
-    .map((choice) => candidates.find((row) => row.id === choice.id));
+  const byId = new Map(candidates.map((row) => [row.id, row]));
+  const ordered = groups.map((group) => group.map((choice) => ({
+    ...byId.get(choice.id),
+    effort: choice.effort
+  })));
   const assignments = [];
   const used = new Map();
   const byModel = new Map();
+  const canRun = (row) =>
+    row.eligible &&
+    (used.get(row.pool) ?? 0) < quotas[row.pool].safeParallelCapacity &&
+    (byModel.get(canonicalModel(row.id)) ?? 0) < row.safeParallelCapacity;
+  const runway = (row) => row.runwayPctPerDay / (1 + 0.1 * (used.get(row.pool) ?? 0));
   for (let lane = 1; lane <= count; lane++) {
-    const pick = ordered.find(
-      (row) =>
-        row.eligible &&
-        (used.get(row.pool) ?? 0) < quotas[row.pool].safeParallelCapacity &&
-        (byModel.get(canonicalModel(row.id)) ?? 0) < row.safeParallelCapacity
-    );
+    const available = ordered.find((group) => group.some(canRun))?.filter(canRun);
+    if (!available) break;
+    const protectPaid = (row) =>
+      row.paidUsage && row.weeklyLeftPct !== null && row.weeklyLeftPct < 20 &&
+      available.some((peer) => peer.pool !== row.pool && peer.effectiveLeftPct >= 30);
+    const [pick] = available.sort((a, b) => Number(protectPaid(a)) - Number(protectPaid(b)) || runway(b) - runway(a));
     if (!pick) break;
     const { id, agent, model, effort, pool } = pick;
     used.set(pool, (used.get(pool) ?? 0) + 1);
@@ -415,27 +419,26 @@ export async function governWorkers(request = {}, dependencies = {}) {
       return { leases, decision: blocked('invalid_placement', 'remote_repo_not_ready_on_target') };
     base.repoHash = handleHashes(repo.replace(/^id:/, ''))[0];
   }
-  const jev = override
+  const explicitTier = request.task?.isScriptable === true ? 'script'
+    : request.task?.needs3d === true ? 'fable_complex'
+      : request.tier === 'fast_inference' || request.fast === true ||
+        request.task?.fast === true || request.task?.isFast === true ? 'fast_inference' : null;
+  const jev = override || explicitTier === 'fast_inference'
     ? NO_JEV
     : !policy.jevEnabled
       ? { ...NO_JEV, fallbackReason: 'jev_disabled' }
       : ((dependencies.decisionSocket ? await askWorker(dependencies.decisionSocket, summary) : null) ??
         (await askJev(summary, { ...dependencies, env, fetch })));
-  const tier = override
-    ? null
-    : request.task?.isScriptable === true
-      ? 'script'
-      : request.task?.needs3d === true
-        ? 'fable_complex'
-        : jev.fallbackReason
-          ? local
-          : jev.jevTier;
+  const tier = override ? null : explicitTier ?? (jev.fallbackReason ? local : jev.jevTier);
   Object.assign(base, jev, { tier });
   if (isUnsafeJevResponse(jev.fallbackReason)) return { leases, decision: blocked('jev_rejected', jev.fallbackReason) };
   if (tier === 'script') return { leases, decision: blocked('script', 'prefer_script') };
   const heavy = jev.fallbackReason ? Number(request.task?.fileCount >= 4) : jev.heavyCoding;
-  const preferred = override ? [override] : preferences(tier, heavy);
-  const primary = routeModel(preferred[0], policy);
+  const preferred = override ? [[override]] : preferences(tier, heavy);
+  // An automatic intensive 3D selection may only use the two max-effort models.
+  const choiceFor = (choice) => tier === 'fable_complex' ? choice : routeModel(choice, policy);
+  const groups = preferred.map((group) => group.map(choiceFor));
+  const [primary] = groups[0];
   const strict = tier === 'fable_complex' || canonicalModel(override?.id) === FABLE;
   const redirect = (choice) => policy.modelRedirects[choice.id] ?? policy.modelRedirects[canonicalModel(choice.id)];
   const redirectFields = (choice) => {
@@ -449,8 +452,15 @@ export async function governWorkers(request = {}, dependencies = {}) {
       redirectSourcePaused
     };
   };
-  if (primary.redirected) Object.assign(base, redirectFields(preferred[0]));
-  const defer = (reason) => ({ requiredModel: primary.id, reason, substituteAllowed: false, autoRetry: false });
+  if (override && primary.redirected) Object.assign(base, redirectFields(override));
+  const defer = (reason) => ({
+    requiredModel: primary.id,
+    ...(tier === 'fable_complex' && { requiredModels: groups[0].map(({ id }) => id) }),
+    reason,
+    substituteAllowed: false,
+    autoRetry: false
+  });
+  const hasOpencode = (name) => opencodeOnHost(name, { ...dependencies, config, env, cwd });
   const readRates = async (name) => {
     if (name !== 'local' && dependencies.dryRun) return null;
     try {
@@ -461,14 +471,13 @@ export async function governWorkers(request = {}, dependencies = {}) {
     }
   };
   const select = (name, rates) => {
-    const fields = selectModels(rates ?? {}, preferred, {
-      now: now(),
+    const fields = selectModels(evaluateQuotas(rates ?? {}, now(), {
+      host: name, opencodeAvailable: hasOpencode(name)
+    }), groups, {
       count: Math.min(count, slots(name), browserSlots(name)),
       policy,
       counts,
-      unavailable: unavailableHosts,
-      primaryOnly: name !== 'local' && !(tier === 'gpt_routine' && request.preferRemote),
-      complex: tier === 'fable_complex'
+      unavailable: unavailableHosts
     });
     if (strict && fields.assignments.length < count) {
       const candidate = fields.candidates.find((row) => row.id === primary.id);
@@ -485,9 +494,12 @@ export async function governWorkers(request = {}, dependencies = {}) {
   };
   const allowed = (target, targetRepo, fields) => {
     const { id, agent, model, effort } = fields.assignments[0];
-    const picked = preferred.find((choice) => routeModel(choice, policy)?.id === id);
+    const picked = preferred.flat().find((choice) => {
+      const routed = choiceFor(choice);
+      return routed.id === id && routed.effort === effort;
+    });
     const fallback = fields.candidates.find((candidate) => candidate.id === primary.id);
-    const selectionFallbackReason = id === primary.id
+    const selectionFallbackReason = groups[0].some((choice) => choice.id === id && choice.effort === effort)
       ? null : fallback?.reason?.startsWith('model_') ? fallback.reason : 'quota_fallback';
     return {
       leases,
@@ -499,7 +511,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
           selectionFallbackReason,
           downgradeReason: base.downgradeReason ?? selectionFallbackReason
         } : {}),
-        ...(picked && redirect(picked) ? redirectFields(picked) : {}),
+        ...(picked && choiceFor(picked).redirected ? redirectFields(picked) : {}),
         host: target,
         action: 'worker',
         reason: override ? 'explicit_override' : 'tier_and_quota',
@@ -521,10 +533,14 @@ export async function governWorkers(request = {}, dependencies = {}) {
         return null;
       }
     };
+    const keepLocalFast = tier === 'fast_inference' && !localHealth && !capReason('local') && !hasOpencode(autoHost) &&
+      select('local', null).assignments[0]?.id === DEEPSEEK_FREE;
     let fallback = unavailableHosts.some((name) => [canonicalHost(autoHost), 'paired-environments'].includes(name))
       ? 'remote_unavailable'
-      : (capReason(autoHost) ?? (containsCredential(autoHost) ? 'remote_credentials_detected' : await diskWarning()));
+      : capReason(autoHost) ?? (containsCredential(autoHost) ? 'remote_credentials_detected' : null);
+    if (keepLocalFast) fallback ||= 'remote_opencode_unavailable';
     if (dependencies.dryRun) {
+      fallback ||= await diskWarning();
       if (!fallback && !(await remoteRepo(autoHost))) fallback = 'remote_unavailable';
       if (fallback) base.autoOffloadSkippedReason = fallback;
       else base.autoOffloadCandidateHost = autoHost;
@@ -536,8 +552,9 @@ export async function governWorkers(request = {}, dependencies = {}) {
       if (!fallback) {
         const rates = await readRates(autoHost);
         const unhealthy = await healthOn(autoHost);
+        const warning = await diskWarning();
         const fields = select(autoHost, rates);
-        if (!unhealthy && fields.assignments.length) {
+        if (!unhealthy && !warning && fields.assignments.length) {
           Object.assign(base, {
             autoOffloaded: true,
             activeRemoteCount: countOnHost(autoHost),
@@ -545,7 +562,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
           });
           return allowed(autoHost, targetRepo, fields);
         }
-        fallback = unhealthy ?? (rates ? 'remote_provider_unavailable' : 'remote_quota_unavailable');
+        fallback = unhealthy ?? warning ?? (rates ? 'remote_provider_unavailable' : 'remote_quota_unavailable');
       }
       base.autoOffloadFallback = fallback;
     }
@@ -559,7 +576,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
   const candidate = fields.candidates.find((row) => row.id === primary.id);
   if (fields.deferral && !fields.assignments.length)
     return { leases, decision: blocked('deferred', fields.deferral.reason, fields) };
-  if (!rates)
+  if (!rates && !fields.assignments.length)
     return {
       leases,
       decision: blocked('quota_unavailable', request.on ? 'remote_quota_unavailable' : 'orca_quota_unavailable')
@@ -589,6 +606,7 @@ const summaryOptions = {
   'needs-3d': { type: 'boolean' },
   'needs-browser': { type: 'boolean' },
   'is-coordination': { type: 'boolean' },
+  'is-fast': { type: 'boolean' },
   'is-scriptable': { type: 'boolean' }
 };
 const commonOptions = {
@@ -597,6 +615,8 @@ const commonOptions = {
   'no-auto-offload': { type: 'boolean' },
   priority: { type: 'string' },
   express: { type: 'boolean' },
+  fast: { type: 'boolean' },
+  tier: { type: 'string' },
   help: { type: 'boolean' },
   json: { type: 'boolean' },
   xhigh: { type: 'boolean' },
@@ -636,11 +656,13 @@ export function parseGovernorArgs(argv, extraOptions = {}, { selectOnly = false 
     throw new Error('--priority expects express, normal or background');
   if (values.express && values.priority !== undefined && values.priority !== 'express')
     throw new Error('--express conflicts with --priority');
+  if (values.tier !== undefined && values.tier !== 'fast_inference') throw new Error('--tier expects fast_inference');
   const worktree =
     values.worktree ?? (values['new-worktree'] ? (values['no-parent'] ? 'new-top-level' : 'new-child') : undefined);
   const request = {
     count,
     xhigh: values.xhigh,
+    tier: values.tier,
     preferRemote: values['prefer-remote'],
     priority: values.express ? 'express' : (values.priority ?? 'normal'),
     noAutoOffload: values['no-auto-offload'],
@@ -668,6 +690,7 @@ export function parseGovernorArgs(argv, extraOptions = {}, { selectOnly = false 
       needs3d: values['needs-3d'],
       needsBrowser: values['needs-browser'],
       isCoordination: values['is-coordination'],
+      isFast: values.fast || values['is-fast'],
       isScriptable: values['is-scriptable']
     }
   };

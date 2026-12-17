@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { statSync, readFileSync } from 'node:fs';
 import { defaultConfig, normalizeConfig, readConfig, saveConfig, writeAtomicState } from '../src/core/config.mjs';
-import { FABLE, OPUS, SOL, LUNA, MODEL_POLICY } from '../src/core/catalog.mjs';
+import { ASTRA, DEEPSEEK_FREE, FABLE, NEON, OPUS, SONNET, SOL, LUNA, MODEL_POLICY } from '../src/core/catalog.mjs';
 import { governWorkers, resolveOverride, evaluateQuotas, activeHostCount, modelCounts } from '../src/core/governor.mjs';
 import { evaluateLaunchHook } from '../src/core/launch-hook.mjs';
 import { fixture, session, peer, rates } from './fixtures.mjs';
@@ -68,6 +68,16 @@ test('all catalog entries validate exactly their own efforts', () => {
   assert.equal(resolveOverride('untrusted/model'), null);
 });
 
+test('old allowlists still load and OpenCode overrides preserve the provider prefix', () => {
+  const config = normalizeConfig({ policy: { allowlistedOverrides: { [NEON]: ['low', 'medium', 'high'] } } });
+  assert.equal(resolveOverride(NEON + ':high', config.policy.allowlistedOverrides).effort, 'high');
+  const allowlist = defaultConfig().policy.allowlistedOverrides;
+  const selected = { id: DEEPSEEK_FREE, agent: 'opencode', model: DEEPSEEK_FREE, effort: null };
+  assert.deepEqual(resolveOverride(DEEPSEEK_FREE, allowlist), selected);
+  assert.deepEqual(resolveOverride(selected, allowlist), selected);
+  assert.equal(resolveOverride(DEEPSEEK_FREE + ':high', allowlist), null);
+});
+
 test('disabled Jev and a narrowed override allowlist apply to core selections', async (t) => {
   const { deps, config, env } = fixture(t);
   config.policy.jevEnabled = false;
@@ -80,13 +90,12 @@ test('disabled Jev and a narrowed override allowlist apply to core selections', 
   assert.equal((await decide({ override: SOL + ':medium' })).selected.id, SOL);
 });
 
-test('default complex lanes use one Fable slot, defer overflow and never substitute', async (t) => {
+test('default complex lanes use one Fable slot and Astra for the other lanes', async (t) => {
   const { deps } = fixture(t);
   const { decision } = await governWorkers({ task: { needs3d: true }, count: 3 }, deps);
-  assert.equal(decision.selected.id, FABLE);
-  assert.equal(decision.deferredCount, 2);
-  assert.equal(decision.deferral.substituteAllowed, false);
-  assert.equal(decision.deferral.autoRetry, false);
+  assert.deepEqual(decision.assignments.map(({ id, effort }) => [id, effort]),
+    [[ASTRA, 'max'], [ASTRA, 'max'], [FABLE, 'max']]);
+  assert.equal(decision.deferral, undefined);
 });
 
 for (const [name, policy] of Object.entries({
@@ -98,20 +107,26 @@ for (const [name, policy] of Object.entries({
   test('strict complex deferral for ' + name, async (t) => {
     const { deps } = fixture(t);
     deps.config = { policy };
-    const { decision } = await governWorkers({ task: { needs3d: true } }, deps);
+    const request = { task: { needs3d: true } };
+    assert.equal((await governWorkers(request, deps)).decision.selected.id, ASTRA);
+    deps.readQuotas = () => ({ claude: rates().claude });
+    const { decision } = await governWorkers(request, deps);
     assert.equal(decision.action, 'deferred');
     assert.equal(decision.selected, null);
-    assert.equal(decision.deferral.requiredModel, policy.modelRedirects ? OPUS : FABLE);
+    assert.deepEqual(decision.deferral.requiredModels, [FABLE, ASTRA]);
+    assert.equal(decision.deferral.substituteAllowed, false);
+    assert.equal(decision.deferral.autoRetry, false);
   });
 
 test('complex deferral needs an authoritative cross-host cap count', async (t) => {
   const { deps } = fixture(t);
   deps.readWorkers = () => ({ workers: [], unavailableHosts: [peer] });
+  assert.equal((await governWorkers({ task: { needs3d: true } }, deps)).decision.selected.id, ASTRA);
   assert.equal(
-    (await governWorkers({ task: { needs3d: true } }, deps)).decision.reason,
+    (await governWorkers({ override: FABLE + ':max' }, deps)).decision.reason,
     'cross_host_state_unavailable'
   );
-  assert.equal((await governWorkers({}, deps)).decision.selected.id, LUNA);
+  assert.equal((await governWorkers({}, deps)).decision.selected.id, SONNET);
 });
 
 test('metered accounts, malformed buckets, missing weekly data and stale sources cannot launch', () => {
@@ -237,16 +252,16 @@ test('paired recommendations report any complex requests that must wait', async 
     deps
   );
   assert.equal(decision.host, peer);
-  assert.equal(decision.selected.id, FABLE);
+  assert.equal(decision.selected.id, ASTRA);
   assert.equal(decision.deferredCount, 2);
   assert.equal(decision.deferral.substituteAllowed, false);
   assert.equal(decision.deferral.autoRetry, false);
 });
 
-test('pinning a host does not opt routine requests into its Claude quota', async (t) => {
+test('a pinned host applies the routine model groups to its own quota', async (t) => {
   const { deps } = fixture(t);
   deps.readQuotas = () => ({ claude: rates().claude });
   const request = { selectOnly: true, on: peer, task: { summary: 'Add tests' } };
-  assert.equal((await governWorkers(request, deps)).decision.action, 'quota_blocked');
-  assert.equal((await governWorkers({ ...request, preferRemote: true }, deps)).decision.selected.id, OPUS);
+  assert.equal((await governWorkers(request, deps)).decision.selected.id, SONNET);
+  assert.equal((await governWorkers({ ...request, preferRemote: true }, deps)).decision.selected.id, SONNET);
 });

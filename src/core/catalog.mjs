@@ -1,15 +1,21 @@
 // Subscription models from Orca's agent models catalog. Keep efforts provider-specific.
 export const FABLE = 'claude/claude-fable-5-2';
+export const ASTRA = 'codex/gpt-6.3-astra';
 export const OPUS = 'claude/claude-opus-5-5';
+export const SONNET = 'claude/claude-sonnet-5-5';
 export const LUNA = 'codex/gpt-6-luna';
 export const SOL = 'codex/gpt-6.2-sol';
 export const NEON = 'antigravity/gemini-4-neon';
+export const HYDROGEN = 'antigravity/gemini-4-hydrogen';
 export const CURSOR = 'cursor/default';
+export const DEEPSEEK_FREE = 'opencode/deepseek-v4.1-flash-free';
 
 const models = {};
 function add(agent, pool, efforts, defaultEffort, names) {
   for (const model of names.split(' ')) {
     models[agent + '/' + model] = Object.freeze({
+      agent,
+      model,
       pool,
       efforts: Object.freeze(efforts ? efforts.split(' ') : [null]),
       defaultEffort
@@ -33,7 +39,7 @@ add('codex', 'codex', 'low medium high xhigh max ultra', 'high', 'gpt-6.2-sol');
 add('codex', 'codex', 'low medium high xhigh max ultra', 'low', 'gpt-6.2-astra gpt-6.1-terra gpt-6.1-sol');
 add('codex', 'codex', 'low medium high xhigh max ultra', 'medium', 'gpt-6-astra gpt-6-sol');
 add('codex', 'codex', 'low medium high xhigh max', 'medium', 'gpt-6-luna gpt-5.6-luna');
-add('antigravity', 'gemini', 'low medium high', 'high', 'gemini-4-neon gemini-4-hydrogen');
+add('antigravity', 'gemini', 'low medium high xhigh', 'high', 'gemini-4-neon gemini-4-hydrogen');
 add('antigravity', 'gemini', 'low medium high', 'high', 'gemini-4-carbon');
 add(
   'antigravity',
@@ -80,6 +86,13 @@ add('cursor', 'cursor', 'high max', 'high', 'glm-5.2');
 add('cursor', 'cursor', 'low high max', 'high', 'glm-5p3 glm-5p3-flash');
 add('cursor', 'cursor', 'none low medium high max', 'high', 'deepseek-v41-flash-1017');
 add('cursor', 'cursor', 'minimal low medium high xhigh max', 'max', 'muse-ember-1.1');
+models[DEEPSEEK_FREE] = Object.freeze({
+  agent: 'opencode',
+  model: DEEPSEEK_FREE,
+  pool: 'opencode_free',
+  efforts: Object.freeze([null]),
+  defaultEffort: null
+});
 
 export const MODEL_POLICY = Object.freeze(models);
 
@@ -90,7 +103,7 @@ export function canonicalModel(id) {
 }
 
 export function tuple(id, effort = MODEL_POLICY[id].defaultEffort) {
-  const [agent, model] = id.split('/');
+  const { agent, model } = MODEL_POLICY[id];
   return { id, agent, model, effort };
 }
 
@@ -98,7 +111,9 @@ export function resolveOverride(override, allowlist = MODEL_POLICY) {
   const text = typeof override === 'string';
   const match = text && /^([^/:]+\/[^/:]+)(?::([^/:]+))?$/.exec(override);
   if (text && !match) return null;
-  const id = text ? match[1] : override?.agent + '/' + override?.model;
+  const id = text ? match[1]
+    : override?.agent === 'opencode' && override.model === DEEPSEEK_FREE ? DEEPSEEK_FREE
+      : override?.agent + '/' + override?.model;
   const effort = text ? match[2] : override?.effort;
   if (!Object.hasOwn(MODEL_POLICY, id) || !Object.hasOwn(allowlist, id)) return null;
   const value = tuple(id, effort);

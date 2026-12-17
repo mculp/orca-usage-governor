@@ -22,6 +22,7 @@ export type Policy = HealthLimits & {
 export type Host = Partial<HealthLimits> & {
   maxConcurrent: number;
   autoOffload?: boolean;
+  opencodeAvailable?: boolean;
   expressReserveSlots?: number;
   repos?: Record<string, string>;
   retiredRepoIds?: string[];
@@ -31,6 +32,7 @@ export type Quota = {
   shortLeftPct: number | null;
   weeklyLeftPct: number | null;
   monthlyLeftPct: number | null;
+  runwayPctPerDay: number;
   eligible: boolean;
   reason: string;
 };

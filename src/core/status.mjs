@@ -8,6 +8,7 @@ import {
   createOrcaReaders,
   modelCounts,
   normalizeInventory,
+  opencodeOnHost,
   pruneLeases,
   readGovernorState
 } from './fleet.mjs';
@@ -139,7 +140,10 @@ async function fleetSnapshot(dependencies, includeQuotas) {
       healthWarning: healthWarning(health, limits),
       available,
       autoOffload: host?.autoOffload ?? false,
-      ...(includeQuotas ? { quotas: evaluateQuotas(rates ?? {}, now()) } : {})
+      ...(includeQuotas ? { quotas: evaluateQuotas(rates ?? {}, now(), {
+        host: name,
+        opencodeAvailable: available && opencodeOnHost(name, { ...dependencies, config, env })
+      }) } : {})
     };
   }
   return { config, hosts, workers, chats, leases, canonicalHost, rows: recent(logFile), refreshedAt: now() };

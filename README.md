@@ -32,6 +32,7 @@ From a checkout, run `bin/orca-governor.mjs --help`. The examples below preview 
 
 ```sh
 bin/orca-governor.mjs status --dry-run
+bin/orca-governor.mjs select --fast --summary 'Summarize the test results'
 bin/orca-governor.mjs select --summary 'Update the parser and its tests' --count 2
 bin/orca-governor.mjs worker --worktree new-child --name parser-tests \
   --summary 'Add parser regression tests' --spec-file ./spec.txt
@@ -42,7 +43,18 @@ bin/orca-governor.mjs agent --new-worktree --name review --no-parent \
 
 Run from an Orca worktree or pass `--repo`. Use `--origin` for attribution and `--override codex/gpt-6.3-astra:max` to request a validated model and effort. The `config` command prints the effective policy and supported overrides. Explicit requests still obey quotas, pauses, redirects and caps.
 
-The governor checks five-hour, weekly, separate Fable, Antigravity Gemini and third-party, and Cursor monthly limits. It stops admitting work at 90% five-hour usage and 95% long-window usage, tightened to 90% weekly for Codex with paid overage enabled. It rejects identified metered providers. Complex work such as `--needs-3d` waits for its required model if quota runs out. There is no automatic retry or downgrade to a routine model. The default Fable cap is one concurrent session.
+| Tier | Work | Primary | Fallback order |
+| --- | --- | --- | --- |
+| `script` | Deterministic CLI, lint, tests or status checks | Run the command directly | — |
+| `fast_inference` | Quick summaries, blurbs, log triage, lookup and extraction | OpenCode DeepSeek V4.1 Flash Free | Sonnet medium, Hydrogen high, Luna medium |
+| `gpt_routine` | Light implementation and maintenance | Sonnet medium or Hydrogen high | Code-writing group, Luna medium, Cursor default |
+| `gpt_routine` | Code writing at a heavy-coding score of 0.6 or above | Opus medium, Sol xhigh or Neon high | Sonnet high, Hydrogen high, Luna high, Cursor default |
+| `neon_coord` | Orchestration, writing, cross-lane coordination or architecture review | Neon xhigh | Neon high, then Opus medium or Sol xhigh, then Cursor default |
+| `fable_complex` | Intensive 3D art such as Blender sculpting, hero viewmodels, character rigs, custom shaders or look development | Fable max or Astra max | Defer when both are unable to run |
+
+Use `--fast` or `--tier fast_inference` on `select`, `worker`, `agent` or `retry`. MCP `governor_select` and `governor_launch` accept `fast: true`, `isFast: true`, or `tier: "fast_inference"`. OpenCode DeepSeek Free uses a zero-cost, zero-retention pool. The governor checks for the OpenCode binary on local PATH. Set `hosts.<name>.opencodeAvailable` to `true` on a paired host after confirming the CLI and model are installed there.
+
+Models in a balanced group rank by the percentage of quota remaining per day until reset, adjusted for lanes already assigned. The governor favors a peer with at least 30% quota remaining when Codex paid overage is enabled and Codex has less than 20% weekly quota left. Admission stops at 90% five-hour usage and 95% long-window usage, tightened to 90% weekly for Codex with paid overage enabled. The default Fable cap is one concurrent session. An occupied Fable slot leaves Astra available for intensive 3D work. Ordinary 3D buildings and props follow routine routing.
 
 ## Configure policy and paired hosts
 
@@ -89,7 +101,7 @@ Edit **Policy** or `~/.config/orca-governor/config.json`. The worker synchronize
 
 Pair the host in Orca first. It needs a ready Git setup, Node.js, Orca CLI and a usable subscription. Add one local-to-remote ID pair per repo under `hosts.<name>.repos`. A repo selected by its local ID, registered name or registered path uses that mapping for automatic offload and explicit `--on` placement. Without a mapping, the governor looks for a unique matching project name or display name and excludes retired IDs. Live checks can open a temporary quota probe terminal on the paired host and close it after use.
 
-For new worktrees, `--needs-browser`, `--prefer-remote` or reaching the local threshold can trigger offload. Routine GPT work needs a matching Codex subscription on the remote host unless you explicitly prefer remote execution. Offline, full or incompatible hosts fall back to local evaluation. Use `--no-auto-offload` to opt out or `--on paired-host` to require a specific configured host. A pinned host may show unavailable quota during a dry run.
+For new worktrees, `--needs-browser`, `--prefer-remote` or reaching the local threshold can trigger offload. Offline, full or incompatible hosts fall back to local evaluation. Fast inference stays local when the local OpenCode pool can run it and the paired host lacks OpenCode. Use `--no-auto-offload` to opt out or `--on paired-host` to require a specific configured host. A pinned host may show unavailable quota during a dry run.
 
 ## Express lane and slot accounting
 

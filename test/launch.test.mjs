@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { DEEPSEEK_FREE } from '../src/core/catalog.mjs';
 import { createOrcaReaders, handleHashes, hasCredential, readGovernorState } from '../src/core/governor.mjs';
 import { governedChildEnv, runLauncher, runAgentLauncher } from '../src/core/launcher.mjs';
 import { fixture, peer, rates, session, success } from './fixtures.mjs';
@@ -11,6 +12,58 @@ const browser = [...worker, '--launch', '--needs-browser'];
 const agent = ['--new-worktree', '--no-parent', '--name', 'demo', '--prompt', 'private instructions'];
 const retry = ['--task', 'task_demo', '--retry-of', 'ctx_previous'];
 const value = (argv, key) => argv[argv.indexOf(key) + 1];
+
+for (const mode of ['current', 'new-child', 'new-top-level']) {
+  test('OpenCode worker launch uses the exact model and creates a worktree only for ' + mode, async (t) => {
+    const { deps, launches } = fixture(t);
+    deps.opencodeAvailable = true;
+    const id = 'demo::/path/to/opencode-tree';
+    const exec = deps.exec;
+    deps.exec = (command, args, options) => {
+      if (args[0] !== 'worktree') return exec(command, args, options);
+      launches.push({ args, options });
+      return success({ worktree: { id } });
+    };
+    const args = ['--worktree', mode, '--spec', 'private instructions', '--fast'];
+    const create = mode !== 'current';
+    if (create) args.push('--name', 'demo', '--repo', 'id:demo', '--base-branch', 'main', '--setup', 'skip');
+    const expectedCreate = [
+      'worktree', 'create', '--environment', 'local', '--name', 'demo', '--repo', 'id:demo',
+      '--base-branch', 'main', '--setup', 'skip', ...(mode === 'new-top-level' ? ['--no-parent'] : []), '--json'
+    ];
+    const preview = (await runLauncher(args, deps)).result;
+    assert.equal(preview.launchAllowed, true);
+    assert.deepEqual(launches, []);
+    if (create) {
+      assert.deepEqual(preview.commandPlan.map((step) => step.argv), [expectedCreate, preview.argv]);
+      assert.equal(value(preview.argv, '--worktree'), '<created-worktree-id>');
+      assert(!JSON.stringify(preview.commandPlan).includes('private instructions'));
+    } else assert.equal(preview.commandPlan, undefined);
+    const { result } = await runLauncher([...args, '--launch'], deps);
+    assert.equal(result.action, 'launched');
+    assert.equal(launches.length, create ? 2 : 1);
+    if (create) assert.deepEqual(launches[0].args, expectedCreate);
+    assert.deepEqual(launches.at(-1).args, [
+      'orchestration', 'worker-start', '--environment', 'local',
+      '--spec', 'private instructions', '--worktree', create ? id : 'current',
+      '--agent', 'opencode', '--model', DEEPSEEK_FREE, '--json'
+    ]);
+  });
+}
+
+test('a failed OpenCode worktree create does not start a worker or retain a launch lease', async (t) => {
+  const { deps, launches, stateFile } = fixture(t);
+  deps.opencodeAvailable = true;
+  deps.exec = (_, args) => {
+    launches.push(args);
+    return success({ worktree: {} });
+  };
+  const { result } = await runLauncher([...worker, '--fast', '--launch'], deps);
+  assert.deepEqual([result.reason, result.launchExecuted], ['orca_worktree_create_failed', false]);
+  assert.deepEqual(launches.map((args) => args.slice(0, 2)), [['worktree', 'create']]);
+  assert.deepEqual(readGovernorState(stateFile), []);
+});
+
 const ipcTokens = {
   ORCA_AGENT_SESSION_SPAWN_TOKEN: 'fixture-spawn-value',
   ORCA_BOT_TOOLS_TOKEN: 'fixture-tools-value'
@@ -258,9 +311,6 @@ for (const [name, prepare] of Object.entries({
   unreachable: (deps) => {
     deps.readQuotas = (host) => (host === peer ? null : rates());
   },
-  differentProvider: (deps) => {
-    deps.readQuotas = (host) => (host === peer ? { claude: rates().claude } : rates());
-  },
   metered: (deps) => {
     deps.readQuotas = (host) => (host === peer ? { codex: { ...rates().codex, metered: true } } : rates());
   },
@@ -278,10 +328,10 @@ for (const [name, prepare] of Object.entries({
     assert(!launches[0].args.includes('--on'));
   });
 
-test('prefer-remote permits Claude for routine work only with usable subscription quota', async (t) => {
+test('auto-offload permits Claude for routine work only with usable subscription quota', async (t) => {
   const { deps } = fixture(t);
   deps.readQuotas = (host) => (host === peer ? { claude: rates().claude } : rates());
-  const { result } = await runLauncher([...worker, '--launch', '--prefer-remote'], deps);
+  const { result } = await runLauncher(browser, deps);
   assert.equal(result.host, peer);
   assert.equal(result.selected.agent, 'claude');
 });

@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname, resolve } from 'node:path';
+import { accessSync, closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, delimiter, dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { record, safeHost, writeAtomicState } from './config.mjs';
 import { FABLE, canonicalModel, MODEL_POLICY } from './catalog.mjs';
@@ -15,6 +15,29 @@ const SETTLED_STATES = new Set(['done', 'completed', 'succeeded', 'stopped', 'fa
 const SETTLED_WORKTREE_STATES = new Set(['idle', 'inactive', 'exited', ...SETTLED_STATES]);
 const HASH = /^[a-f0-9]{64}$/;
 const ORCA_APP_CLI = '/Applications/Orca.app/Contents/Resources/bin/orca';
+const opencodeByPath = new Map();
+
+export function opencodeOnHost(host, { config, env = process.env, opencodeAvailable, cwd = process.cwd() }) {
+  if (typeof opencodeAvailable === 'function') return opencodeAvailable(host) === true;
+  if (host === 'local' && typeof opencodeAvailable === 'boolean') return opencodeAvailable;
+  const configured = config.hosts[host]?.opencodeAvailable;
+  if (configured !== undefined) return configured;
+  if (host !== 'local' || !env.PATH) return false;
+  const dirs = env.PATH.split(delimiter).map((dir) => resolve(cwd, dir));
+  const key = dirs.join(delimiter);
+  if (!opencodeByPath.has(key)) {
+    opencodeByPath.set(key, dirs.some((dir) => {
+      const binary = resolve(dir, 'opencode');
+      try {
+        accessSync(binary, constants.X_OK);
+        return statSync(binary).isFile();
+      } catch {
+        return false;
+      }
+    }));
+  }
+  return opencodeByPath.get(key);
+}
 
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;

@@ -152,6 +152,18 @@ function agentReceipt(raw) {
   return null;
 }
 
+function worktreeReceipt(raw) {
+  try {
+    const reply = JSON.parse(raw);
+    const worktree = reply?.result?.worktree;
+    if (reply?.ok === true && typeof worktree?.id === 'string' && worktree.id.trim())
+      return { worktree, confirmed: true };
+  } catch {
+    /* A failed create cannot be used as a worker target. */
+  }
+  return null;
+}
+
 export function callerProvenance(values, env) {
   const { origin, from } = values;
   if (origin !== undefined && !ORIGINS.includes(origin)) throw new Error('Invalid --origin');
@@ -475,10 +487,25 @@ async function runGovernedLaunch(request, values, dependencies) {
     launchExecuted: false,
     dispatchId: null
   };
-  const argvFor = (selected, repo, host = values.on) =>
-    isAgent
-      ? agentArgv(values, selected, repo, prompt, host)
-      : workerArgv(values, selected, repo, host, Boolean(host) && remoteInput !== undefined);
+  const planFor = (selected, repo, host = values.on) => {
+    if (isAgent) return { start: () => agentArgv(values, selected, repo, prompt, host) };
+    const start = (workerValues, workerRepo) =>
+      workerArgv(workerValues, selected, workerRepo, host, Boolean(host) && remoteInput !== undefined);
+    if (selected.agent !== 'opencode' || !['new-child', 'new-top-level'].includes(values.worktree))
+      return { start: () => start(values, repo) };
+    const {
+      worktree, name, repo: requestedRepo, 'base-branch': baseBranch, setup, comment,
+      'display-name': displayName, ...workerValues
+    } = values;
+    const create = ['worktree', 'create', '--environment', host ?? 'local'];
+    const flags = { name: name ?? displayName ?? 'governor-' + initial.decisionId.slice(-8), repo: repo ?? requestedRepo,
+      'base-branch': baseBranch, setup, comment };
+    for (const [key, value] of Object.entries(flags)) {
+      if (value !== undefined) create.push(...flagPair(key, value));
+    }
+    if (worktree === 'new-top-level') create.push('--no-parent');
+    return { create: [...create, '--json'], start: (id) => start({ ...workerValues, worktree: id }) };
+  };
   let result;
   let receiptIdentity;
   let receiptTarget;
@@ -488,7 +515,8 @@ async function runGovernedLaunch(request, values, dependencies) {
     result = { ...decision, ...initial };
     if (mode === 'dry-run') {
       const effectiveRepo = repo ?? values.repo;
-      const args = decision.launchAllowed ? argvFor(decision.selected, effectiveRepo) : [];
+      const plan = decision.launchAllowed ? planFor(decision.selected, effectiveRepo) : null;
+      const args = plan?.start('<created-worktree-id>') ?? [];
       const redact = (value) =>
         containsCredential(value)
           ? '[redacted]'
@@ -511,6 +539,12 @@ async function runGovernedLaunch(request, values, dependencies) {
         (args.length > 0 && isAgent && hasPrompt) ||
         args.some((arg, index) => arg !== result.argv[index]) ||
         (args.length > 0 && result.command !== (env.ORCA_CLI_COMMAND || 'orca'));
+      if (plan?.create) {
+        const create = plan.create.map((arg, index) => plan.create[index - 1] === '--comment'
+          ? '[redacted]' : arg.startsWith('--comment=') ? '--comment=[redacted]' : redact(arg));
+        result.argvRedacted ||= create.some((arg, index) => arg !== plan.create[index]);
+        result.commandPlan = [create, result.argv].map((argv) => ({ command: result.command, argv }));
+      }
     }
   } else {
     try {
@@ -537,16 +571,20 @@ async function runGovernedLaunch(request, values, dependencies) {
           // Reserve before calling Orca, so even interruption cannot open a same-tick race.
           writeGovernorState(stateFile, [...leases, lease]);
           const target = decision.autoOffloaded ? decision.host : values.on;
-          const args = argvFor(decision.selected, repo, target);
+          const plan = planFor(decision.selected, repo, target);
+          const creation = plan.create && tryStart(plan.create, { ...context, stdin: 'ignore' }, Boolean(target), worktreeReceipt);
           const input = target ? remoteInput : bufferedStdin;
           const stdin = input !== undefined ? 'pipe' : values['spec-file'] === '-' ? 'inherit' : 'ignore';
-          const start = tryStart(args, { ...context, stdin, input }, Boolean(target), readReceipt);
+          const createFailed = creation && !creation.confirmed;
+          const start = createFailed ? creation : tryStart(
+            plan.start(creation?.receipt.worktree.id), { ...context, stdin, input }, Boolean(target), readReceipt
+          );
           const { receipt, confirmed } = start;
-          if (start.rejected && !receipt) {
+          if (createFailed || (start.rejected && !receipt)) {
             result = {
               ...resolved,
               action: 'launch_rejected',
-              reason: 'orca_launch_rejected',
+              reason: createFailed ? 'orca_worktree_create_failed' : 'orca_launch_rejected',
               launchAllowed: false,
               launchExecuted: false,
               orcaErrorCode: start.orcaErrorCode,
@@ -559,6 +597,10 @@ async function runGovernedLaunch(request, values, dependencies) {
               result.stateWriteFailed = true;
             }
             return;
+          }
+          if (receipt && creation) {
+            receipt.worktree ??= creation.receipt.worktree;
+            receipt.worktreeId ??= creation.receipt.worktree.id;
           }
           const dispatchId = containsCredential(receipt?.dispatchId) ? null : (receipt?.dispatchId ?? null);
           let stateWriteFailed = false;

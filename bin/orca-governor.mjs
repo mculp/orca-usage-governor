@@ -37,6 +37,7 @@ Use job --precheck in place of a scheduled launch. See job --help for exits.
 
 Routing: --summary TEXT [--file-count N] [--needs-browser] [--needs-3d]
   [--is-coordination] [--is-scriptable] [--override AGENT/MODEL[:EFFORT]]
+  [--fast | --tier fast_inference]  Use the lightweight inference tier.
   [--override-reason TEXT]  Record a short reason for an explicit override.
   [--repo SELECTOR] [--on HOST] [--prefer-remote] [--no-auto-offload]
   [--priority express|normal|background] [--express]  Express may use the slot held back

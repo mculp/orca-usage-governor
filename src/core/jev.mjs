@@ -4,11 +4,13 @@ export const JEV_MODELS = Object.freeze(['typesafe/jev-1.14']);
 const TIER_CRITERIA = Object.freeze({
   script:
     'Deterministic script, shell or CLI check, data query, lint/test command, or status check needing no LLM worker.',
+  fast_inference:
+    'Ultra-fast lightweight inference: quick summaries, short blurbs, simple log/status triage, fast lookup or boilerplate extraction needing minimal reasoning.',
   gpt_routine:
     'Routine implementation, unit tests, small bug fixes, refactors, config, docs, or single-lane feature work.',
-  neon_coord: 'Cross-lane coordination, multi-worker planning, triage, architecture review, or orchestration.',
+  neon_coord: 'Cross-lane coordination, multi-worker planning, writing, architecture review, or orchestration.',
   fable_complex:
-    'Complex 3D art or models, custom shaders, look development, or high-complexity multi-system architecture.'
+    'Super-duper intensive 3D art only: bespoke Blender sculpting, custom hero viewmodels/weapons/character rigs, complex custom GLSL shaders, or look-development art direction. Ordinary 3D buildings, props, terrain tweaks, placement fixes, and normal code or architecture belong in `gpt_routine` or `neon_coord`, NOT `fable_complex`.'
 });
 
 const COMPLETION_FIELDS = new Set([
@@ -183,23 +185,31 @@ export async function askJev(
 }
 
 export function localTier(summary) {
+  if (/\bisScriptable=true\b/.test(summary)) return 'script';
+  if (/\bneeds3d=true\b/.test(summary)) return 'fable_complex';
+  if (/\bisFast=true\b|^\s*(?:--fast\b|fast_inference\b|fast\s*$)/i.test(summary)) return 'fast_inference';
   const isCommand =
     /^(?:node --test\b|npm (?:test\b|run lint\b)|git status\b|orca (?:account list|orchestration worker-list)\b|run\b.*\b(?:tests?|lint|status|command|query)\b|(?:check|show|list|report|query)\b.*\b(?:quotas?|status|usage|workers?)\b)/i.test(
       summary
     );
-  const needsEdits = /\b(?:and|then|to)\s+(?:fix|add|write|implement|update|patch|investigate|debug)\b/i.test(summary);
-  if (/\bisScriptable=true\b/.test(summary) || (isCommand && !needsEdits && !/\bisScriptable=false\b/.test(summary)))
+  const needsEdits = /\b(?:and|then|to)\s+(?:fix|add|write|edit|build|implement|update|patch|investigate|debug|refactor|deploy)\b/i.test(summary);
+  if (isCommand && !needsEdits && !/\bisScriptable=false\b/.test(summary))
     return 'script';
   if (
-    /\bneeds3d=true\b|\b(?:custom shaders?|3d (?:art|models?|sculpt|scenes?)|look[ -]dev|multi[ -]system architecture)\b/i.test(
+    /\b(?:blender|custom (?:glsl )?shaders?|hero 3d|3d sculpt\w*|viewmodels?|character rigs?|look[ -]dev(?:elopment)?|intensive 3d|super[- ]duper 3d)\b/i.test(
       summary
     )
   )
     return 'fable_complex';
   if (
-    /\bisCoordination=true\b|\b(?:cross[ -]lane|multi[ -]worker|coordinat\w*|triage|architecture review|orchestration)\b/i.test(
+    !needsEdits && !/\b(?:edit|build|fix|add|implement|update|patch|debug|refactor|deploy)\b|\bwrite\s+(?:code|tests?)\b/i.test(summary) &&
+    /\b(?:(?:quick|short|fast|brief|simple)[ -]+(?:[\w-]+[ -]+){0,2}(?:summar(?:y|ies|ize)|blurbs?|triage|lookup|extraction)|quickly summariz\w*|summariz\w* (?:the )?(?:logs?|status)|(?:commit|status)[ -]+blurb|(?:triage (?:the )?(?:logs?|status)|(?:log|status)[ -]+triage)|boilerplate extraction)\b/i.test(summary)
+  )
+    return 'fast_inference';
+  if (
+    /\bisCoordination=true\b|\b(?:cross[ -]lane|multi[ -]worker|coordinat\w*|architecture|orchestration)\b/i.test(
       summary
-    )
+    ) || (!needsEdits && /\btriage\b/i.test(summary))
   )
     return 'neon_coord';
   return 'gpt_routine';

@@ -8,7 +8,7 @@ import { rpc, callTool } from '../src/mcp/server.mjs';
 import { askWorker, installBridge } from '../src/core/bridge.mjs';
 import { fixture, legacyConfig, peer, rates, success } from './fixtures.mjs';
 import { defaultConfig, readConfig, saveConfig, writeAtomicState } from '../src/core/config.mjs';
-import { NEON, SOL } from '../src/core/catalog.mjs';
+import { SOL } from '../src/core/catalog.mjs';
 import { capacity, status } from '../src/core/status.mjs';
 import { hostRef } from '../src/core/privacy.mjs';
 import { runLauncher } from '../src/core/launcher.mjs';
@@ -92,8 +92,6 @@ test('readConfig and the CLI migrate a saved v0.1.0 allowlist', (t) => {
       ...legacyConfig.policy,
       allowlistedOverrides: {
         ...defaults.policy.allowlistedOverrides,
-        [NEON]: ['low', 'medium', 'high'],
-        'antigravity/gemini-4-hydrogen': ['low', 'medium', 'high'],
         [SOL]: ['medium']
       }
     }
@@ -171,7 +169,7 @@ test('MCP select checks the target account and never launches', async (t) => {
   };
   const decision = await callTool('governor_select', { summary: 'Routine edits', on: peer }, deps);
   assert.equal(decision.host, peer);
-  assert.equal(decision.selected.agent, 'codex');
+  assert.equal(decision.selected.id, 'claude/claude-sonnet-5-5');
   assert.deepEqual(seen, [peer]);
   assert(!launches.length);
 });

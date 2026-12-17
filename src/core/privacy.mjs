@@ -97,7 +97,7 @@ export function sanitizeTaskSummary(input, maxChars = 480) {
   if (kind) values.push(`kind=${kind}`);
   if (Number.isSafeInteger(input.fileCount) && input.fileCount >= 0) values.push(`files=${input.fileCount}`);
   if (areas.length) values.push(`areas=${areas.join(', ')}`);
-  for (const field of ['needs3d', 'needsBrowser', 'isCoordination', 'isScriptable']) {
+  for (const field of ['needs3d', 'needsBrowser', 'isCoordination', 'isScriptable', 'isFast']) {
     if (typeof input[field] === 'boolean') values.push(`${field}=${input[field]}`);
   }
   return values
