@@ -181,6 +181,9 @@ export function createFeedHub(store, {
     cached = retained;
 
     const meta = { revision, stats: snapshot.stats };
+    const hostUpdate = snapshot.publicView?.enabled
+      ? { hosts: snapshot.hosts, stats: snapshot.stats, swarmActivity: snapshot.swarmActivity, lastPublishedAt }
+      : { ...meta, hosts: snapshot.hosts, lastPublishedAt };
     const batches = snapshot.publicView?.enabled && resetDetails ? [{ type: 'snapshot' }] : batch.events;
     for (const event of batches) {
       if (!eventTypes.has(event?.type)) continue;
@@ -188,7 +191,7 @@ export function createFeedHub(store, {
       let data;
       switch (event.type) {
         case 'snapshot': data = view(); break;
-        case 'hosts_updated': data = { ...meta, hosts: snapshot.hosts }; break;
+        case 'hosts_updated': data = hostUpdate; break;
         case 'project_updated': {
           const project = projects.get(current?.project?.key);
           if (project) data = { ...meta, project };
@@ -205,7 +208,7 @@ export function createFeedHub(store, {
       }
     }
     if (wasStale && !batches.some((event) => event?.type === 'snapshot' || event?.type === 'hosts_updated')) {
-      const chunk = frame('hosts_updated', { ...meta, hosts: snapshot.hosts });
+      const chunk = frame('hosts_updated', hostUpdate);
       for (const send of clients) send(chunk);
     }
     return json({ ok: true });
@@ -218,7 +221,10 @@ export function createFeedHub(store, {
       switch (route?.name) {
         case 'publish': return publish(request);
         case 'snapshot': return json(view());
-        case 'refresh': return json({ generatedAt: snapshot.generatedAt, lastPublishedAt: cached?.lastPublishedAt ?? null });
+        case 'refresh': return json({
+          generatedAt: snapshot.generatedAt, lastPublishedAt: cached?.lastPublishedAt ?? null,
+          swarmActivity: snapshot.swarmActivity
+        });
         case 'events': return stream(request.signal);
         case 'project': {
           const project = snapshot.projects.find((item) => item.key === route.key);

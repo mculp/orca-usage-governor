@@ -94,11 +94,13 @@ class TestElement {
   get textContent() { return this.children.map((node) => node instanceof TestElement ? node.textContent : node).join(' '); }
 }
 
-function browser(fetch) {
+function browser(fetch, now = Date.now) {
   const fields = new Proxy({}, { get: (target, key) => target[key] ??= new TestElement('div') });
   const context = {
     fields, document: { documentElement: new TestElement('html'), createElement: (tag) => new TestElement(tag),
-      createElementNS: (_, tag) => new TestElement(tag) },
+      createElementNS: (_, tag) => new TestElement(tag),
+      querySelectorAll: () => fields.pgrid.querySelectorAll('time').filter((node) => 'ts' in node.dataset) },
+    Date: class extends Date { static now() { return now(); } },
     window: { matchMedia: () => ({ matches: true }) }, Node: TestElement, Element: TestElement,
     EventSource: class {
       static CLOSED = 2;
@@ -112,7 +114,13 @@ function browser(fetch) {
     $ = fields;
     renderTimeline = () => {};
     renderProjects = () => {};
-    globalThis.ui = { S, buildCommit, matches, toggleDrawer, upsertCommit, connect, keyOf, applySnapshot };
+    globalThis.ui = { S, buildCommit, matches, toggleDrawer, upsertCommit, connect, keyOf, applySnapshot, tick,
+      projectCard: (p) => {
+        const card = buildProjectCard(p);
+        fillProjectCard(card, p, {});
+        fields.pgrid.replaceChildren(card.el);
+        return card.el;
+      } };
   })();`;
   new Script(script).runInNewContext(context);
   return { ...context.ui, fields };
@@ -221,4 +229,63 @@ test('hosted SSE reconnect loads the current snapshot and keeps the feed visible
   assert.equal(S.commits.get(keyOf(hostedCommit)).subject, 'Missed during rotation');
   assert.equal(fields.live.dataset.state, 'live');
   assert.equal(fields.stream.querySelector('.err-panel'), undefined);
+});
+
+test('public feed separates freshness from commit age and updates swarm activity live without a reload', () => {
+  let time = Date.parse('2026-04-02T12:00:00Z');
+  const publishedAt = new Date(time - 2000).toISOString();
+  const commitAt = new Date(time - 12 * 3600e3).toISOString();
+  const generatedAt = new Date(time - 3600e3).toISOString();
+  const requests = [];
+  const { S, fields, applySnapshot, projectCard, buildCommit, connect, tick } = browser((...args) => {
+    requests.push(args);
+  }, () => time);
+  const githubCommit = { ...hostedCommit, originHost: 'github', sourceHosts: ['github'], committedAt: commitAt };
+  const project = { key: githubCommit.projectKey, name: 'Ship', lastCommitAt: commitAt, commits24h: 1, commits7d: 1 };
+  const swarmActivity = { publicCommits24h: 1, privateCommits24h: 2, totalCommits24h: 3,
+    publicCommits7d: 2, privateCommits7d: 3, totalCommits7d: 5, privateActivityWindow: 'active_15m' };
+  const stats = { commits24h: 1, commits7d: 2, totalCommitsLoaded: 2 };
+  const snapshot = { ...hostedSnapshot, generatedAt, lastPublishedAt: publishedAt,
+    commits: [githubCommit], projects: [project], swarmActivity, stats };
+  applySnapshot(snapshot);
+  const age = projectCard(project).querySelector('.p-recency');
+  assert.equal(age.textContent, 'Last commit 12h ago');
+  assert.equal(fields.freshness.textContent, 'Synced just now');
+  assert.equal(fields.freshness.attrs.get('datetime'), publishedAt);
+  assert.equal(fields.freshness.dataset.tip, new Date(publishedAt).toLocaleString(undefined,
+    { dateStyle: 'medium', timeStyle: 'long' }));
+  assert.equal(fields.kpiCommits.attrs.get('aria-label'), '3');
+  assert.match(fields.kpiCommitsFoot.textContent, /1 public · 2 private \(local only\).*7d 5 total.*Private activity · <15m/);
+  assert.equal(fields.timelineNote.hidden, false);
+  assert.equal(buildCommit(githubCommit).li.querySelector('.host').textContent.trim(), 'GitHub');
+  connect();
+  const emit = (type, data) => S.es.listeners.get(type)({ data: JSON.stringify(data) });
+  time += 60000;
+  emit('heartbeat', { hubStale: true, lastPublishedAt: publishedAt });
+  assert.equal(fields.freshness.textContent, 'Stale · synced 1m ago');
+  const latest = new Date(time).toISOString();
+  emit('hosts_updated', { hosts: snapshot.hosts, stats, lastPublishedAt: latest,
+    swarmActivity: { ...swarmActivity, privateCommits24h: 3, totalCommits24h: 4, totalCommits7d: 6 } });
+  assert.equal(fields.kpiCommits.attrs.get('aria-label'), '4');
+  assert.match(fields.kpiCommitsFoot.textContent, /1 public · 3 private \(local only\).*7d 6 total/);
+  assert.equal(fields.freshness.textContent, 'Synced just now');
+  assert.deepEqual(requests, []);
+  time += 60000;
+  tick();
+  assert.equal(fields.freshness.textContent, 'Synced 1m ago');
+  assert.equal(age.textContent, 'Last commit 12h ago');
+});
+
+test('local and public feeds with no private activity keep the standard Commits KPI', () => {
+  const { fields, applySnapshot } = browser();
+  const stats = { commits24h: 2, commits7d: 3, totalCommitsLoaded: 4 };
+  applySnapshot({ stats, swarmActivity: { privateCommits24h: 4, totalCommits24h: 6 } });
+  assert.equal(fields.kpiCommits.attrs.get('aria-label'), '2');
+  assert.match(fields.kpiCommitsFoot.textContent, /7d\s+3.*loaded\s+4/);
+  assert.equal(fields.timelineNote.hidden, true);
+  applySnapshot({ ...hostedSnapshot, stats,
+    swarmActivity: { privateCommits24h: 0, privateCommits7d: 0, privateActivityWindow: 'quiet' } });
+  assert.equal(fields.kpiCommits.attrs.get('aria-label'), '2');
+  assert.doesNotMatch(fields.kpiCommitsFoot.textContent, /private/i);
+  assert.equal(fields.timelineNote.hidden, false);
 });

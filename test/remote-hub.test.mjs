@@ -9,7 +9,7 @@ import { authorizeHubRequest, createFeedHub, createSqliteStore, keyMatches } fro
 import { handleProxyRequest } from '../deploy/vercel-swarm/api/proxy.js';
 import { normalizeConfig } from '../src/core/config.mjs';
 import { hostRef } from '../src/core/privacy.mjs';
-import { sanitizePublicCommit, sanitizePublicCommitDetail, sanitizePublicEvent, sanitizePublicSnapshot, scrubPublicText } from '../src/feed/public-filter.js';
+import { fullFeed, sanitizePublicCommit, sanitizePublicCommitDetail, sanitizePublicEvent, sanitizePublicSnapshot, scrubPublicText } from '../src/feed/public-filter.js';
 import { RemoteFeedPublisher } from '../src/feed/remote-publisher.js';
 import { startFeedServer } from '../src/feed/server.js';
 
@@ -115,6 +115,43 @@ test('absent or empty allowlists omit repositories, commits, details and their e
   assert.equal(sanitizePublicEvent({ type: 'project_updated', data: { project: privateProject } }, publicOptions), null);
 });
 
+test('swarm activity counts the full feed and exposes only commit counts and coarse private recency', () => {
+  const now = Date.parse(date);
+  const ago = (minutes) => new Date(now - minutes * 60000).toISOString();
+  const github = commit(1, { originHost: 'github', sourceHosts: ['github'] });
+  const olderPublic = commit(3, { committedAt: ago(2 * 1440) });
+  const oldPrivate = { ...privateCommit, sha: shaFor(4), committedAt: ago(7 * 1440 + 1) };
+  for (const [minutes, window, active] of [
+    [15, 'active_15m', true], [16, 'active_1h', true], [60, 'active_1h', true],
+    [61, 'active_6h', false], [360, 'active_6h', false], [361, 'active_24h', false],
+    [1440, 'active_24h', false], [1441, 'quiet', false], [7 * 1440 + 1, 'quiet', false]
+  ]) {
+    const privateEntry = { ...privateCommit, committedAt: ago(minutes), authorName: 'Fixture-only author',
+      diffstat: { files: 73842 }, files: ['closed/internal-fixture.js'] };
+    const raw = snapshot([github], [project, privateProject]);
+    raw[fullFeed] = {
+      groups: new Map([[projectKey, [github, olderPublic]], [hiddenKey, [privateEntry, oldPrivate]]]),
+      selectTimeline: (groups) => groups.flat().slice(0, 1)
+    };
+    const safe = sanitizePublicSnapshot(raw, publicOptions);
+    const privateCommits24h = Number(minutes <= 1440), privateCommits7d = Number(minutes <= 7 * 1440);
+    assert.deepEqual(safe.swarmActivity, {
+      publicCommits24h: 1, privateCommits24h, totalCommits24h: 1 + privateCommits24h,
+      publicCommits7d: 2, privateCommits7d, totalCommits7d: 2 + privateCommits7d,
+      privateActivityWindow: window, privateActiveRecently: active
+    });
+    assert.deepEqual(safe.commits.map(({ originHost, sourceHosts }) => [originHost, sourceHosts]), [['github', ['github']]]);
+    assert.equal(safe.projects.length, 1);
+    assert.equal(safe.stats.activeProjects24h, 1);
+    assertPublic(safe);
+    const json = JSON.stringify(safe);
+    for (const value of [privateEntry.sha, privateEntry.committedAt, privateEntry.authorName,
+      privateEntry.files[0], '73842', 'Closed', 'privateProjectCount']) {
+      assert.ok(!json.includes(value), `unexpected field or value: ${value}`);
+    }
+  }
+});
+
 test('public details and delta events scrub nested values and keep relative file stats', () => {
   const detail = sanitizePublicCommitDetail({ ...contaminated, files: [
     { path: 'src/app.js', status: 'M', insertions: 2, deletions: 1, localPath: path },
@@ -182,7 +219,7 @@ class TestClock {
   }
 }
 
-test('publisher starts with details, ignores private changes, coalesces deltas, heartbeats and stops', async () => {
+test('publisher starts with details, ignores edits to hidden metadata, coalesces deltas, heartbeats and stops', async () => {
   const clock = new TestClock();
   const sent = [], requested = [];
   let source = mixed;
@@ -279,6 +316,57 @@ const write = (snapshot, events = [], commitDetails = []) => request('/internal/
   body: JSON.stringify({ snapshot, events, commitDetails, publishedAt: date })
 });
 const routeThrough = (hub, request, keys = env) => authorizeHubRequest(request, keys, (r, route) => hub.fetch(r, route));
+
+test('a new private commit updates only aggregate activity over live hub SSE and persists to API responses', async () => {
+  let saved;
+  const clock = new TestClock();
+  const hub = createFeedHub({ read: () => saved, write: (value) => { saved = value; } }, { now: clock.now, timers: clock });
+  const publications = [];
+  const publisher = new RemoteFeedPublisher({ ...publicOptions, url: hubUrl, key: env.SWARM_PUBLISH_KEY }, {
+    ...publicOptions, now: clock.now, timers: clock,
+    fetchImpl: (url, options) => {
+      publications.push(JSON.parse(options.body));
+      return routeThrough(hub, new Request(url, options));
+    }
+  });
+  const response = await routeThrough(hub, read('/api/events'));
+  const reader = response.body.getReader();
+  const frame = async () => new TextDecoder().decode((await reader.read()).value);
+  assert.match(await frame(), /^retry:/);
+  assert.match(await frame(), /^event: heartbeat/);
+  publisher.start(snapshot());
+  await clock.tick(0);
+  assert.match(await frame(), /^event: snapshot\n/);
+  await new Promise((resolve) => setImmediate(resolve));
+  const privateAt = new Date(clock.now() - 100).toISOString();
+  publisher.update(snapshot([commit(1), { ...privateCommit, committedAt: privateAt }], [project, privateProject]));
+  await clock.tick(999);
+  assert.equal(publications.length, 1);
+  await clock.tick(1);
+  assert.equal(publications.length, 2);
+  const event = await frame();
+  assert.match(event, /^event: hosts_updated\n/);
+  const data = JSON.parse(event.split('\n')[1].slice(6));
+  const latest = publications[1];
+  assert.deepEqual(latest.events, [{ type: 'hosts_updated', data }]);
+  assert.deepEqual(Object.keys(data), ['hosts', 'stats', 'swarmActivity', 'lastPublishedAt']);
+  assert.equal(data.swarmActivity.privateCommits24h, 1);
+  assert.equal(data.swarmActivity.totalCommits24h, 2);
+  assert.equal(data.stats.totalCommitsLoaded, 1);
+  assert.equal(data.lastPublishedAt, new Date(clock.now()).toISOString());
+  assert.deepEqual(latest.commitDetails, []);
+  assertPublic(latest);
+  assert.ok(!JSON.stringify(latest).includes(privateAt));
+  assert.ok(!JSON.stringify(latest).includes(privateCommit.sha));
+  for (const [path, options] of [['/api/snapshot'], ['/api/refresh', { method: 'POST' }]]) {
+    const payload = await (await routeThrough(hub, read(path, options))).json();
+    assert.deepEqual(payload.swarmActivity, data.swarmActivity);
+    assert.equal(payload.lastPublishedAt, data.lastPublishedAt);
+    assertPublic(payload);
+  }
+  publisher.stop();
+  await reader.cancel();
+});
 
 test('hub authenticates both routes with distinct digest-checked keys and exposes no data on rejection', async () => {
   assert.equal(await keyMatches('same-size', 'same-size'), true);
@@ -505,7 +593,7 @@ test('the local feed serves both repositories while the publisher and hosted pro
       detailPrefix: (prefix) => details.filter((item) => item.sha.startsWith(prefix)) });
     let complete;
     const publication = new Promise((resolve) => { complete = resolve; });
-    const feed = await startFeedServer({ feed: { extraRepos: repos, remotePublish: {
+    const feed = await startFeedServer({ feed: { extraRepos: repos, remoteGithubSync: { enabled: false }, remotePublish: {
       enabled: true, url: hubUrl, key: env.SWARM_PUBLISH_KEY, publicProjects: [projectKey]
     } } }, {
       port: 0, env: { ...process.env, ORCA_CLI_COMMAND: join(root, 'unused-cli'),

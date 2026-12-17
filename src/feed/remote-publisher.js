@@ -30,7 +30,8 @@ function changes(previous, snapshot) {
     if (!equal(oldProjects.get(key), project)) result.push({ type: 'project_updated', data: { ...meta, project } });
     if (result.length > 50) return full;
   }
-  if (!equal(previous.hosts, snapshot.hosts) || !equal(previous.stats, snapshot.stats)) {
+  if (!equal(previous.hosts, snapshot.hosts) || !equal(previous.stats, snapshot.stats) ||
+      !equal(previous.swarmActivity, snapshot.swarmActivity)) {
     result.push({ type: 'hosts_updated', data: { ...meta, hosts: snapshot.hosts } });
   }
   return result.length > 50 ? full : result;
@@ -91,14 +92,11 @@ export class RemoteFeedPublisher {
     const controller = new AbortController();
     this.running = controller;
     try {
-      const options = { ...this.filterOptions, snapshot: input };
+      const options = { ...this.filterOptions, snapshot: input, now: this.now() };
       const snapshot = this.publicSafe ? sanitizePublicSnapshot(input, options) : input;
       const events = changes(this.previous, snapshot);
       if (!events.length && !heartbeat && !this.failures) return;
 
-      // The delta is built from already filtered rows. Rebuild envelopes through the same filter.
-      const outboundEvents = this.publicSafe ? events.map((event) =>
-        sanitizePublicEvent(event, { ...options, publicSnapshot: snapshot })).filter(Boolean) : events;
       const candidates = snapshot.commits.filter((item) => !equal(this.detailVersions.get(keyOf(item)), item))
         .slice(0, this.previous ? Infinity : 250);
       const versions = new Map();
@@ -119,6 +117,9 @@ export class RemoteFeedPublisher {
       }
       if (controller.signal.aborted) return;
       const publishedAt = new Date(this.now()).toISOString();
+      // The delta is built from already filtered rows. Rebuild envelopes through the same filter.
+      const outboundEvents = this.publicSafe ? events.map((event) =>
+        sanitizePublicEvent(event, { ...options, publicSnapshot: snapshot, lastPublishedAt: publishedAt })).filter(Boolean) : events;
       this.requestTimer = this.timers.setTimeout(() => controller.abort(), 20000);
       this.requestTimer?.unref?.();
       const response = await this.fetch(this.url, {

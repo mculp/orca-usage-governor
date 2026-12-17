@@ -57,7 +57,7 @@ export function createPrMergeCache({ stateDir, env = process.env, now = Date.now
   }
 
   function needsLookup(commit) {
-    const lookup = lookupKey(commit, true);
+    const lookup = lookupKey(commit, commit.originHost !== 'github');
     if (!lookup || entryFor(lookup)) return false;
     if ((cooldown.get(lookup.key) ?? -Infinity) > now()) return false;
     cooldown.delete(lookup.key);

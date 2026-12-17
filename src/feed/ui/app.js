@@ -57,9 +57,12 @@
   const S = {
     tracking: null,
     generatedAt: null,
+    lastPublishedAt: null,
+    hubStale: false,
     revision: 0,
     hosts: [],
     stats: null,
+    swarmActivity: null,
     projects: new Map(),
     commits: new Map(),
     filters: { q: '', harness: new Set(), host: new Set(), status: 'all', project: null },
@@ -227,7 +230,8 @@
   const provenancesOf = (c) => c.provenance?.contributors ?? [c.provenance || {}];
   const labelFor = (k, fallback) => (k === 'other' && fallback) ? fallback : (HARNESS[k] ? HARNESS[k].label : (fallback || k));
   const projectName = (p) => (p && (p.displayName || p.name || p.key)) || 'Unknown project';
-  const hostLabel = (id) => S.publicView ? (S.hosts.find((host) => host.id === id)?.label || id) : id;
+  const hostLabel = (id) => id === 'github' ? 'GitHub' :
+    S.publicView ? (S.hosts.find((host) => host.id === id)?.label || id) : id;
   const hostsOf = (c) => {
     const set = new Set();
     if (c.originHost) set.add(c.originHost);
@@ -394,11 +398,31 @@
   }
 
   // ── KPI strip ──────────────────────────────────────────────────────────────
+  function renderFreshness() {
+    const time = S.lastPublishedAt || S.generatedAt;
+    $.freshness.hidden = !ts(time);
+    if (!ts(time)) return;
+    $.freshness.setAttribute('datetime', time);
+    $.freshness.dataset.tip = new Date(time).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'long' });
+    $.freshness.dataset.stale = String(S.hubStale);
+    $.freshness.textContent = (S.hubStale ? 'Stale · synced ' : 'Synced ') + rel(time);
+  }
+
   function renderKpis() {
     const st = stats();
     const total = st.totalCommitsLoaded || 0;
-    odo($.kpiCommits, st.commits24h || 0);
-    $.kpiCommitsFoot.replaceChildren('7d ', h('b', { text: fmtInt(st.commits7d) }), ' · loaded ', h('b', { text: fmtInt(total) }));
+    const swarm = S.publicView && S.swarmActivity;
+    if (swarm && (swarm.privateCommits24h > 0 || swarm.privateCommits7d > 0)) {
+      const windowLabel = { active_15m: '<15m', active_1h: '<1h', active_6h: '<6h', active_24h: 'today' }[swarm.privateActivityWindow];
+      odo($.kpiCommits, swarm.totalCommits24h);
+      $.kpiCommitsFoot.replaceChildren(
+        h('div', { text: `${fmtInt(swarm.publicCommits24h)} public · ${fmtInt(swarm.privateCommits24h)} private (local only)` }),
+        h('div', { class: 'swarm-week' }, `7d ${fmtInt(swarm.totalCommits7d)} total`,
+          windowLabel ? h('span', { class: 'swarm-badge', text: `Private activity · ${windowLabel}` }) : null));
+    } else {
+      odo($.kpiCommits, st.commits24h || 0);
+      $.kpiCommitsFoot.replaceChildren('7d ', h('b', { text: fmtInt(st.commits7d) }), ' · loaded ', h('b', { text: fmtInt(total) }));
+    }
 
     odo($.kpiProjects, st.activeProjects24h || 0);
     $.kpiProjectsFoot.replaceChildren('of ', h('b', { text: fmtInt(S.projects.size) }), ' tracked projects');
@@ -632,7 +656,9 @@
           ...(p.hosts || []).slice(0, 3).map((hl) => h('span', { class: 'mini-pill' }, icon('server', 11), h('span', { text: hostLabel(hl) }))),
           p.defaultBranch ? h('span', { class: 'mini-pill branch', text: p.defaultBranch }) : null,
           Number(p.activeBranches) > 1 ? h('span', { class: 'mini-pill', text: `${p.activeBranches} branches` }) : null)),
-      h('time', { class: `p-recency${hot ? ' is-hot' : ''}`, datetime: p.lastCommitAt || '', dataset: { ts: p.lastCommitAt || '', tip: fullDate(p.lastCommitAt) }, text: rel(p.lastCommitAt) }));
+      h('time', { class: `p-recency${hot ? ' is-hot' : ''}`, datetime: p.lastCommitAt || '',
+        dataset: { ts: p.lastCommitAt || '', prefix: 'Last commit ', tip: fullDate(p.lastCommitAt) },
+        text: 'Last commit ' + rel(p.lastCommitAt) }));
 
     const figure = h('div', { class: 'p-figure' },
       h('div', { class: 'p-count' }, state.count,
@@ -1267,9 +1293,10 @@
   // Keep relative times honest; regroup when a commit ages out of "Just now".
   function tick() {
     document.querySelectorAll('[data-ts]').forEach((el) => {
-      const t = rel(el.dataset.ts);
+      const t = (el.dataset.prefix || '') + rel(el.dataset.ts);
       if (el.textContent !== t) el.textContent = t;
     });
+    renderFreshness();
     if (S.generatedAt) $.footGenerated.textContent = `Snapshot ${rel(S.generatedAt)}`;
     if (!S.loaded) return;
     const now = Date.now();
@@ -1315,11 +1342,15 @@
   }
 
   function applySnapshot(snap, { animateNew = false } = {}) {
-    if (snap.revision < S.revision) return;
+    if (snap.revision < S.revision || (S.lastPublishedAt && ts(snap.lastPublishedAt) < ts(S.lastPublishedAt))) return;
     S.revision = snap.revision || S.revision;
     S.hosted = 'hubStale' in snap;
     S.publicView = snap.publicView?.enabled === true;
-    S.generatedAt = snap.generatedAt || new Date().toISOString();
+    S.generatedAt = snap.generatedAt || null;
+    S.lastPublishedAt = snap.lastPublishedAt || null;
+    S.hubStale = snap.hubStale === true;
+    S.swarmActivity = snap.swarmActivity || null;
+    $.timelineNote.hidden = !S.publicView;
     if ('trackingStartedAt' in snap) S.tracking = snap.trackingStartedAt;
     S.hosts = Array.isArray(snap.hosts) ? snap.hosts : S.hosts;
     S.stats = snap.stats || null;
@@ -1341,6 +1372,7 @@
     for (const c of snap.commits || []) if (upsertCommit(c)) fresh.push(keyOf(c));
     const first = !S.loaded;
     S.loaded = true;
+    renderFreshness();
     renderHosts();
     renderKpis();
     renderProjects({ initial: first });
@@ -1417,11 +1449,21 @@
     on('hosts_updated', (d) => {
       if (Array.isArray(d.hosts)) S.hosts = d.hosts;
       if (d.stats) S.stats = d.stats;
+      if ('swarmActivity' in d) S.swarmActivity = d.swarmActivity;
+      if (d.lastPublishedAt) {
+        S.lastPublishedAt = d.lastPublishedAt;
+        S.hubStale = false;
+      }
+      renderFreshness();
       renderHosts();
       renderKpis();
       renderFilters();
     });
     on('heartbeat', (d) => {
+      if (d.generatedAt) S.generatedAt = d.generatedAt;
+      if ('lastPublishedAt' in d) S.lastPublishedAt = d.lastPublishedAt;
+      if ('hubStale' in d) S.hubStale = d.hubStale === true;
+      renderFreshness();
       if (!('hubStale' in d)) return;
       S.connectedOnce = true;
       if (!S.loaded) {
@@ -1512,14 +1554,14 @@
   function grab() {
     const id = (x) => document.getElementById(x);
     $ = {
-      live: id('live'), liveLabel: id('live-label'), hosts: id('hosts'), refresh: id('refresh'), theme: id('theme'),
+      live: id('live'), liveLabel: id('live-label'), freshness: id('freshness'), hosts: id('hosts'), refresh: id('refresh'), theme: id('theme'),
       kpiCommits: id('kpi-commits'), kpiCommitsFoot: id('kpi-commits-foot'),
       kpiProjects: id('kpi-projects'), kpiProjectsFoot: id('kpi-projects-foot'),
       kpiGoverned: id('kpi-governed'), kpiGovernedPct: id('kpi-governed-pct'), kpiGovernedMeter: id('kpi-governed-meter'), kpiGovernedFoot: id('kpi-governed-foot'),
       kpiOffloaded: id('kpi-offloaded'), kpiOffloadedPct: id('kpi-offloaded-pct'), kpiOffloadedMeter: id('kpi-offloaded-meter'), kpiOffloadedFoot: id('kpi-offloaded-foot'),
       harnessBar: id('harness-bar'), harnessLegend: id('harness-legend'), harnessTotal: id('kpi-harness-total'),
       pgrid: id('pgrid'), projectsNote: id('projects-note'),
-      timeline: id('timeline'), search: id('search'), statusFilter: id('status-filter'), harnessFilter: id('harness-filter'), hostFilter: id('host-filter'),
+      timeline: id('timeline'), timelineNote: id('timeline-note'), search: id('search'), statusFilter: id('status-filter'), harnessFilter: id('harness-filter'), hostFilter: id('host-filter'),
       focusRow: id('focus-row'), stream: id('stream'), countBadge: id('count-badge'),
       newPill: id('new-pill'), newPillText: id('new-pill-text'), tip: id('tip'), toasts: id('toasts'),
       footTracking: id('foot-tracking'), footGenerated: id('foot-generated'), cmdbar: id('cmdbar'),

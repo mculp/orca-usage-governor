@@ -4,6 +4,7 @@ const list = (value) => Array.isArray(value) ? value : [];
 const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const hex = (value) => typeof value === 'string' && /^[\da-f]{7,64}$/i.test(value);
 const day = 86400e3;
+export const fullFeed = Symbol('fullFeed');
 const provenanceText = ['status', 'harness', 'harnessLabel', 'model', 'modelId', 'effort', 'tier',
   'jevTier', 'callerActor', 'overrideReason', 'matchSource', 'reasonText'];
 const internalFields = ['decisionId', 'dispatchId', 'callerSessionHash', 'sessionId', 'terminalHandle'];
@@ -82,7 +83,9 @@ function context(options, snapshot, extraCommits = []) {
     .flatMap((project) => [project.key, typeof project.key === 'string' ? project.key.replace(/^\w+:/, '') : null,
       project.name, project.displayName])
     .filter((name) => typeof name === 'string' && name.length >= 3 && ![...allowed].some((key) => key.includes(name)));
-  const privateIds = [...list(snapshot?.commits), ...extraCommits].flatMap((commit) => {
+  const full = snapshot?.[fullFeed];
+  const knownCommits = full ? [...full.groups.values()].flat() : list(snapshot?.commits);
+  const privateIds = [...knownCommits, ...extraCommits].flatMap((commit) => {
     const provenance = commit?.provenance;
     return [provenance, ...list(provenance?.contributors)].flatMap((item) => internalFields.map((key) => item?.[key]));
   });
@@ -92,7 +95,8 @@ function context(options, snapshot, extraCommits = []) {
     if (scrub(name) !== name) allowed.delete(key);
   }
   const hostId = (value) => typeof value === 'string'
-    ? aliases.get(value.toLowerCase()) ?? (/^remote-[\da-f]{64}$/i.test(value) ? 'paired' : null) : null;
+    ? (value === 'github' ? value :
+      aliases.get(value.toLowerCase()) ?? (/^remote-[\da-f]{64}$/i.test(value) ? 'paired' : null)) : null;
   const labels = options.publicHostLabels ?? {};
   const publicLabel = (host, id) => {
     const label = [id, host.id, host.label].map((key) => Object.hasOwn(labels, key) && labels[key])
@@ -246,16 +250,50 @@ function statsFor(commits, now) {
   };
 }
 
+function swarmActivityFor(commits, allowed, now) {
+  let publicCommits24h = 0, privateCommits24h = 0, publicCommits7d = 0, privateCommits7d = 0;
+  let youngestPrivate = Infinity;
+  for (const item of commits) {
+    const elapsed = now - Date.parse(item?.committedAt);
+    if (!hex(item?.sha) || !Number.isFinite(elapsed) || elapsed > 7 * day) continue;
+    if (allowed.has(item.projectKey)) {
+      publicCommits7d++;
+      if (elapsed <= day) publicCommits24h++;
+    } else {
+      privateCommits7d++;
+      if (elapsed <= day) privateCommits24h++;
+      youngestPrivate = Math.min(youngestPrivate, elapsed);
+    }
+  }
+  const minute = 60000;
+  const privateActivityWindow = youngestPrivate <= 15 * minute ? 'active_15m'
+    : youngestPrivate <= 60 * minute ? 'active_1h'
+      : youngestPrivate <= 360 * minute ? 'active_6h'
+        : youngestPrivate <= day ? 'active_24h' : 'quiet';
+  return {
+    publicCommits24h, privateCommits24h, totalCommits24h: publicCommits24h + privateCommits24h,
+    publicCommits7d, privateCommits7d, totalCommits7d: publicCommits7d + privateCommits7d,
+    privateActivityWindow, privateActiveRecently: privateActivityWindow === 'active_15m' || privateActivityWindow === 'active_1h'
+  };
+}
+
 export function sanitizePublicSnapshot(snapshot, options = {}) {
   const ctx = context(options, snapshot);
-  const commits = list(snapshot?.commits).map((item) => commit(item, ctx)).filter(Boolean);
+  const full = snapshot?.[fullFeed];
+  const publicTimeline = full
+    ? full.selectTimeline([...full.groups].filter(([key]) => ctx.allowed.has(key)).map(([, group]) => group))
+    : list(snapshot?.commits);
+  const commits = publicTimeline.map((item) => commit(item, ctx)).filter(Boolean);
+  const allCommits = full ? [...full.groups.values()].flat() : list(snapshot?.commits);
+  const now = options.now ?? Date.parse(snapshot?.generatedAt);
   return {
     ...textFields(snapshot, ['generatedAt', 'trackingStartedAt'], ctx),
     ...numbers(snapshot, ['revision']),
     hosts: publicHosts(ctx),
     projects: list(snapshot?.projects).map((item) => project(item, ctx)).filter(Boolean),
     commits,
-    stats: statsFor(commits, options.now ?? Date.parse(snapshot?.generatedAt)),
+    stats: statsFor(commits, now),
+    swarmActivity: swarmActivityFor(allCommits, ctx.allowed, now),
     publicView: { enabled: true, omittedFields: [
       'private_repositories', 'host_hardware_and_slots', 'internal_ids_and_paths', 'credentials_and_emails'
     ] }
@@ -272,7 +310,10 @@ export function sanitizePublicEvent(event, options = {}) {
   if (type === 'snapshot') return { type, data: safe ?? sanitizePublicSnapshot(data, options) };
   if (safe) {
     const meta = { revision: safe.revision, stats: safe.stats };
-    if (type === 'hosts_updated' || type === 'hosts') return { type: 'hosts_updated', data: { ...meta, hosts: safe.hosts } };
+    if (type === 'hosts_updated' || type === 'hosts') {
+      return { type: 'hosts_updated', data: { hosts: safe.hosts, stats: safe.stats, swarmActivity: safe.swarmActivity,
+        lastPublishedAt: options.lastPublishedAt } };
+    }
     const card = safe.projects.find((item) => item.key === data?.project?.key);
     if (type === 'project_updated') return card ? { type, data: { ...meta, project: card } } : null;
     const item = safe.commits.find((item) => item.projectKey === data?.commit?.projectKey && item.sha === data?.commit?.sha);

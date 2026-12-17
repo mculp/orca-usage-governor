@@ -9,9 +9,11 @@ import { hostRef } from '../core/privacy.mjs';
 import { capacity } from '../core/status.mjs';
 import { indexOrcaProvenance, loadProvenanceLaunches, loadProvenanceStore, resolveCommitProvenance, rollupMergeProvenance } from '../provenance.js';
 import { byRecency, getCommitDetails, isCheckpointSubject, scanRepo, watchFeed } from './git-scanner.js';
+import { githubSha } from './github-sync.js';
 import { createOrcaDbReader } from './orca-db.js';
 import { createPrMergeCache, parsePrNumber } from './pr-merges.js';
 import { discoverProjects, githubProjectKey } from './projects.js';
+import { fullFeed } from './public-filter.js';
 import { collectorConstituentLookup, collectorOrcaFacts, joinRemoteProvenance, loadLaunchBindings } from './remote-collector.js';
 
 const DAY = 86400e3;
@@ -339,7 +341,8 @@ export function createPrMergeQueue({ stateDir, env, now, execGh, onUpdate }) {
       if (controller.signal.aborted) return;
       for (const commit of commits.sort(byRecency)) {
         if (pending.size >= 60) break;
-        if (commit.parents?.length === 1 && commit.provenance.status === 'not_recorded' && cache.needsLookup(commit)) {
+        if ((commit.originHost === 'github' || commit.parents?.length === 1) &&
+            commit.provenance.status === 'not_recorded' && cache.needsLookup(commit)) {
           pending.set(commitKey(commit), commit);
         }
       }
@@ -350,7 +353,24 @@ export function createPrMergeQueue({ stateDir, env, now, execGh, onUpdate }) {
   };
 }
 
-export function buildSnapshot(local, bridges, config, summarizer, now, prMerges, enqueueLookups = true) {
+export function knownGithubShas(local, bridges) {
+  return new Set([local, ...bridges].flatMap(({ snapshot }) =>
+    (snapshot?.commits ?? []).map(({ sha }) => githubSha(sha)).filter(Boolean)));
+}
+
+function selectTimeline(groups, { maxCommitsPerRepo, maxTotalCommits }) {
+  const latest = [];
+  const rest = [];
+  // Reserve one timeline entry for each project before filling the remaining slots.
+  for (const group of groups) {
+    if (group.length) latest.push(group[0]);
+    rest.push(...group.slice(1, maxCommitsPerRepo));
+  }
+  const remaining = Math.max(0, maxTotalCommits - latest.length);
+  return [...latest, ...rest.sort(byRecency).slice(0, remaining)].sort(byRecency);
+}
+
+export function buildSnapshot(local, bridges, config, summarizer, now, prMerges, enqueueLookups = true, githubCommits = []) {
   const remotes = bridges.map((bridge) => {
     const { host, label } = bridge.remote;
     return {
@@ -394,6 +414,17 @@ export function buildSnapshot(local, bridges, config, summarizer, now, prMerges,
       if (prior) item.commit = mergeBranches(item.commit, commit);
       item.sources.add(source.label);
       merged.set(key, item);
+    }
+  }
+  if (githubCommits.length) {
+    const seen = knownGithubShas(local, bridges);
+    for (const commit of githubCommits) {
+      if (seen.has(commit.sha)) continue;
+      seen.add(commit.sha);
+      const { projectKey: key, projectName: name } = commit;
+      if (!projects.has(key)) projects.set(key, { key, name, defaultBranch: 'main', hosts: ['github'] });
+      else if (!projects.get(key).hosts.includes('github')) projects.get(key).hosts.push('github');
+      merged.set(commitKey(commit), { commit, sources: new Set(['github']) });
     }
   }
   const grouped = new Map([...projects.keys()].map((key) => [key, []]));
@@ -445,7 +476,8 @@ export function buildSnapshot(local, bridges, config, summarizer, now, prMerges,
     const { provenance, originHost } = resolveRecords(commit, recordsFor(commit));
     const sourceHosts = [...available];
     direct.set(key, { ...commit, sourceHosts, provenance,
-      originHost: originHost ?? (provenance.status === 'not_recorded' ? sourceHosts[0] ?? null : null) });
+      originHost: commit.originHost === 'github' ? 'github' :
+        originHost ?? (provenance.status === 'not_recorded' ? sourceHosts[0] ?? null : null) });
   }
 
   const constituents = new Map();
@@ -464,7 +496,8 @@ export function buildSnapshot(local, bridges, config, summarizer, now, prMerges,
     let { provenance } = commit;
     let shas;
     if (provenance.status === 'not_recorded') {
-      if (commit.parents?.length >= 2) shas = commit.mergeConstituentShas;
+      if (commit.originHost === 'github') shas = prMerges?.get(commit);
+      else if (commit.parents?.length >= 2) shas = commit.mergeConstituentShas;
       else if (commit.parents?.length === 1) shas = prMerges?.get(commit);
       if (shas?.length) provenance = rollupMergeProvenance(provenance, parsePrNumber(commit.subject), shas,
         (sha) => resolveConstituent(commit.projectKey, sha));
@@ -475,18 +508,12 @@ export function buildSnapshot(local, bridges, config, summarizer, now, prMerges,
     });
   }
   if (prMerges && enqueueLookups) prMerges.enqueue([...grouped.values()].flat());
-  const latest = [];
-  const rest = [];
   const cards = [];
-  // Reserve one timeline entry for each project before filling the remaining slots.
   for (const [key, group] of grouped) {
     group.sort(byRecency);
-    if (group.length) latest.push(group[0]);
-    rest.push(...group.slice(1, config.feed.maxCommitsPerRepo));
     cards.push(activity(projects.get(key), group, summarizer, now, config.feed.summarizer.mode));
   }
-  const remaining = Math.max(0, config.feed.maxTotalCommits - latest.length);
-  const visible = [...latest, ...rest.sort(byRecency).slice(0, remaining)].sort(byRecency);
+  const visible = selectTimeline(grouped.values(), config.feed);
   return {
     generatedAt: new Date(now).toISOString(),
     trackingStartedAt,
@@ -498,6 +525,8 @@ export function buildSnapshot(local, bridges, config, summarizer, now, prMerges,
         workerSlots: publicSlots(fleetHost?.available ? fleetHost.workerSlots : online ? snapshot?.host.workerSlots : null)
       };
     }),
-    projects: cards, commits: visible, stats: statsFor(visible, now, pairedPlacements, pairedOrigins)
+    projects: cards, commits: visible, stats: statsFor(visible, now, pairedPlacements, pairedOrigins),
+    // The in-process publisher counts all scanned commits and caps the public timeline independently.
+    [fullFeed]: { groups: grouped, selectTimeline: (groups) => selectTimeline(groups, config.feed) }
   };
 }

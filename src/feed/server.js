@@ -6,10 +6,12 @@ import { normalizeConfig, runtimePaths } from '../core/config.mjs';
 import { localCredentials } from '../core/privacy.mjs';
 import { resolveCommitProvenance } from '../provenance.js';
 import { isCommitSha } from './git-scanner.js';
+import { createGithubSync } from './github-sync.js';
+import { fullFeed } from './public-filter.js';
 import { collectorAuth, connectCollector, createEventStream } from './remote-collector.js';
 import { RemoteFeedPublisher } from './remote-publisher.js';
 import { createSummarizer } from './summarizer.js';
-import { buildSnapshot, commitKey, createLocalFeed, createPrMergeQueue } from './state.js';
+import { buildSnapshot, commitKey, createLocalFeed, createPrMergeQueue, knownGithubShas } from './state.js';
 
 const assets = new Map([
   ['/', ['index.html', 'text/html']],
@@ -51,7 +53,7 @@ function detailRoute(path, root) {
 }
 
 export async function startFeedServer(config = {}, {
-  collector = false, env = process.env, now = Date.now, port, fetcher = fetch, readHealth, readCapacity, execGh
+  collector = false, env = process.env, now = Date.now, port, fetcher = fetch, readHealth, readCapacity, execGh, runCodex
 } = {}) {
   config = normalizeConfig({ ...config, feed: config.feed ?? {} });
   const { feed } = config;
@@ -59,7 +61,7 @@ export async function startFeedServer(config = {}, {
   const route = collector ? '/api/collector/' : '/api/';
   if (collector && !feed.collectorKey) throw new Error('Collector mode requires feed.collectorKey');
   const authenticate = collector ? collectorAuth(feed.collectorKey) : null;
-  const events = createEventStream();
+  const events = createEventStream(() => ({ generatedAt: snapshot?.generatedAt }));
   const bridges = [];
   let snapshot;
   let indexed = new Map();
@@ -69,7 +71,7 @@ export async function startFeedServer(config = {}, {
   const stateDir = runtimePaths({}, env).dir;
   const prMerges = collector ? null : createPrMergeQueue({ stateDir, env, now, execGh, onUpdate: () => publish(false) });
   const summarizer = !collector && createSummarizer(feed.summarizer, {
-    stateDir, env, fetcher, now, onUpdate: publish
+    stateDir, env, now, onUpdate: publish, runCodex
   });
   const local = createLocalFeed(config, {
     env, now, collector, readHealth, readCapacity,
@@ -77,6 +79,10 @@ export async function startFeedServer(config = {}, {
       if (collector && !changed) return;
       publish();
     }
+  });
+  const githubSync = collector ? null : createGithubSync(feed, {
+    stateDir, env, now, execGh,
+    knownShas: () => knownGithubShas(local, bridges), onUpdate: publish
   });
 
   function publish(enqueueLookups = true) {
@@ -89,7 +95,7 @@ export async function startFeedServer(config = {}, {
     }
     const previous = snapshot;
     const time = now();
-    snapshot = buildSnapshot(local, bridges, config, summarizer, time, prMerges, enqueueLookups);
+    snapshot = buildSnapshot(local, bridges, config, summarizer, time, prMerges, enqueueLookups, githubSync?.commits);
     const revision = Math.max(time, (previous?.revision ?? 0) + 1);
     snapshot.revision = revision;
     const priorIndex = indexed;
@@ -120,8 +126,11 @@ export async function startFeedServer(config = {}, {
 
   async function details(projectKey, sha) {
     const key = commitKey({ projectKey, sha });
-    const commit = indexed.get(key);
+    const commit = indexed.get(key) ?? snapshot?.[fullFeed]?.groups.get(projectKey)?.find((item) => item.sha === sha);
     if (!commit) return null;
+    if (githubSync && commit.originHost === 'github' && !knownGithubShas(local, bridges).has(sha)) {
+      return { ...commit, files: githubSync.getDetails(sha) ?? [] };
+    }
     let detail = await local.getDetails(projectKey, sha);
     if (!detail && !collector) {
       let unavailable = false;
@@ -174,6 +183,7 @@ export async function startFeedServer(config = {}, {
         return send(res, 403, { error: 'Refresh requires the feed origin' });
       }
       await ready;
+      void githubSync?.refresh(true)?.catch(() => {});
       await Promise.all([local.refresh(true), ...bridges.map((bridge) => bridge.refresh().catch(() => {}))]);
       return send(res, 200, { generatedAt: snapshot.generatedAt });
     }
@@ -206,6 +216,7 @@ export async function startFeedServer(config = {}, {
   function stop() {
     if (closed) return;
     closed = true;
+    githubSync?.stop();
     publisher?.stop();
     events.close();
     local.close();
@@ -234,6 +245,7 @@ export async function startFeedServer(config = {}, {
         });
         publisher.start(snapshot);
       }
+      githubSync?.start();
     }
   } catch (error) {
     stop();

@@ -133,7 +133,7 @@ export function collectorConstituentLookup(commits, activeShas) {
   return lookup;
 }
 
-export function createEventStream() {
+export function createEventStream(heartbeatData = () => ({})) {
   const clients = new Set();
 
   function write(res, message) {
@@ -147,7 +147,7 @@ export function createEventStream() {
     const message = frame(event, data);
     for (const res of clients) write(res, message);
   };
-  const heartbeat = setInterval(() => publish('heartbeat', { at: new Date().toISOString() }), 15000);
+  const heartbeat = setInterval(() => publish('heartbeat', { at: new Date().toISOString(), ...heartbeatData() }), 15000);
   return {
     add(res, initialEvents) {
       res.writeHead(200, {

@@ -33,6 +33,7 @@
         <span class="live-dot" aria-hidden="true"></span>
         <span class="live-label" id="live-label">Connecting</span>
       </div>
+      <time class="freshness" id="freshness" hidden></time>
 
       <div class="hosts" id="hosts" aria-label="Hosts"></div>
 
@@ -93,7 +94,10 @@
 
     <section class="block" id="timeline" aria-labelledby="timeline-title" tabindex="-1">
       <div class="block-head">
-        <h2 class="block-title" id="timeline-title"><span class="serif">Live</span> commit timeline</h2>
+        <div>
+          <h2 class="block-title" id="timeline-title"><span class="serif">Live</span> commit timeline</h2>
+          <p class="block-note timeline-note" id="timeline-note" hidden>Public repositories are listed below. Private work appears only in the overall 24h and 7d counts. Full history is on the local dashboard.</p>
+        </div>
         <span class="count-badge" id="count-badge" aria-live="polite">0 commits</span>
       </div>
 

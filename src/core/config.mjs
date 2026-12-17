@@ -84,6 +84,7 @@ const repo = (value) => typeof value === 'string' && /^(?:id:)?[a-z\d_-]{1,128}$
 
 const feedText = (value) => typeof value === 'string' && Boolean(value.trim()) && !/[\x00-\x1f\x7f]/.test(value);
 const feedKey = (value) => typeof value === 'string' && /^[!-~]+$/.test(value);
+export const githubFeedProjectPattern = /^github:[a-z\d][a-z\d-]*\/(?!\.{1,2}$)[a-z\d_.-]+$/i;
 
 export const feedSummarizerDefaults = Object.freeze({
   mode: 'deterministic',
@@ -97,7 +98,7 @@ export const feedSummarizerDefaults = Object.freeze({
 function normalizeFeed(feed) {
   keys(feed, [
     'port', 'host', 'collectorPort', 'collectorKey', 'hostLabels', 'extraRepos', 'remoteCollectors',
-    'pollIntervalMs', 'maxCommitsPerRepo', 'maxTotalCommits', 'summarizer', 'remotePublish'
+    'pollIntervalMs', 'maxCommitsPerRepo', 'maxTotalCommits', 'summarizer', 'remotePublish', 'remoteGithubSync'
   ]);
   const normalized = {
     port: 4177,
@@ -149,6 +150,16 @@ function normalizeFeed(feed) {
   check(integer(summarizer.minRefreshIntervalMs, 0, 2147483647));
   if (summarizer.openRouterModel !== undefined) check(feedText(summarizer.openRouterModel));
   if (feed.remotePublish !== undefined) normalized.remotePublish = normalizeRemotePublish(feed.remotePublish);
+  const github = feed.remoteGithubSync;
+  if (github !== undefined) keys(github, ['enabled', 'repos', 'pollIntervalMs', 'maxCommitsPerRepo']);
+  const { enabled, repos = [], pollIntervalMs = 60000, maxCommitsPerRepo = 30 } = github ?? {};
+  check(enabled === undefined || typeof enabled === 'boolean');
+  check(Array.isArray(repos) && repos.every((repo) => typeof repo === 'string' && githubFeedProjectPattern.test(repo)));
+  check(integer(pollIntervalMs, 1, 2147483647) && integer(maxCommitsPerRepo, 1, 100));
+  if (github !== undefined) normalized.remoteGithubSync = {
+    ...(enabled !== undefined && { enabled }), repos: [...new Set(repos.map((repo) => repo.toLowerCase()))],
+    pollIntervalMs, maxCommitsPerRepo
+  };
   return normalized;
 }
 
@@ -173,7 +184,10 @@ function normalizeRemotePublish(settings) {
     check((target.protocol === 'https:' || (loopback && target.protocol === 'http:')) &&
       !target.username && !target.password && !target.search && !target.hash);
   }
-  return normalized;
+  return {
+    ...normalized,
+    publicProjects: publicProjects.map((key) => githubFeedProjectPattern.test(key) ? key.toLowerCase() : key)
+  };
 }
 
 const gib = (value) => Number.isFinite(value) && value >= 0 && value <= 1_000_000;
