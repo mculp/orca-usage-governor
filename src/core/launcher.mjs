@@ -80,7 +80,17 @@ const PRE_START_REFUSALS = new Set([
   'repo_not_found',
   'not_found',
   'permission_denied',
-  'validation_error'
+  'validation_error',
+  'selector_not_found',
+  'selector_ambiguous',
+  'invalid_selector',
+  'worktree_not_found',
+  'environment_not_found',
+  'host_not_found',
+  'model_not_found',
+  'agent_not_found',
+  'unsupported_model',
+  'unsupported_effort'
 ]);
 const AGENT_OPTIONS = {
   ...LAUNCH_OPTIONS,
@@ -295,6 +305,16 @@ function readOrcaError(raw) {
   return null;
 }
 
+function isCleanPreStartRefusal(reply) {
+  if (reply?.ok !== false || typeof reply.error?.code !== 'string') return false;
+  return (
+    PRE_START_REFUSALS.has(reply.error.code) ||
+    reply._meta?.runtimeId === null ||
+    (typeof reply.error.message === 'string' &&
+      /\bnothing was started;\s*no effects were applied\b/i.test(reply.error.message))
+  );
+}
+
 function safeOrcaErrorMessage(message, env) {
   if (typeof message !== 'string') return null;
   const credentials = localCredentials(env).sort((a, b) => b.length - a.length);
@@ -331,9 +351,8 @@ function tryStart(args, dependencies, remote, readReceipt) {
     // An interrupted process can leave a worker in progress even if it emitted a reply.
     if (receipt || error.signal || error.code === 'ETIMEDOUT') return unconfirmed;
     const reply = readOrcaError(error.stdout) ?? readOrcaError(error.stderr);
-    if (!reply) return unconfirmed;
+    if (!reply || !isCleanPreStartRefusal(reply)) return unconfirmed;
     const { code, message } = reply.error;
-    if (!PRE_START_REFUSALS.has(code) && reply._meta?.runtimeId !== null) return unconfirmed;
     return {
       ...unconfirmed,
       rejected: true,

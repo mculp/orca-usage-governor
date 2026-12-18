@@ -285,6 +285,111 @@ for (const [failure, details] of [
   });
 }
 
+test('selector_not_found with a live runtimeId releases the provisional lease and unblocks immediate follow-ups', async (t) => {
+  const { deps, env, stateFile } = fixture(t);
+  env.ORCA_AGENT_SESSION_ID = session;
+  const start = deps.exec;
+  const reply = JSON.stringify({
+    ok: false,
+    error: {
+      code: 'selector_not_found',
+      message: 'No workspace matches --worktree missing-demo.'
+    },
+    _meta: { runtimeId: 'active-runtime' }
+  });
+  const rejected = await runLauncher(['--spec', 'private instructions', '--worktree', 'missing-demo', '--launch'], {
+    ...deps,
+    exec: () => {
+      const [lease] = readGovernorState(stateFile);
+      assert.equal(lease.dispatchId, null);
+      assert.equal(lease.terminalHash, null);
+      throw Object.assign(new Error('Orca exited'), { status: 1, stdout: reply, stderr: '' });
+    }
+  });
+  assert.equal(rejected.exitCode, 1);
+  assert.equal(rejected.result.action, 'launch_rejected');
+  assert.equal(rejected.result.reason, 'orca_launch_rejected');
+  assert.equal(rejected.result.orcaErrorCode, 'selector_not_found');
+  assert.equal(rejected.result.launchExecuted, false);
+  assert.deepEqual(readGovernorState(stateFile), []);
+
+  const followUp = await runLauncher([...worker, '--launch', '--dedup-key', 'unrelated-follow-up'], {
+    ...deps,
+    exec: start
+  });
+  assert.equal(followUp.exitCode, 0);
+  assert.equal(followUp.result.action, 'launched');
+  assert.notEqual(followUp.result.reason, 'orca_caller_identity_unverified');
+});
+
+test('unrecognized Orca refusal with explicit zero-effect message releases the provisional lease', async (t) => {
+  const { deps, env, stateFile } = fixture(t);
+  env.ORCA_AGENT_SESSION_ID = session;
+  const start = deps.exec;
+  const reply = JSON.stringify({
+    ok: false,
+    error: {
+      code: 'future_precheck_refusal',
+      message: 'Target precheck failed. Nothing was started; no effects were applied.'
+    },
+    _meta: { runtimeId: 'active-runtime' }
+  });
+  const rejected = await runLauncher([...worker, '--launch', '--dedup-key', 'zero-effect-refusal'], {
+    ...deps,
+    exec: () => {
+      throw Object.assign(new Error('Orca exited'), { status: 1, stdout: reply, stderr: '' });
+    }
+  });
+  assert.equal(rejected.exitCode, 1);
+  assert.equal(rejected.result.action, 'launch_rejected');
+  assert.equal(rejected.result.reason, 'orca_launch_rejected');
+  assert.equal(rejected.result.orcaErrorCode, 'future_precheck_refusal');
+  assert.equal(rejected.result.launchExecuted, false);
+  assert.deepEqual(readGovernorState(stateFile), []);
+
+  const followUp = await runLauncher([...worker, '--launch', '--dedup-key', 'after-zero-effect'], {
+    ...deps,
+    exec: start
+  });
+  assert.equal(followUp.exitCode, 0);
+  assert.equal(followUp.result.action, 'launched');
+});
+
+test('unrecognized Orca error with live runtimeId and no zero-effect guarantee retains the provisional lease', async (t) => {
+  const { deps, env, stateFile } = fixture(t);
+  env.ORCA_AGENT_SESSION_ID = session;
+  const reply = JSON.stringify({
+    ok: false,
+    error: {
+      code: 'internal_error',
+      message: 'Unexpected runtime failure while dispatching worker.'
+    },
+    _meta: { runtimeId: 'active-runtime' }
+  });
+  const unconfirmed = await runLauncher([...worker, '--launch', '--dedup-key', 'ambiguous-internal-error'], {
+    ...deps,
+    exec: () => {
+      throw Object.assign(new Error('Orca exited'), { status: 1, stdout: reply, stderr: '' });
+    }
+  });
+  assert.equal(unconfirmed.exitCode, 1);
+  assert.equal(unconfirmed.result.action, 'launch_unconfirmed');
+  assert.equal(unconfirmed.result.reason, 'orca_start_unconfirmed');
+  assert.equal(unconfirmed.result.launchExecuted, true);
+  assert.equal(unconfirmed.result.orcaErrorCode, undefined);
+  const [lease] = readGovernorState(stateFile);
+  assert.equal(lease.id, unconfirmed.result.leaseId);
+  assert.equal(lease.dispatchId, null);
+  assert.equal(lease.terminalHash, null);
+
+  const followUp = await runLauncher([...worker, '--launch', '--dedup-key', 'blocked-follow-up'], {
+    ...deps,
+    exec: assert.fail
+  });
+  assert.equal(followUp.result.action, 'recursion_blocked');
+  assert.equal(followUp.result.reason, 'orca_caller_identity_unverified');
+});
+
 test('offload uses exactly the file bytes that passed local inspection', async (t) => {
   const { cwd, deps, launches } = fixture(t);
   const file = join(cwd, 'spec');
