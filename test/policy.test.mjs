@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { statSync, readFileSync } from 'node:fs';
 import { defaultConfig, normalizeConfig, readConfig, saveConfig, writeAtomicState } from '../src/core/config.mjs';
-import { ASTRA, DEEPSEEK_FREE, FABLE, NEON, OPUS, SONNET, SOL, LUNA, MODEL_POLICY } from '../src/core/catalog.mjs';
+import { ASTRA, DEEPSEEK_FREE, FABLE, HYDROGEN, NEON, OPUS, SONNET, SOL, LUNA, MODEL_POLICY } from '../src/core/catalog.mjs';
 import { governWorkers, resolveOverride, evaluateQuotas, activeHostCount, modelCounts } from '../src/core/governor.mjs';
 import { evaluateLaunchHook } from '../src/core/launch-hook.mjs';
 import { fixture, session, peer, rates } from './fixtures.mjs';
@@ -68,7 +68,21 @@ test('all catalog entries validate exactly their own efforts', () => {
   assert.equal(resolveOverride('untrusted/model'), null);
 });
 
-test('old allowlists still load and OpenCode overrides preserve the provider prefix', () => {
+test('old allowlists still load and OpenCode overrides preserve the provider prefix', (t) => {
+  const { configFile, env } = fixture(t);
+  writeAtomicState(configFile, {
+    policy: {
+      allowlistedOverrides: {
+        [NEON]: ['low', 'medium', 'high', 'xhigh'],
+        [HYDROGEN]: ['low', 'medium', 'high', 'xhigh']
+      }
+    }
+  });
+  const migrated = readConfig(env);
+  assert.deepEqual(migrated.policy.allowlistedOverrides[NEON], ['low', 'medium', 'high']);
+  assert.deepEqual(migrated.policy.allowlistedOverrides[HYDROGEN], ['low', 'medium', 'high']);
+  assert.equal(resolveOverride(NEON + ':xhigh', migrated.policy.allowlistedOverrides), null);
+  assert.equal(resolveOverride(HYDROGEN + ':xhigh', migrated.policy.allowlistedOverrides), null);
   const config = normalizeConfig({ policy: { allowlistedOverrides: { [NEON]: ['low', 'medium', 'high'] } } });
   assert.equal(resolveOverride(NEON + ':high', config.policy.allowlistedOverrides).effort, 'high');
   const allowlist = defaultConfig().policy.allowlistedOverrides;

@@ -67,7 +67,7 @@ function preferences(tier, heavyCoding) {
   const light = [tuple(SONNET, 'medium'), tuple(HYDROGEN, 'high')];
   const cursor = [tuple(CURSOR)];
   if (tier === 'fable_complex') return [[tuple(FABLE, 'max'), tuple(ASTRA, 'max')]];
-  if (tier === 'neon_coord') return [[tuple(NEON, 'xhigh')], [code[2]], code.slice(0, 2), cursor];
+  if (tier === 'neon_coord') return [[tuple(NEON, 'high')], code.slice(0, 2), cursor];
   if (tier === 'fast_inference') return [[tuple(DEEPSEEK_FREE)], ...light.map((pick) => [pick]), [tuple(LUNA, 'medium')]];
   if (heavyCoding >= 0.6) {
     return [code, [tuple(SONNET, 'high')], [tuple(HYDROGEN, 'high')], [tuple(LUNA, 'high')], cursor];

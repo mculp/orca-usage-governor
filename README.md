@@ -49,12 +49,12 @@ Run from an Orca worktree or pass `--repo`. Use `--origin` for attribution and `
 | `fast_inference` | Quick summaries, blurbs, log triage, lookup and extraction | OpenCode DeepSeek V4.1 Flash Free | Sonnet medium, Hydrogen high, Luna medium |
 | `gpt_routine` | Light implementation and maintenance | Sonnet medium or Hydrogen high | Code-writing group, Luna medium, Cursor default |
 | `gpt_routine` | Code writing at a heavy-coding score of 0.6 or above | Opus medium, Sol xhigh or Neon high | Sonnet high, Hydrogen high, Luna high, Cursor default |
-| `neon_coord` | Orchestration, writing, cross-lane coordination or architecture review | Neon xhigh | Neon high, then Opus medium or Sol xhigh, then Cursor default |
+| `neon_coord` | Orchestration, writing, cross-lane coordination or architecture review | Neon high | Opus medium or Sol xhigh, then Cursor default |
 | `fable_complex` | Intensive 3D art such as Blender sculpting, hero viewmodels, character rigs, custom shaders or look development | Fable max or Astra max | Defer when both are unable to run |
 
 Use `--fast` or `--tier fast_inference` on `select`, `worker`, `agent` or `retry`. MCP `governor_select` and `governor_launch` accept `fast: true`, `isFast: true`, or `tier: "fast_inference"`. OpenCode DeepSeek Free uses a zero-cost, zero-retention pool. The governor checks for the OpenCode binary on local PATH. Set `hosts.<name>.opencodeAvailable` to `true` on a paired host after confirming the CLI and model are installed there.
 
-Models in a balanced group rank by the percentage of quota remaining per day until reset, adjusted for lanes already assigned. The governor favors a peer with at least 30% quota remaining when Codex paid overage is enabled and Codex has less than 20% weekly quota left. Admission stops at 90% five-hour usage and 95% long-window usage, tightened to 90% weekly for Codex with paid overage enabled. The default Fable cap is one concurrent session. An occupied Fable slot leaves Astra available for intensive 3D work. Ordinary 3D buildings and props follow routine routing.
+Models in a balanced group rank by the percentage of quota remaining per day until reset, adjusted for lanes already assigned. The governor favors a peer with at least 30% quota remaining when Codex paid overage is enabled and Codex has less than 20% weekly quota left. Admission stops at 90% five-hour usage and 95% long-window usage, tightened to 90% weekly for Codex with paid overage enabled. The default Fable cap is one concurrent session. An occupied Fable slot leaves Astra available for intensive 3D work. Ordinary 3D buildings and props follow routine routing. Antigravity Gemini models are capped at `high` effort because Orca rejects `xhigh` on Antigravity worker launches.
 
 ## Configure policy and paired hosts
 

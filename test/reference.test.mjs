@@ -357,7 +357,7 @@ test('routing covers all tiers, heavy threshold and the legacy xhigh flag', asyn
     ['fast_inference', 0, DEEPSEEK_FREE, null],
     ['gpt_routine', 0.59, SONNET, 'medium'],
     ['gpt_routine', 0.6, OPUS, 'medium'],
-    ['neon_coord', 0, NEON, 'xhigh'],
+    ['neon_coord', 0, NEON, 'high'],
     ['fable_complex', 0, ASTRA, 'max']
   ]) {
     const decision = await select(undefined, { fetch: respond(tier, 1, heavy) });
@@ -390,11 +390,12 @@ test('routing covers all tiers, heavy threshold and the legacy xhigh flag', asyn
   }
 });
 
-test('Antigravity Gemini overrides accept low, medium, high and xhigh', () => {
+test('Antigravity Gemini overrides cap effort at high and reject xhigh', () => {
   for (const model of ['gemini-4-neon', 'gemini-4-hydrogen']) {
     const id = `antigravity/${model}`;
     assert.equal(resolveOverride(id).effort, 'high');
-    for (const effort of ['low', 'medium', 'high', 'xhigh']) assert.equal(resolveOverride(`${id}:${effort}`).effort, effort);
+    for (const effort of ['low', 'medium', 'high']) assert.equal(resolveOverride(`${id}:${effort}`).effort, effort);
+    assert.equal(resolveOverride(`${id}:xhigh`), null);
     assert.equal(resolveOverride(`${id}:max`), null);
   }
 });
