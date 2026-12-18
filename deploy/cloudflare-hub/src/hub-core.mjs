@@ -56,7 +56,7 @@ export async function authorizeHubRequest(request, env, serve) {
   return serve(request, route);
 }
 
-export function createSqliteStore(storage, { detailLimit = 400 } = {}) {
+export function createSqliteStore(storage, { detailLimit = 500 } = {}) {
   const sql = storage.sql;
   sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
   sql.exec('CREATE TABLE IF NOT EXISTS commit_details (sha TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, json TEXT NOT NULL)');

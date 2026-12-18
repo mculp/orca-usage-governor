@@ -65,11 +65,28 @@ class TestElement {
     this.attrs = new Map();
     this.listeners = new Map();
     this.dataset = {};
+    this.value = '';
+    this.hidden = false;
+    this.classes = new Set();
     this.style = { setProperty: (key, value) => { this.style[key] = value; } };
-    this.classList = { add() {}, toggle() {} };
+    this.classList = {
+      add: (...names) => { for (const n of names) this.classes.add(n); },
+      remove: (...names) => { for (const n of names) this.classes.delete(n); },
+      toggle: (name, force) => {
+        const on = force === undefined ? !this.classes.has(name) : Boolean(force);
+        if (on) this.classes.add(name); else this.classes.delete(name);
+        return on;
+      },
+      contains: (name) => this.classes.has(name)
+    };
     this.isConnected = true;
   }
-  setAttribute(key, value) { this.attrs.set(key, value); }
+  setAttribute(key, value) {
+    this.attrs.set(key, value);
+    if (key === 'class') this.classes = new Set(String(value).split(/\s+/).filter(Boolean));
+    if (key === 'value') this.value = String(value);
+  }
+  getAttribute(key) { return this.attrs.get(key) ?? null; }
   append(...nodes) {
     for (const node of nodes) if (node instanceof TestElement) node.parent = this;
     this.children.push(...nodes);
@@ -87,7 +104,9 @@ class TestElement {
   }
   querySelectorAll(selector) {
     return this.children.filter((node) => node instanceof TestElement).flatMap((node) => {
-      const matches = selector.startsWith('.') ? node.attrs.get('class')?.split(' ').includes(selector.slice(1)) : node.tag === selector;
+      const matches = selector.startsWith('.')
+        ? (node.attrs.get('class')?.split(' ').includes(selector.slice(1)) || node.classes.has(selector.slice(1)))
+        : node.tag === selector;
       return [...(matches ? [node] : []), ...node.querySelectorAll(selector)];
     });
   }
@@ -98,14 +117,27 @@ class TestElement {
   get textContent() { return this.children.map((node) => node instanceof TestElement ? node.textContent : node).join(' '); }
 }
 
-function browser(fetch, now = Date.now) {
+function browser(fetch, now = Date.now, { search = '', pathname = '/' } = {}) {
   const fields = new Proxy({}, { get: (target, key) => target[key] ??= new TestElement('div') });
+  const location = { pathname, search, hash: '' };
+  const historyCalls = [];
+  const history = {
+    replaceState: (_state, _title, url) => {
+      historyCalls.push(url);
+      const parsed = new URL(url, 'https://example.test');
+      location.pathname = parsed.pathname;
+      location.search = parsed.search;
+      location.hash = parsed.hash;
+    }
+  };
   const context = {
-    fields, document: { documentElement: new TestElement('html'), createElement: (tag) => new TestElement(tag),
+    fields, location, history, URLSearchParams,
+    document: { documentElement: new TestElement('html'), hidden: false, title: 'Commit Pulse · Usage Governor',
+      createElement: (tag) => new TestElement(tag),
       createElementNS: (_, tag) => new TestElement(tag),
       querySelectorAll: () => fields.pgrid.querySelectorAll('time').filter((node) => 'ts' in node.dataset) },
     Date: class extends Date { static now() { return now(); } },
-    window: { matchMedia: () => ({ matches: true }) }, Node: TestElement, Element: TestElement,
+    window: { matchMedia: () => ({ matches: true }), scrollY: 0 }, Node: TestElement, Element: TestElement,
     EventSource: class {
       static CLOSED = 2;
       listeners = new Map();
@@ -118,16 +150,19 @@ function browser(fetch, now = Date.now) {
     $ = fields;
     renderTimeline = () => {};
     renderProjects = () => {};
-    globalThis.ui = { S, buildCommit, matches, toggleDrawer, upsertCommit, connect, keyOf, applySnapshot, tick,
+    globalThis.ui = { S, buildCommit, matches, matchesRange, matchesType, toggleDrawer, upsertCommit, connect, keyOf,
+      applySnapshot, tick, readUrlState, syncUrl, setRange, setCustomRange, setProject, focusProject, setAuthor,
+      setType, setModel, setStatus, toggleSet, clearFilters, renderKpis, renderFilters, renderFocus, parseLocalDate,
+      computeStatsFor, onCommit,
       projectCard: (p) => {
-        const card = buildProjectCard(p);
+        const card = S.pcards.get(p.key) || buildProjectCard(p);
         fillProjectCard(card, p, {});
         fields.pgrid.replaceChildren(card.el);
         return card.el;
       } };
   })();`;
   new Script(script).runInNewContext(context);
-  return { ...context.ui, fields };
+  return { ...context.ui, fields, location, historyCalls };
 }
 
 test('live PR updates render all contributor badges and reasons, keep the drawer open, and enable secondary filters', async () => {
@@ -330,4 +365,292 @@ test('local and public feeds with no private activity keep the standard Commits 
   assert.equal(fields.kpiCommits.attrs.get('aria-label'), '2');
   assert.doesNotMatch(fields.kpiCommitsFoot.textContent, /private/i);
   assert.equal(fields.timelineNote.hidden, false);
+});
+
+test('view controls markup and responsive mobile CSS include time periods, facet selects, toggle and reset', () => {
+  for (const id of ['viewbar', 'range-filter', 'custom-range', 'range-from', 'range-to',
+    'filters-toggle', 'reset-filters', 'facets-panel', 'repo-filter', 'author-filter', 'type-filter', 'model-filter',
+    'kpi-commits-scope', 'kpi-projects-scope']) {
+    assert.match(html, new RegExp(`id="${id}"`), `index.html missing #${id}`);
+  }
+  assert.ok(html.indexOf('id="viewbar"') < html.indexOf('id="kpis"'), 'viewbar must appear directly above #kpis');
+  assert.match(css, /@media \(max-width: 680px\)/);
+  assert.match(css, /\.viewbar\.is-facets-open \.facets-panel/);
+  assert.match(css, /\.range-seg button \{[^}]*min-height:\s*40px/);
+  assert.match(css, /\.focus-row \{[^}]*flex-wrap:\s*wrap/);
+});
+
+test('time period ranges, custom local-day bounds, and all commit type/author/model/repo facets filter accurately', () => {
+  const now = new Date(2026, 3, 15, 14, 0, 0, 0).getTime();
+  const iso = (ms) => new Date(ms).toISOString();
+  const { S, fields, applySnapshot, matches, setRange, setCustomRange, setAuthor, setType, setModel, setProject,
+    focusProject, clearFilters, projectCard } = browser(undefined, () => now);
+
+  const repoA = 'github:example/alpha';
+  const repoB = 'github:example/beta';
+  const commits = [
+    {
+      sha: '1'.repeat(40), projectKey: repoA, projectName: 'Alpha', authorName: 'Alice',
+      subject: 'feat: add custom range bar (#12)', prNumber: 12, isMain: true, isMerge: false,
+      committedAt: iso(now - 20 * 60e3), originHost: 'primary', sourceHosts: ['primary'],
+      provenance: { status: 'governed', harness: 'codex', model: 'gpt-5.4', overrideUsed: false, autoOffloaded: false }
+    },
+    {
+      sha: '2'.repeat(40), projectKey: repoA, projectName: 'Alpha', authorName: 'Bob',
+      subject: 'fix: harden auth check', prNumber: null, isMain: false, isMerge: true,
+      committedAt: iso(now - 6 * 3600e3), originHost: 'paired', sourceHosts: ['primary', 'paired'],
+      provenance: {
+        status: 'governed', harness: 'claude', model: 'claude-opus-5-5', overrideUsed: true, autoOffloaded: true,
+        matchSource: 'pr_merge_rollup', mergedPr: { number: 14, multiModel: true },
+        contributors: [
+          { status: 'governed', harness: 'claude', model: 'claude-opus-5-5', overrideUsed: true, autoOffloaded: true },
+          { status: 'governed', harness: 'antigravity', model: 'gemini-4-neon' }
+        ]
+      }
+    },
+    {
+      sha: '3'.repeat(40), projectKey: repoB, projectName: 'Beta', authorName: 'Alice',
+      subject: 'add metrics panel', prNumber: null, isMain: true, isMerge: false,
+      committedAt: iso(now - 5 * 86400e3), originHost: 'primary', sourceHosts: ['primary'],
+      provenance: { status: 'manual' }
+    },
+    {
+      sha: '4'.repeat(40), projectKey: repoB, projectName: 'Beta', authorName: 'Cara',
+      subject: 'harden parser edge cases', prNumber: null, isMain: false, isMerge: false,
+      committedAt: iso(now - 20 * 86400e3), originHost: 'primary', sourceHosts: ['primary'],
+      provenance: { status: 'not_recorded' }
+    },
+    {
+      sha: '5'.repeat(40), projectKey: repoB, projectName: 'Beta', authorName: 'Cara',
+      subject: 'chore: archive old script', prNumber: null, isMain: true, isMerge: false,
+      committedAt: iso(new Date(2026, 2, 1, 12, 0, 0, 0).getTime()), originHost: 'primary', sourceHosts: ['primary'],
+      provenance: { status: 'manual' }
+    }
+  ];
+  const projects = [
+    { key: repoA, name: 'Alpha', lastCommitAt: commits[0].committedAt, commits1h: 1, commits24h: 2, commits7d: 2, commits30d: 2,
+      summary: { mode: 'codex', text: 'Alpha summary preserved.' } },
+    { key: repoB, name: 'Beta', lastCommitAt: commits[2].committedAt, commits1h: 0, commits24h: 0, commits7d: 1, commits30d: 2,
+      summary: { mode: 'codex', text: 'Beta summary preserved.' } }
+  ];
+  const stats = {
+    totalCommitsLoaded: 5, commits1h: 1, commits24h: 2, commits7d: 3, commits30d: 4, activeProjects24h: 1,
+    governedCount: 2, manualCount: 2, ungovernedAgentCount: 0, notRecordedCount: 1, offloadedCount: 1,
+    harnessBreakdown: [{ key: 'codex', count: 1 }, { key: 'claude', count: 1 }, { key: 'manual', count: 2 }, { key: 'not_recorded', count: 1 }]
+  };
+  applySnapshot({ revision: 1, generatedAt: iso(now), projects, commits, stats,
+    hosts: [{ id: 'local', label: 'Primary', online: true }, { id: 'paired', label: 'Paired', online: true }] });
+
+  // Time period slicing + local KPI reactivity
+  assert.equal(fields.kpiCommitsScope.textContent, '24h');
+  assert.equal(fields.kpiCommits.attrs.get('aria-label'), '2');
+  assert.equal(fields.resetFilters.hidden, true);
+
+  setRange('1h');
+  assert.deepEqual(commits.filter((c) => matches(c)).map((c) => c.sha[0]), ['1']);
+  assert.equal(fields.kpiCommitsScope.textContent, '1h');
+  assert.equal(fields.kpiCommits.attrs.get('aria-label'), '1');
+  assert.equal(fields.kpiProjects.attrs.get('aria-label'), '1');
+  assert.equal(fields.resetFilters.hidden, false);
+
+  setRange('7d');
+  assert.deepEqual(commits.filter((c) => matches(c)).map((c) => c.sha[0]), ['1', '2', '3']);
+  assert.equal(fields.kpiCommitsScope.textContent, '7d');
+  assert.equal(fields.kpiCommits.attrs.get('aria-label'), '3');
+  assert.equal(fields.kpiProjects.attrs.get('aria-label'), '2');
+
+  setRange('30d');
+  assert.deepEqual(commits.filter((c) => matches(c)).map((c) => c.sha[0]), ['1', '2', '3', '4']);
+  assert.equal(fields.kpiCommitsScope.textContent, '30d');
+  assert.equal(fields.kpiCommits.attrs.get('aria-label'), '4');
+
+  // Custom local calendar date bounds: 00:00:00.000 start through 23:59:59.999 end
+  setCustomRange('2026-03-01', '2026-03-01');
+  assert.equal(fields.customRange.hidden, false);
+  assert.equal(fields.kpiCommitsScope.textContent, 'Custom');
+  assert.deepEqual(commits.filter((c) => matches(c)).map((c) => c.sha[0]), ['5']);
+  const dayStart = { ...commits[4], committedAt: new Date(2026, 2, 1, 0, 0, 0, 0).toISOString() };
+  const beforeStart = { ...commits[4], committedAt: new Date(2026, 1, 28, 23, 59, 59, 999).toISOString() };
+  const dayEnd = { ...commits[4], committedAt: new Date(2026, 2, 1, 23, 59, 59, 999).toISOString() };
+  const afterEnd = { ...commits[4], committedAt: new Date(2026, 2, 2, 0, 0, 0, 0).toISOString() };
+  assert.equal(matches(dayStart), true);
+  assert.equal(matches(beforeStart), false);
+  assert.equal(matches(dayEnd), true);
+  assert.equal(matches(afterEnd), false);
+
+  clearFilters();
+  assert.equal(fields.customRange.hidden, true);
+  assert.equal(fields.resetFilters.hidden, true);
+
+  // Every Type facet predicate
+  const typeCases = [
+    ['pr', ['1', '2']],
+    ['merge', ['2']],
+    ['override', ['2']],
+    ['offloaded', ['2']],
+    ['multi_model', ['2']],
+    ['main', ['1', '3', '5']],
+    ['branch', ['2', '4']],
+    ['feat', ['1', '3']],
+    ['fix', ['2', '4']]
+  ];
+  for (const [type, expected] of typeCases) {
+    setType(type);
+    assert.deepEqual(commits.filter((c) => matches(c)).map((c) => c.sha[0]), expected, `type=${type}`);
+  }
+  clearFilters();
+
+  // Author & secondary contributor Model filters + live KPI & harness recomputation
+  setAuthor('Alice');
+  assert.deepEqual(commits.filter((c) => matches(c)).map((c) => c.sha[0]), ['1', '3']);
+  assert.equal(fields.kpiCommitsScope.textContent, 'Filtered');
+  assert.equal(fields.kpiCommits.attrs.get('aria-label'), '2');
+  assert.match(fields.kpiCommitsFoot.textContent, /2\s+of\s+5\s+loaded/);
+  assert.equal(fields.kpiProjects.attrs.get('aria-label'), '2');
+  assert.equal(fields.kpiGoverned.attrs.get('aria-label'), '1');
+  assert.equal(fields.kpiGovernedPct.textContent, '50%');
+  assert.match(fields.harnessTotal.textContent, /Filtered · 2 of 5/);
+  assert.equal(fields.filtersToggleLabel.textContent, 'Filters · 1');
+
+  // Project card reflects matching count while preserving Last commit & Codex summary
+  const alphaCard = projectCard(projects[0]);
+  assert.equal(alphaCard.querySelector('.num').attrs.get('aria-label'), '1');
+  assert.match(alphaCard.textContent, /Last commit 20m ago/);
+  assert.match(alphaCard.textContent, /Alpha summary preserved/);
+
+  clearFilters();
+  setModel('gemini-4-neon');
+  assert.deepEqual(commits.filter((c) => matches(c)).map((c) => c.sha[0]), ['2']);
+  assert.equal(fields.kpiOffloaded.attrs.get('aria-label'), '1');
+  assert.equal(fields.kpiOffloadedPct.textContent, '100%');
+  assert.equal(fields.authorFilter.children[1].textContent, 'Alice (2)');
+  assert.ok(fields.modelFilter.children.some((opt) => opt.value === 'gemini-4-neon' && /gemini-4-neon \(1\)/.test(opt.textContent)));
+
+  // Bidirectional Project card <-> #repo-filter sync
+  clearFilters();
+  const card = projectCard(projects[0]);
+  setProject(repoA);
+  assert.equal(fields.repoFilter.value, repoA);
+  assert.equal(card.attrs.get('aria-pressed'), 'true');
+  assert.equal(card.classes.has('is-focused'), true);
+  focusProject(repoA);
+  assert.equal(S.filters.project, null);
+  assert.equal(fields.repoFilter.value, '');
+  assert.equal(card.attrs.get('aria-pressed'), 'false');
+  assert.equal(card.classes.has('is-focused'), false);
+});
+
+test('public view period KPIs use multi-period swarmActivity, derive zero private facets, and strip stopwatch', () => {
+  const now = Date.parse('2026-04-02T12:00:00Z');
+  const { fields, applySnapshot, setRange, setAuthor } = browser(undefined, () => now);
+  const pubCommit = {
+    ...hostedCommit, authorName: 'Public Dev', committedAt: new Date(now - 10 * 60e3).toISOString(),
+    provenance: { status: 'governed', harness: 'codex', model: 'gpt-5.4' }
+  };
+  const pubProject = { key: hostedCommit.projectKey, name: 'Ship', lastCommitAt: pubCommit.committedAt,
+    commits1h: 1, commits24h: 2, commits7d: 5, commits30d: 9 };
+  const swarmActivity = {
+    publicCommits1h: 1, privateCommits1h: 2, totalCommits1h: 3,
+    publicCommits24h: 2, privateCommits24h: 4, totalCommits24h: 6,
+    publicCommits7d: 5, privateCommits7d: 10, totalCommits7d: 15,
+    publicCommits30d: 9, privateCommits30d: 21, totalCommits30d: 30,
+    privateActivityWindow: 'active_15m', privateActiveRecently: true
+  };
+  applySnapshot({
+    ...hostedSnapshot, generatedAt: new Date(now).toISOString(),
+    projects: [pubProject], commits: [pubCommit], swarmActivity,
+    stopwatch: [{ id: 'sw-1', label: 'Should stay hidden on public view' }],
+    stats: { totalCommitsLoaded: 1, commits1h: 1, commits24h: 2, commits7d: 5, commits30d: 9, activeProjects24h: 1, governedCount: 1 }
+  });
+
+  assert.equal(fields.swBlock.hidden, true);
+  setRange('1h');
+  assert.equal(fields.kpiCommitsScope.textContent, '1h');
+  assert.equal(fields.kpiCommits.attrs.get('aria-label'), '3');
+  assert.match(fields.kpiCommitsFoot.textContent, /1 public · 2 private \(local only\).*24h 6 total.*Private activity · <15m/);
+
+  setRange('30d');
+  assert.equal(fields.kpiCommitsScope.textContent, '30d');
+  assert.equal(fields.kpiCommits.attrs.get('aria-label'), '30');
+  assert.match(fields.kpiCommitsFoot.textContent, /9 public · 21 private \(local only\).*7d 15 total.*Private activity · <15m/);
+
+  // Facets strictly derived from public snapshot only
+  assert.deepEqual(fields.repoFilter.children.map((o) => o.value), ['', hostedCommit.projectKey]);
+  assert.deepEqual(fields.authorFilter.children.map((o) => o.value), ['', 'Public Dev']);
+  assert.deepEqual(fields.modelFilter.children.map((o) => o.value), ['', 'gpt-5.4']);
+
+  // Applying a facet filter switches KPIs to Filtered mode over loaded public commits
+  setAuthor('Public Dev');
+  assert.equal(fields.kpiCommitsScope.textContent, 'Filtered');
+  assert.equal(fields.kpiCommits.attrs.get('aria-label'), '1');
+  assert.match(fields.kpiCommitsFoot.textContent, /1\s+of\s+1\s+loaded/);
+  assert.doesNotMatch(fields.kpiCommitsFoot.textContent, /private/i);
+});
+
+test('URL query round-trip parses, prunes invalid/private params without leaking, renders all chips, and handles live SSE arrivals', () => {
+  const now = Date.parse('2026-04-02T12:00:00Z');
+  const query = '?range=7d&repo=github:example/private-hidden&author=Ghost&type=pr&model=gpt-5.4&status=governed&harness=codex&host=paired&q=public';
+  const { S, fields, location, readUrlState, applySnapshot, setAuthor, setProject, clearFilters, onCommit } = browser(undefined, () => now, { search: query });
+
+  readUrlState();
+  assert.equal(S.filters.range, '7d');
+  assert.equal(S.filters.project, 'github:example/private-hidden');
+  assert.equal(S.filters.author, 'Ghost');
+  assert.equal(S.filters.type, 'pr');
+  assert.equal(S.filters.model, 'gpt-5.4');
+  assert.equal(S.filters.status, 'governed');
+  assert.equal(S.filters.harness.has('codex'), true);
+  assert.equal(S.filters.host.has('paired'), true);
+  assert.equal(S.filters.q, 'public');
+
+  const c1 = {
+    ...hostedCommit, sha: 'a'.repeat(40), authorName: 'Public Dev', prNumber: 9,
+    committedAt: new Date(now - 30 * 60e3).toISOString(),
+    provenance: { status: 'governed', harness: 'codex', model: 'gpt-5.4' }
+  };
+  applySnapshot({
+    ...hostedSnapshot, generatedAt: new Date(now).toISOString(),
+    projects: [{ key: hostedCommit.projectKey, name: 'Ship', lastCommitAt: c1.committedAt, commits7d: 1 }],
+    commits: [c1]
+  });
+
+  // Unavailable/private repo & author from URL are pruned and removed from URL + chips
+  assert.equal(S.filters.project, null);
+  assert.equal(S.filters.author, '');
+  assert.ok(!location.search.includes('private-hidden'));
+  assert.ok(!location.search.includes('Ghost'));
+  assert.match(location.search, /range=7d/);
+  assert.match(location.search, /type=pr/);
+  assert.match(location.search, /model=gpt-5\.4/);
+  assert.match(location.search, /q=public/);
+
+  // Focus row renders removable chips for every active filter + Clear all
+  setProject(hostedCommit.projectKey);
+  setAuthor('Public Dev');
+  const focusText = fields.focusRow.textContent;
+  for (const label of ['Range:', 'Repo:', 'Author:', 'Type:', 'Model:', 'Status:', 'Harness:', 'Host:', 'Search:', 'Clear all']) {
+    assert.ok(focusText.includes(label), `focusRow missing chip ${label}`);
+  }
+  assert.equal(fields.filtersToggleLabel.textContent, 'Filters · 4');
+
+  // Live SSE commit refreshes facet options without resetting active selection and counts non-matching arrivals in S.hiddenArrivals
+  const hiddenCommit = {
+    ...hostedCommit, sha: 'b'.repeat(40), authorName: 'New Arrival', prNumber: null,
+    subject: 'Different commit', committedAt: new Date(now - 1000).toISOString(),
+    provenance: { status: 'governed', harness: 'claude', model: 'claude-opus-5-5' }
+  };
+  assert.equal(S.hiddenArrivals, 0);
+  onCommit({ commit: hiddenCommit });
+  assert.equal(S.filters.author, 'Public Dev');
+  assert.equal(S.filters.model, 'gpt-5.4');
+  assert.equal(S.hiddenArrivals, 1);
+  assert.ok(fields.authorFilter.children.some((opt) => opt.value === 'New Arrival'));
+  assert.ok(fields.modelFilter.children.some((opt) => opt.value === 'claude-opus-5-5'));
+
+  // Clearing filters removes query string cleanly
+  clearFilters();
+  assert.equal(location.search, '');
+  assert.equal(fields.focusRow.hidden, true);
+  assert.equal(fields.resetFilters.hidden, true);
+  assert.equal(S.hiddenArrivals, 0);
 });

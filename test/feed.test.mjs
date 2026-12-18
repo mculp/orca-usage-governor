@@ -221,30 +221,43 @@ test('scanner excludes checkpoint refs and fills the limit past reachable checkp
   for (const { branches } of scan.commits) assert.deepEqual(branches, ['main']);
 });
 
-test('scanner keeps an independent distinct activity window and ages it with unchanged refs', async (t) => {
+test('scanner keeps an independent distinct 30-day activity window and ages multi-period counts with unchanged refs', async (t) => {
   const { repo } = await fixture(t);
-  const now = Date.parse('2026-01-03T12:00:00Z');
-  const recent = '2026-01-03T00:00:00Z';
-  const env = { ...process.env, GIT_AUTHOR_DATE: recent, GIT_COMMITTER_DATE: recent };
-  const older = await commit(repo, 'Older change', 'sample.txt', '2025-12-31T12:00:00Z');
+  const now = Date.parse('2026-01-31T12:00:00Z');
+  const hourRecent = '2026-01-31T11:30:00Z';
+  const dayRecent = '2026-01-31T00:00:00Z';
+  const env = { ...process.env, GIT_AUTHOR_DATE: dayRecent, GIT_COMMITTER_DATE: dayRecent };
+  const expired = await commit(repo, 'Expired change', 'sample.txt', '2025-12-25T12:00:00Z');
+  const monthOld = await commit(repo, 'Month change', 'sample.txt', '2026-01-12T12:00:00Z');
+  const weekOld = await commit(repo, 'Older change', 'sample.txt', '2026-01-28T12:00:00Z');
   const tree = git(repo, 'rev-parse', 'HEAD^{tree}');
   const shas = [];
   for (let i = 0; i < 65; i++) {
-    shas.push(gitWithEnv(env, repo, 'commit-tree', tree, '-p', shas.at(-1) ?? older, '-m', `Sample change ${i}`));
+    shas.push(gitWithEnv(env, repo, 'commit-tree', tree, '-p', shas.at(-1) ?? weekOld, '-m', `Sample change ${i}`));
   }
-  const checkpoint = gitWithEnv(env, repo, 'commit-tree', tree, '-p', shas.at(-1), '-m', 'orca checkpoint ref=fixture');
+  const latestHour = gitWithEnv({ ...process.env, GIT_AUTHOR_DATE: hourRecent, GIT_COMMITTER_DATE: hourRecent },
+    repo, 'commit-tree', tree, '-p', shas.at(-1), '-m', 'Recent hour change');
+  const checkpoint = gitWithEnv(env, repo, 'commit-tree', tree, '-p', latestHour, '-m', 'orca checkpoint ref=fixture');
   git(repo, 'update-ref', 'refs/heads/main', checkpoint);
-  git(repo, 'update-ref', 'refs/heads/other', shas.at(-1));
+  git(repo, 'update-ref', 'refs/heads/other', latestHour);
 
   const scan = await scanRepo(repo, 60, undefined, now);
   assert.equal(scan.commits.length, 60);
-  assert.equal(scan.commits24h, 65);
-  assert.equal(scan.commits7d, 66);
-  assert.deepEqual(new Set(scan.recentShas.map(({ sha }) => sha)), new Set([...shas, older]));
+  assert.equal(scan.commits1h, 1);
+  assert.equal(scan.commits24h, 66);
+  assert.equal(scan.commits7d, 67);
+  assert.equal(scan.commits30d, 68);
+  assert.ok(!scan.recentShas.some(({ sha }) => sha === expired));
+  assert.deepEqual(new Set(scan.recentShas.map(({ sha }) => sha)), new Set([latestHour, ...shas, weekOld, monthOld]));
   const aged = await scanRepo(repo, 60, scan, now + 86400e3);
   assert.equal(aged.commits, scan.commits);
+  assert.equal(aged.commits1h, 0);
   assert.equal(aged.commits24h, 0);
-  assert.equal(aged.commits7d, 66);
+  assert.equal(aged.commits7d, 67);
+  assert.equal(aged.commits30d, 68);
+  const agedMonth = await scanRepo(repo, 60, aged, now + 15 * 86400e3);
+  assert.equal(agedMonth.commits7d, 0);
+  assert.equal(agedMonth.commits30d, 67);
 });
 
 test('main serves the dashboard and streams Git and provenance updates with bounded history', async (t) => {
@@ -714,9 +727,35 @@ test('rename inference requires verified history and protects owners and separat
 
   const merged = run(left, right, { recentShas: [row(5)] }, [{ ...row(6), projectKey: oldKey, projectName: 'old-repo',
     originHost: 'github', subject: 'GitHub change', branches: ['main'] }]);
+  assert.equal(merged.projects[0].commits1h, 6);
   assert.equal(merged.projects[0].commits24h, 6);
+  assert.equal(merged.projects[0].commits7d, 6);
+  assert.equal(merged.projects[0].commits30d, 6);
+  assert.equal(merged.stats.commits1h, 6);
+  assert.equal(merged.stats.commits24h, 6);
+  assert.equal(merged.stats.commits7d, 6);
+  assert.equal(merged.stats.commits30d, 6);
   assert.equal(merged.distinctWindowCommits.length, 6);
   assert.ok(!JSON.stringify(merged).includes('distinctWindowCommits'));
+
+  const multi = run(
+    [row(1, new Date(now - 20 * 60000).toISOString()), row(2, new Date(now - 5 * 3600e3).toISOString())],
+    [row(1, new Date(now - 20 * 60000).toISOString()), row(3, new Date(now - 3 * 86400e3).toISOString())],
+    { recentShas: [row(4, new Date(now - 18 * 86400e3).toISOString()), row(5, new Date(now - 35 * 86400e3).toISOString())] },
+    [{ ...row(6, new Date(now - 10 * 86400e3).toISOString()), projectKey: oldKey, projectName: 'old-repo',
+      originHost: 'github', subject: 'GitHub 10d change', branches: ['main'] }]
+  );
+  assert.equal(multi.projects[0].commits1h, 1);
+  assert.equal(multi.projects[0].commits24h, 2);
+  assert.equal(multi.projects[0].commits7d, 3);
+  assert.equal(multi.projects[0].commits30d, 5);
+  assert.equal(multi.stats.commits1h, 1);
+  assert.equal(multi.stats.commits24h, 2);
+  assert.equal(multi.stats.commits7d, 3);
+  assert.equal(multi.stats.commits30d, 5);
+  assert.equal(multi.distinctWindowCommits.length, 5);
+  assert.equal(multi.projects[0].sparkline7d.reduce((a, b) => a + b), 3);
+  assert.ok(!/distinctWindowCommits|recentShas/.test(JSON.stringify(multi)));
 });
 
 test('collector joins paired Orca session facts with primary decisions and verifies reported Git prefixes', async (t) => {

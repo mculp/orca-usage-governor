@@ -46,6 +46,33 @@
     { key: 'ungoverned_agent', label: 'Ungoverned', optional: true },
     { key: 'not_recorded', label: 'Not Recorded' },
   ];
+  const STATUS_LABELS = Object.fromEntries(STATUS_FILTERS.map((f) => [f.key, f.label]));
+  const VALID_STATUSES = new Set(STATUS_FILTERS.map((f) => f.key));
+  const VALID_HARNESSES = new Set(ORDER.filter((k) => !STATUSES.includes(k)));
+  const RANGE_FILTERS = [
+    { key: '1h', label: '1h', ms: 3600e3 },
+    { key: '24h', label: '24h', ms: 86400e3 },
+    { key: '7d', label: '7d', ms: 7 * 86400e3 },
+    { key: '30d', label: '30d', ms: 30 * 86400e3 },
+    { key: 'all', label: 'All', ms: null },
+    { key: 'custom', label: 'Custom', ms: null },
+  ];
+  const RANGE_KEYS = new Set(RANGE_FILTERS.map((r) => r.key));
+  const TYPE_FILTERS = [
+    { key: 'all', label: 'All types' },
+    { key: 'pr', label: 'Pull requests' },
+    { key: 'merge', label: 'Merge commits' },
+    { key: 'override', label: 'Model overrides' },
+    { key: 'offloaded', label: 'Auto-offloaded' },
+    { key: 'multi_model', label: 'Multi-model' },
+    { key: 'main', label: 'Main branch' },
+    { key: 'branch', label: 'Feature branches' },
+    { key: 'feat', label: 'Features' },
+    { key: 'fix', label: 'Fixes' },
+  ];
+  const TYPE_KEYS = new Set(TYPE_FILTERS.map((t) => t.key));
+  const TYPE_LABELS = Object.fromEntries(TYPE_FILTERS.map((t) => [t.key, t.label]));
+  const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
   const GROUPS = [
     { key: 'now', label: 'Just now' },
     { key: 'today', label: 'Today' },
@@ -65,7 +92,12 @@
     swarmActivity: null,
     projects: new Map(),
     commits: new Map(),
-    filters: { q: '', harness: new Set(), host: new Set(), status: 'all', project: null },
+    filters: {
+      q: '', harness: new Set(), host: new Set(), status: 'all', project: null,
+      range: 'all', from: '', to: '', author: '', type: 'all', model: '',
+    },
+    facetsOpen: false,
+    urlPendingReconcile: false,
     detail: new Map(),
     cards: new Map(),
     pcards: new Map(),
@@ -178,6 +210,18 @@
   const dayOf = (iso) => new Date(ts(iso)).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
   const fullDate = (iso) => (ts(iso) ? new Date(ts(iso)).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '—');
   const startOfDay = (t) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
+  function parseLocalDate(str, endOfDay = false) {
+    const m = DATE_RE.exec(String(str || '').trim());
+    if (!m) return null;
+    const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    const dt = endOfDay ? new Date(y, mo - 1, d, 23, 59, 59, 999) : new Date(y, mo - 1, d, 0, 0, 0, 0);
+    if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
+    return dt.getTime();
+  }
+  function formatLocalDate(ms) {
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
   function groupOf(iso, now = Date.now()) {
     const t = ts(iso);
     if (now - t < 10 * 60e3) return 'now';
@@ -240,34 +284,130 @@
     return set;
   };
 
-  function computeStats() {
-    const list = [...S.commits.values()];
-    const now = Date.now();
+  function commitModels(c) {
+    const out = new Set();
+    for (const p of provenancesOf(c)) {
+      const m = p?.model || p?.modelId;
+      if (typeof m === 'string' && m.trim()) out.add(m.trim());
+    }
+    if (!out.size) {
+      const m = c.provenance?.model || c.provenance?.modelId;
+      if (typeof m === 'string' && m.trim()) out.add(m.trim());
+    }
+    return [...out];
+  }
+
+  function rangeBounds(now = Date.now()) {
+    const r = S.filters.range;
+    if (r === '1h') return { start: now - 3600e3, end: null };
+    if (r === '24h') return { start: now - 86400e3, end: null };
+    if (r === '7d') return { start: now - 7 * 86400e3, end: null };
+    if (r === '30d') return { start: now - 30 * 86400e3, end: null };
+    if (r === 'custom') {
+      return {
+        start: parseLocalDate(S.filters.from, false),
+        end: parseLocalDate(S.filters.to, true),
+      };
+    }
+    return { start: null, end: null };
+  }
+
+  function matchesRange(c, now = Date.now()) {
+    const { start, end } = rangeBounds(now);
+    if (start == null && end == null) return true;
+    const t = ts(c.committedAt);
+    if (!t) return false;
+    if (start != null && t < start) return false;
+    if (end != null && t > end) return false;
+    return true;
+  }
+
+  function matchesType(c, type) {
+    if (!type || type === 'all') return true;
+    const p = c.provenance || {};
+    const subj = String(c.subject || '').trim().toLowerCase();
+    switch (type) {
+      case 'pr': return c.prNumber != null || p.matchSource === 'pr_merge_rollup';
+      case 'merge': return c.isMerge === true;
+      case 'override': return p.overrideUsed === true || provenancesOf(c).some((x) => x.overrideUsed === true);
+      case 'offloaded': return p.autoOffloaded === true || provenancesOf(c).some((x) => x.autoOffloaded === true);
+      case 'multi_model': return (Array.isArray(p.contributors) && p.contributors.length > 1) || p.mergedPr?.multiModel === true;
+      case 'main': return c.isMain === true;
+      case 'branch': return !c.isMain;
+      case 'feat': return subj.startsWith('feat') || subj.startsWith('add ');
+      case 'fix': return subj.startsWith('fix') || subj.startsWith('harden ');
+      default: return true;
+    }
+  }
+
+  function customRangeText() {
+    const { from, to } = S.filters;
+    if (from && to) return `${from} – ${to}`;
+    if (from) return `From ${from}`;
+    if (to) return `Until ${to}`;
+    return 'Custom';
+  }
+
+  const hasFacetFilter = () => !!(
+    S.filters.q || S.filters.harness.size || S.filters.host.size ||
+    S.filters.status !== 'all' || S.filters.project ||
+    S.filters.author || S.filters.type !== 'all' || S.filters.model
+  );
+  const hasNonProjectFacetFilter = () => !!(
+    S.filters.q || S.filters.harness.size || S.filters.host.size ||
+    S.filters.status !== 'all' ||
+    S.filters.author || S.filters.type !== 'all' || S.filters.model
+  );
+  const anyFilter = () => hasFacetFilter() || S.filters.range !== 'all';
+  const activeFacetCount = () =>
+    Number(Boolean(S.filters.project)) +
+    Number(Boolean(S.filters.author)) +
+    Number(S.filters.type !== 'all') +
+    Number(Boolean(S.filters.model));
+
+  function computeStatsFor(list, now = Date.now()) {
     const st = {
-      totalCommitsLoaded: list.length, commits24h: 0, commits7d: 0, activeProjects24h: 0,
-      governedCount: 0, manualCount: 0, ungovernedAgentCount: 0, notRecordedCount: 0, offloadedCount: 0, overrideCount: 0,
+      totalCommitsLoaded: list.length,
+      commits1h: 0, commits24h: 0, commits7d: 0, commits30d: 0,
+      activeProjects: 0, activeProjects24h: 0,
+      governedCount: 0, manualCount: 0, ungovernedAgentCount: 0, notRecordedCount: 0,
+      offloadedCount: 0, overrideCount: 0,
       harnessBreakdown: [],
     };
-    const active = new Set();
+    const allProjects = new Set();
+    const active24h = new Set();
     const mix = new Map();
+    const pairedHosts = new Set(S.hosts.filter((x) => x.id !== 'local' && x.id !== 'primary')
+      .flatMap((x) => [x.id, x.label]).filter(Boolean));
     for (const c of list) {
+      if (c.projectKey) allProjects.add(c.projectKey);
       const t = ts(c.committedAt);
-      if (now - t < 86400e3) { st.commits24h++; active.add(c.projectKey); }
-      if (now - t < 7 * 86400e3) st.commits7d++;
+      if (t) {
+        const age = now - t;
+        if (age <= 3600e3) st.commits1h++;
+        if (age <= 86400e3) { st.commits24h++; if (c.projectKey) active24h.add(c.projectKey); }
+        if (age <= 7 * 86400e3) st.commits7d++;
+        if (age <= 30 * 86400e3) st.commits30d++;
+      }
       const k = classKey(c);
       if (k === 'manual') st.manualCount++;
       else if (k === 'ungoverned_agent') st.ungovernedAgentCount++;
       else if (k === 'not_recorded') st.notRecordedCount++;
       else st.governedCount++;
       const governed = provenancesOf(c).filter((p) => p.status === 'governed');
-      if (governed.some((p) => p.autoOffloaded)) st.offloadedCount++;
-      if (governed.some((p) => p.overrideUsed)) st.overrideCount++;
+      if (governed.some((p) => p.autoOffloaded === true || p.placement === 'paired' ||
+        (!c.provenance?.mergedPr && (c.originHost === 'paired' || pairedHosts.has(c.originHost))))) {
+        st.offloadedCount++;
+      }
+      if (governed.some((p) => p.overrideUsed === true)) st.overrideCount++;
       mix.set(k, (mix.get(k) || 0) + 1);
     }
-    st.activeProjects24h = active.size;
+    st.activeProjects = allProjects.size;
+    st.activeProjects24h = active24h.size;
     st.harnessBreakdown = [...mix].map(([key, count]) => ({ key, label: labelFor(key), count }));
     return st;
   }
+  const computeStats = () => computeStatsFor([...S.commits.values()]);
   const stats = () => S.stats || computeStats();
 
   // ── Tooltip ────────────────────────────────────────────────────────────────
@@ -410,40 +550,125 @@
   }
 
   function renderKpis() {
-    const st = stats();
-    const total = st.totalCommitsLoaded || 0;
-    const swarm = S.publicView && S.swarmActivity;
-    if (swarm && (swarm.privateCommits24h > 0 || swarm.privateCommits7d > 0)) {
-      const windowLabel = { active_15m: '<15m', active_1h: '<1h', active_6h: '<6h', active_24h: 'today' }[swarm.privateActivityWindow];
-      odo($.kpiCommits, swarm.totalCommits24h);
+    const all = [...S.commits.values()];
+    const filteredMode = hasFacetFilter() || S.filters.range === 'custom';
+    if (filteredMode) {
+      const matched = all.filter((c) => matches(c));
+      const fst = computeStatsFor(matched);
+      const scopeLabel = hasFacetFilter() ? 'Filtered' : 'Custom';
+      $.kpiCommitsScope.textContent = scopeLabel;
+      $.kpiProjectsScope.textContent = scopeLabel;
+      odo($.kpiCommits, fst.totalCommitsLoaded);
+      const rangeNote = S.filters.range === 'custom' ? ` · ${customRangeText()}`
+        : S.filters.range !== 'all' ? ` · ${S.filters.range}` : '';
       $.kpiCommitsFoot.replaceChildren(
-        h('div', { text: `${fmtInt(swarm.publicCommits24h)} public · ${fmtInt(swarm.privateCommits24h)} private (local only)` }),
-        h('div', { class: 'swarm-week' }, `7d ${fmtInt(swarm.totalCommits7d)} total`,
-          windowLabel ? h('span', { class: 'swarm-badge', text: `Private activity · ${windowLabel}` }) : null));
-    } else {
-      odo($.kpiCommits, st.commits24h || 0);
-      $.kpiCommitsFoot.replaceChildren('7d ', h('b', { text: fmtInt(st.commits7d) }), ' · loaded ', h('b', { text: fmtInt(total) }));
+        h('b', { text: fmtInt(fst.totalCommitsLoaded) }), ' of ',
+        h('b', { text: fmtInt(all.length) }), ' loaded', rangeNote || null);
+
+      odo($.kpiProjects, fst.activeProjects);
+      $.kpiProjectsFoot.replaceChildren('of ', h('b', { text: fmtInt(S.projects.size) }), ' tracked projects');
+
+      const base = S.tracking ? Math.max(0, fst.totalCommitsLoaded - (fst.notRecordedCount || 0)) : fst.totalCommitsLoaded;
+      const gp = pct(fst.governedCount || 0, base);
+      odo($.kpiGoverned, fst.governedCount || 0);
+      $.kpiGovernedPct.textContent = base ? `${gp}%` : '';
+      $.kpiGovernedMeter.style.width = `${gp}%`;
+      $.kpiGovernedFoot.replaceChildren(
+        'of matching commits · ',
+        h('b', { text: fmtInt(fst.manualCount) }), ' manual');
+
+      const op = pct(fst.offloadedCount || 0, fst.governedCount || 0);
+      odo($.kpiOffloaded, fst.offloadedCount || 0);
+      $.kpiOffloadedPct.textContent = fst.governedCount ? `${op}%` : '';
+      $.kpiOffloadedMeter.style.width = `${op}%`;
+      $.kpiOffloadedFoot.replaceChildren('of matching governed commits');
+
+      renderHarnessBar(fst, { filteredOf: all.length });
+      $.footTracking.textContent = S.tracking ? `Decision tracking since ${fullDate(S.tracking)}` : 'Decision tracking not started';
+      $.footGenerated.textContent = S.generatedAt ? `Snapshot ${rel(S.generatedAt)}` : '';
+      return;
     }
 
-    odo($.kpiProjects, st.activeProjects24h || 0);
+    const st = stats();
+    const period = S.filters.range === 'all' ? '24h' : S.filters.range;
+    const periodField = `commits${period}`;
+    const periodCommits = S.filters.range === 'all' ? all : all.filter((c) => matchesRange(c));
+    const metricStats = S.filters.range === 'all' ? st : computeStatsFor(periodCommits);
+    const total = metricStats.totalCommitsLoaded || 0;
+
+    $.kpiCommitsScope.textContent = period;
+    $.kpiProjectsScope.textContent = period;
+
+    const swarm = S.publicView && S.swarmActivity;
+    const hasPrivate = swarm && (
+      (swarm.privateCommits1h || 0) > 0 ||
+      (swarm.privateCommits24h || 0) > 0 ||
+      (swarm.privateCommits7d || 0) > 0 ||
+      (swarm.privateCommits30d || 0) > 0
+    );
+    const swarmTotal = swarm && swarm[`totalCommits${period}`];
+    if (hasPrivate && Number.isFinite(swarmTotal)) {
+      const windowLabel = { active_15m: '<15m', active_1h: '<1h', active_6h: '<6h', active_24h: 'today' }[swarm.privateActivityWindow];
+      const pubN = swarm[`publicCommits${period}`] || 0;
+      const privN = swarm[`privateCommits${period}`] || 0;
+      const secondary = period === '24h'
+        ? `7d ${fmtInt(swarm.totalCommits7d)} total`
+        : period === '1h'
+          ? `24h ${fmtInt(swarm.totalCommits24h)} total`
+          : period === '7d'
+            ? `30d ${fmtInt(swarm.totalCommits30d ?? swarm.totalCommits7d)} total`
+            : `7d ${fmtInt(swarm.totalCommits7d)} total`;
+      odo($.kpiCommits, swarmTotal);
+      $.kpiCommitsFoot.replaceChildren(
+        h('div', { text: `${fmtInt(pubN)} public · ${fmtInt(privN)} private (local only)` }),
+        h('div', { class: 'swarm-week' }, secondary,
+          windowLabel ? h('span', { class: 'swarm-badge', text: `Private activity · ${windowLabel}` }) : null));
+    } else {
+      const periodCount = Number.isFinite(st[periodField]) ? st[periodField] : (metricStats[periodField] || 0);
+      odo($.kpiCommits, periodCount);
+      if (period === '24h') {
+        $.kpiCommitsFoot.replaceChildren('7d ', h('b', { text: fmtInt(st.commits7d) }), ' · loaded ', h('b', { text: fmtInt(st.totalCommitsLoaded || 0) }));
+      } else if (period === '1h') {
+        $.kpiCommitsFoot.replaceChildren('24h ', h('b', { text: fmtInt(st.commits24h) }), ' · loaded ', h('b', { text: fmtInt(periodCommits.length) }));
+      } else if (period === '7d') {
+        $.kpiCommitsFoot.replaceChildren('30d ', h('b', { text: fmtInt(st.commits30d ?? st.commits7d) }), ' · loaded ', h('b', { text: fmtInt(periodCommits.length) }));
+      } else {
+        $.kpiCommitsFoot.replaceChildren('7d ', h('b', { text: fmtInt(st.commits7d) }), ' · loaded ', h('b', { text: fmtInt(periodCommits.length) }));
+      }
+    }
+
+    let activeProjects = st.activeProjects24h || 0;
+    if (S.filters.range !== 'all') {
+      if (S.projects.size > 0) {
+        activeProjects = [...S.projects.values()].filter((p) => {
+          const n = Number.isFinite(p[periodField])
+            ? p[periodField]
+            : periodCommits.filter((c) => c.projectKey === p.key).length;
+          return n > 0;
+        }).length;
+      } else {
+        activeProjects = period === '24h' ? (st.activeProjects24h || 0) : metricStats.activeProjects;
+      }
+    }
+    odo($.kpiProjects, activeProjects);
     $.kpiProjectsFoot.replaceChildren('of ', h('b', { text: fmtInt(S.projects.size) }), ' tracked projects');
 
-    const base = S.tracking ? Math.max(0, total - (st.notRecordedCount || 0)) : total;
-    const gp = pct(st.governedCount || 0, base);
-    odo($.kpiGoverned, st.governedCount || 0);
+    const base = S.tracking ? Math.max(0, total - (metricStats.notRecordedCount || 0)) : total;
+    const gp = pct(metricStats.governedCount || 0, base);
+    odo($.kpiGoverned, metricStats.governedCount || 0);
     $.kpiGovernedPct.textContent = base ? `${gp}%` : '';
     $.kpiGovernedMeter.style.width = `${gp}%`;
     $.kpiGovernedFoot.replaceChildren(
-      S.tracking ? 'of post-tracking commits · ' : 'of loaded commits · ',
-      h('b', { text: fmtInt(st.manualCount) }), ' manual');
+      S.filters.range !== 'all' ? `of ${period} loaded commits · ` : (S.tracking ? 'of post-tracking commits · ' : 'of loaded commits · '),
+      h('b', { text: fmtInt(metricStats.manualCount) }), ' manual');
 
-    const op = pct(st.offloadedCount || 0, st.governedCount || 0);
-    odo($.kpiOffloaded, st.offloadedCount || 0);
-    $.kpiOffloadedPct.textContent = st.governedCount ? `${op}%` : '';
+    const op = pct(metricStats.offloadedCount || 0, metricStats.governedCount || 0);
+    odo($.kpiOffloaded, metricStats.offloadedCount || 0);
+    $.kpiOffloadedPct.textContent = metricStats.governedCount ? `${op}%` : '';
     $.kpiOffloadedMeter.style.width = `${op}%`;
     $.kpiOffloadedFoot.replaceChildren('of governed commits ran on a paired host');
 
-    renderHarnessBar(st);
+    renderHarnessBar(metricStats, S.filters.range !== 'all' ? { period } : undefined);
     $.footTracking.textContent = S.tracking ? `Decision tracking since ${fullDate(S.tracking)}` : 'Decision tracking not started';
     $.footGenerated.textContent = S.generatedAt ? `Snapshot ${rel(S.generatedAt)}` : '';
   }
@@ -459,10 +684,16 @@
     return [...merged.values()].filter((e) => e.count > 0).sort((a, b) => ORDER.indexOf(a.key) - ORDER.indexOf(b.key));
   }
 
-  function renderHarnessBar(st) {
+  function renderHarnessBar(st, opts = {}) {
     const mix = harnessMix(st.harnessBreakdown);
     const total = mix.reduce((n, e) => n + e.count, 0);
-    $.harnessTotal.textContent = total ? `${fmtInt(total)} commits` : '';
+    if (opts.filteredOf != null) {
+      $.harnessTotal.textContent = `Filtered · ${fmtInt(total)} of ${fmtInt(opts.filteredOf)}`;
+    } else if (opts.period) {
+      $.harnessTotal.textContent = total ? `${fmtInt(total)} in ${opts.period}` : `0 in ${opts.period}`;
+    } else {
+      $.harnessTotal.textContent = total ? `${fmtInt(total)} commits` : '';
+    }
     const existing = new Map([...$.harnessBar.children].map((el) => [el.dataset.h, el]));
     const segs = mix.map((e) => {
       const el = existing.get(e.key) || h('span', { class: 'seg-fill', dataset: { h: e.key }, style: { 'flex-grow': '0' } });
@@ -632,13 +863,61 @@
     return state;
   }
 
+  function projectDisplayMetrics(p) {
+    if (hasNonProjectFacetFilter() || S.filters.range === 'custom') {
+      let count = 0;
+      for (const c of S.commits.values()) {
+        if (c.projectKey === p.key && matches(c, { ignoreProject: true })) count++;
+      }
+      return {
+        count,
+        aria: `${count} matching commits`,
+        labelKids: ['matching · 24h ', h('b', { text: fmtInt(p.commits24h || 0) })],
+      };
+    }
+    if (S.filters.range === '1h') {
+      const count = Number.isFinite(p.commits1h) ? p.commits1h
+        : [...S.commits.values()].filter((c) => c.projectKey === p.key && matchesRange(c)).length;
+      return {
+        count,
+        aria: `${count} commits in 1 hour`,
+        labelKids: ['commits · 1h  ·  24h ', h('b', { text: fmtInt(p.commits24h || 0) })],
+      };
+    }
+    if (S.filters.range === '7d') {
+      const count = Number.isFinite(p.commits7d) ? p.commits7d
+        : [...S.commits.values()].filter((c) => c.projectKey === p.key && matchesRange(c)).length;
+      return {
+        count,
+        aria: `${count} commits in 7 days`,
+        labelKids: ['commits · 7d  ·  30d ', h('b', { text: fmtInt(p.commits30d ?? p.commits7d ?? 0) })],
+      };
+    }
+    if (S.filters.range === '30d') {
+      const count = Number.isFinite(p.commits30d) ? p.commits30d
+        : [...S.commits.values()].filter((c) => c.projectKey === p.key && matchesRange(c)).length;
+      return {
+        count,
+        aria: `${count} commits in 30 days`,
+        labelKids: ['commits · 30d  ·  7d ', h('b', { text: fmtInt(p.commits7d || 0) })],
+      };
+    }
+    const count = p.commits24h || 0;
+    return {
+      count,
+      aria: `${count} commits in 24 hours`,
+      labelKids: ['commits · 24h  ·  7d ', h('b', { text: fmtInt(p.commits7d || 0) })],
+    };
+  }
+
   function fillProjectCard(state, p, { lead }) {
     const { el } = state;
+    const metrics = projectDisplayMetrics(p);
     el.classList.toggle('is-lead', !!lead);
     el.dataset.h = dominantHarness(p);
     el.classList.toggle('is-focused', S.filters.project === p.key);
     el.setAttribute('aria-pressed', String(S.filters.project === p.key));
-    el.setAttribute('aria-label', `${projectName(p)}: ${p.commits24h || 0} commits in 24 hours. Select to focus the timeline.`);
+    el.setAttribute('aria-label', `${projectName(p)}: ${metrics.aria}. Select to focus the timeline.`);
 
     const values = sparkOf(p);
     const fresh = !state.spark;
@@ -646,7 +925,7 @@
     else if (values.join() !== state.spark.values.join()) morphSpark(state.spark, values);
 
     if (!state.count) state.count = h('span', { class: 'num' });
-    odo(state.count, p.commits24h || 0);
+    odo(state.count, metrics.count);
 
     const sum = p.summary || {};
     const hot = ts(p.lastCommitAt) && Date.now() - ts(p.lastCommitAt) < 60 * 60e3;
@@ -663,7 +942,7 @@
 
     const figure = h('div', { class: 'p-figure' },
       h('div', { class: 'p-count' }, state.count,
-        h('span', { class: 'lbl' }, 'commits · 24h  ·  7d ', h('b', { text: fmtInt(p.commits7d) }))),
+        h('span', { class: 'lbl' }, ...metrics.labelKids)),
       state.spark.svg);
 
     const highlights = (sum.highlights || []).filter(Boolean).slice(0, 3);
@@ -731,54 +1010,286 @@
     }
   }
 
-  function focusProject(key) {
-    S.filters.project = S.filters.project === key ? null : key;
-    S.limit = PAGE;
+  function syncProjectFocusDom() {
     for (const [k, st] of S.pcards) {
       st.el.classList.toggle('is-focused', k === S.filters.project);
       st.el.setAttribute('aria-pressed', String(k === S.filters.project));
     }
     $.pgrid.classList.toggle('has-focus', !!S.filters.project);
+  }
+
+  function focusProject(key) {
+    S.filters.project = S.filters.project === key ? null : key;
+    applyFilterChange();
+  }
+
+  function setProject(key) {
+    S.filters.project = key || null;
+    applyFilterChange();
+  }
+
+  // ── URL state sync ─────────────────────────────────────────────────────────
+  function readUrlState() {
+    if (typeof location === 'undefined' || typeof location.search !== 'string' || !location.search) return;
+    let params;
+    try { params = new URLSearchParams(location.search); } catch { return; }
+    const range = (params.get('range') || '').trim().toLowerCase();
+    S.filters.range = RANGE_KEYS.has(range) ? range : 'all';
+    if (S.filters.range === 'custom') {
+      const from = (params.get('from') || '').trim();
+      const to = (params.get('to') || '').trim();
+      S.filters.from = parseLocalDate(from, false) != null ? from : '';
+      S.filters.to = parseLocalDate(to, true) != null ? to : '';
+    } else {
+      S.filters.from = '';
+      S.filters.to = '';
+    }
+    const repo = (params.get('repo') || '').trim();
+    S.filters.project = repo || null;
+    S.filters.author = (params.get('author') || '').trim();
+    const type = (params.get('type') || '').trim().toLowerCase();
+    S.filters.type = TYPE_KEYS.has(type) ? type : 'all';
+    S.filters.model = (params.get('model') || '').trim();
+    const status = (params.get('status') || '').trim().toLowerCase();
+    S.filters.status = VALID_STATUSES.has(status) ? status : 'all';
+    S.filters.harness.clear();
+    for (const raw of params.getAll('harness').flatMap((v) => v.split(','))) {
+      const k = normHarness(raw.trim());
+      if (raw.trim() && VALID_HARNESSES.has(k)) S.filters.harness.add(k);
+    }
+    S.filters.host.clear();
+    for (const raw of params.getAll('host').flatMap((v) => v.split(','))) {
+      const host = raw.trim();
+      if (host) S.filters.host.add(host);
+    }
+    const q = (params.get('q') || '').trim().slice(0, 200);
+    S.filters.q = q;
+    if ($.search) $.search.value = q;
+    S.urlPendingReconcile = Boolean(S.filters.project || S.filters.author || S.filters.model || S.filters.host.size);
+  }
+
+  function syncUrl() {
+    if (typeof location === 'undefined' || typeof history === 'undefined' || typeof history.replaceState !== 'function') return;
+    const f = S.filters;
+    const params = new URLSearchParams();
+    if (f.range !== 'all') params.set('range', f.range);
+    if (f.range === 'custom') {
+      if (f.from && parseLocalDate(f.from, false) != null) params.set('from', f.from);
+      if (f.to && parseLocalDate(f.to, true) != null) params.set('to', f.to);
+    }
+    if (f.project) params.set('repo', f.project);
+    if (f.author) params.set('author', f.author);
+    if (f.type !== 'all') params.set('type', f.type);
+    if (f.model) params.set('model', f.model);
+    if (f.status !== 'all') params.set('status', f.status);
+    if (f.harness.size) params.set('harness', [...f.harness].sort().join(','));
+    if (f.host.size) params.set('host', [...f.host].sort().join(','));
+    if (f.q) params.set('q', f.q);
+    const qs = params.toString();
+    const path = location.pathname || '/';
+    const hash = location.hash || '';
+    const next = `${path}${qs ? `?${qs}` : ''}${hash}`;
+    const current = `${path}${location.search || ''}${hash}`;
+    if (next !== current) {
+      try { history.replaceState(null, '', next); } catch { /* ignore restricted origins */ }
+    }
+  }
+
+  function reconcileFilters({ pruneMissing = false } = {}) {
+    let changed = false;
+    if (S.filters.project && !S.projects.has(S.filters.project)) {
+      S.filters.project = null;
+      changed = true;
+    }
+    if (!pruneMissing) return changed;
+    const visibleAuthors = new Set();
+    const visibleModels = new Set();
+    const visibleHosts = new Set(S.hosts.map((x) => S.publicView ? x.id : x.label).filter(Boolean));
+    for (const c of S.commits.values()) {
+      const a = String(c.authorName || '').trim();
+      if (a) visibleAuthors.add(a);
+      for (const m of commitModels(c)) visibleModels.add(m);
+      for (const x of hostsOf(c)) visibleHosts.add(x);
+    }
+    if (S.filters.author && !visibleAuthors.has(S.filters.author)) {
+      S.filters.author = '';
+      changed = true;
+    }
+    if (S.filters.model && !visibleModels.has(S.filters.model)) {
+      S.filters.model = '';
+      changed = true;
+    }
+    for (const x of [...S.filters.host]) {
+      if (!visibleHosts.has(x)) {
+        S.filters.host.delete(x);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  // ── Filters ────────────────────────────────────────────────────────────────
+  function applyFilterChange() {
+    S.limit = PAGE;
+    syncUrl();
+    syncProjectFocusDom();
+    renderKpis();
+    renderProjects();
+    renderFilters();
+    renderHosts();
     renderFocus();
     renderTimeline();
   }
 
-  // ── Filters ────────────────────────────────────────────────────────────────
+  function setRange(key) {
+    if (!RANGE_KEYS.has(key)) return;
+    S.filters.range = key;
+    if (key !== 'custom') {
+      S.filters.from = '';
+      S.filters.to = '';
+    }
+    applyFilterChange();
+  }
+  function setCustomRange(from, to) {
+    S.filters.range = 'custom';
+    S.filters.from = parseLocalDate(from, false) != null ? String(from).trim() : '';
+    S.filters.to = parseLocalDate(to, true) != null ? String(to).trim() : '';
+    applyFilterChange();
+  }
+  function setAuthor(author) {
+    S.filters.author = String(author || '').trim();
+    applyFilterChange();
+  }
+  function setType(type) {
+    S.filters.type = TYPE_KEYS.has(type) ? type : 'all';
+    applyFilterChange();
+  }
+  function setModel(model) {
+    S.filters.model = String(model || '').trim();
+    applyFilterChange();
+  }
   function toggleSet(set, v) {
     if (set.has(v)) set.delete(v); else set.add(v);
-    S.limit = PAGE;
-    renderFilters();
-    renderHosts();
-    renderHarnessBar(stats());
-    renderTimeline();
+    applyFilterChange();
   }
   function setStatus(k) {
-    S.filters.status = k;
-    S.limit = PAGE;
-    renderFilters();
-    renderHarnessBar(stats());
-    renderTimeline();
+    S.filters.status = VALID_STATUSES.has(k) ? k : 'all';
+    applyFilterChange();
   }
   function clearFilters() {
     S.filters.q = '';
-    $.search.value = '';
+    if ($.search) $.search.value = '';
     S.filters.harness.clear();
     S.filters.host.clear();
     S.filters.status = 'all';
     S.filters.project = null;
-    S.limit = PAGE;
-    for (const st of S.pcards.values()) { st.el.classList.remove('is-focused'); st.el.setAttribute('aria-pressed', 'false'); }
-    $.pgrid.classList.remove('has-focus');
-    renderFilters();
-    renderHosts();
-    renderHarnessBar(stats());
-    renderFocus();
-    renderTimeline();
+    S.filters.range = 'all';
+    S.filters.from = '';
+    S.filters.to = '';
+    S.filters.author = '';
+    S.filters.type = 'all';
+    S.filters.model = '';
+    if (!document.hidden) S.hiddenArrivals = 0;
+    applyFilterChange();
   }
-  const anyFilter = () => !!(S.filters.q || S.filters.harness.size || S.filters.host.size || S.filters.status !== 'all' || S.filters.project);
+
+  function fillSelect(select, options, selectedValue, active) {
+    const kids = options.map(({ value, label }) => {
+      const opt = h('option', { value, text: label });
+      if (value === selectedValue) opt.setAttribute('selected', '');
+      return opt;
+    });
+    select.replaceChildren(...kids);
+    select.value = selectedValue;
+    select.dataset.active = String(Boolean(active));
+  }
+
+  function renderViewControls(all) {
+    const rangeButtons = RANGE_FILTERS.map((r) => h('button', {
+      type: 'button', role: 'radio', 'aria-checked': String(S.filters.range === r.key),
+      dataset: { range: r.key },
+      onclick: () => setRange(r.key),
+    }, r.label));
+    $.rangeFilter.replaceChildren(...rangeButtons);
+
+    $.customRange.hidden = S.filters.range !== 'custom';
+    $.rangeFrom.value = S.filters.from;
+    $.rangeTo.value = S.filters.to;
+    $.resetFilters.hidden = !anyFilter();
+
+    const facetCount = activeFacetCount();
+    $.filtersToggleLabel.textContent = facetCount ? `Filters · ${facetCount}` : 'Filters';
+    $.filtersToggle.dataset.active = String(facetCount > 0);
+    $.filtersToggle.setAttribute('aria-expanded', String(S.facetsOpen));
+    $.viewbar.classList.toggle('is-facets-open', S.facetsOpen);
+
+    const inRange = all.filter((c) => matchesRange(c));
+    const rangeCountsByRepo = new Map();
+    for (const c of inRange) {
+      rangeCountsByRepo.set(c.projectKey, (rangeCountsByRepo.get(c.projectKey) || 0) + 1);
+    }
+    const repoCountFor = (p) => {
+      const r = S.filters.range;
+      if (r === '1h' || r === '24h' || r === '7d' || r === '30d') {
+        const field = `commits${r}`;
+        if (Number.isFinite(p[field])) return p[field];
+      }
+      return rangeCountsByRepo.get(p.key) || 0;
+    };
+    const repoEntries = [...S.projects.values()]
+      .map((p) => ({ key: p.key, name: projectName(p), count: repoCountFor(p), lastCommitAt: p.lastCommitAt }))
+      .sort((a, b) => (b.count - a.count) || (ts(b.lastCommitAt) - ts(a.lastCommitAt)) || a.name.localeCompare(b.name));
+    const repoOptions = [
+      { value: '', label: 'All repos' },
+      ...repoEntries.map((r) => ({ value: r.key, label: `${r.name} (${fmtInt(r.count)})` })),
+    ];
+    if (S.filters.project && !repoEntries.some((r) => r.key === S.filters.project)) {
+      repoOptions.push({ value: S.filters.project, label: S.filters.project });
+    }
+    fillSelect($.repoFilter, repoOptions, S.filters.project || '', Boolean(S.filters.project));
+
+    const authorCounts = new Map();
+    const modelCounts = new Map();
+    for (const c of all) {
+      const author = String(c.authorName || '').trim();
+      if (author) authorCounts.set(author, (authorCounts.get(author) || 0) + 1);
+      for (const m of commitModels(c)) modelCounts.set(m, (modelCounts.get(m) || 0) + 1);
+    }
+    if (S.filters.author && !authorCounts.has(S.filters.author)) authorCounts.set(S.filters.author, 0);
+    const authorOptions = [
+      { value: '', label: 'All authors' },
+      ...[...authorCounts.entries()]
+        .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
+        .map(([name, count]) => ({ value: name, label: `${name} (${fmtInt(count)})` })),
+    ];
+    fillSelect($.authorFilter, authorOptions, S.filters.author, Boolean(S.filters.author));
+
+    const typeCounts = new Map();
+    for (const t of TYPE_FILTERS) {
+      if (t.key === 'all') continue;
+      let n = 0;
+      for (const c of inRange) if (matchesType(c, t.key)) n++;
+      typeCounts.set(t.key, n);
+    }
+    const typeOptions = TYPE_FILTERS.map((t) => ({
+      value: t.key,
+      label: t.key === 'all' ? t.label : `${t.label} (${fmtInt(typeCounts.get(t.key) || 0)})`,
+    }));
+    fillSelect($.typeFilter, typeOptions, S.filters.type, S.filters.type !== 'all');
+
+    if (S.filters.model && !modelCounts.has(S.filters.model)) modelCounts.set(S.filters.model, 0);
+    const modelOptions = [
+      { value: '', label: 'All models' },
+      ...[...modelCounts.entries()]
+        .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
+        .map(([name, count]) => ({ value: name, label: `${name} (${fmtInt(count)})` })),
+    ];
+    fillSelect($.modelFilter, modelOptions, S.filters.model, Boolean(S.filters.model));
+  }
 
   function renderFilters() {
     const all = [...S.commits.values()];
+    renderViewControls(all);
     const counts = { all: all.length, governed: 0, manual: 0, ungoverned_agent: 0, not_recorded: 0 };
     const harnessCounts = new Map();
     const hostSet = new Set(S.hosts.map((x) => S.publicView ? x.id : x.label).filter(Boolean));
@@ -811,27 +1322,65 @@
     }, s('svg', { class: 'host-ico', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, s('path', { d: ICONS.server, fill: 'none', stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round' })), h('span', { text: hostLabel(x) }))) : []));
   }
 
-  function renderFocus() {
-    const key = S.filters.project;
-    if (!key) {
-      $.focusRow.hidden = !anyFilter();
-      if (anyFilter()) $.focusRow.replaceChildren(h('button', { type: 'button', class: 'clear-link', text: 'Clear all filters', onclick: clearFilters }));
-      else $.focusRow.replaceChildren();
-      return;
-    }
-    const p = S.projects.get(key);
-    $.focusRow.hidden = false;
-    $.focusRow.replaceChildren(
-      h('span', { class: 'focus-pill' },
-        h('span', { class: 'k', text: 'Showing:' }),
-        h('strong', { text: p ? projectName(p) : key }),
-        h('button', { type: 'button', 'aria-label': 'Show all projects', dataset: { tip: 'Show all projects' }, onclick: () => focusProject(key) }, icon('x', 12))),
-      h('button', { type: 'button', class: 'clear-link', text: 'Clear all filters', onclick: clearFilters }));
+  function focusChip(label, value, ariaLabel, onRemove) {
+    return h('span', { class: 'focus-pill' },
+      h('span', { class: 'k', text: `${label}:` }),
+      h('strong', { text: value }),
+      h('button', { type: 'button', 'aria-label': ariaLabel, dataset: { tip: ariaLabel }, onclick: onRemove }, icon('x', 12)));
   }
 
-  function matches(c) {
+  function renderFocus() {
     const f = S.filters;
-    if (f.project && c.projectKey !== f.project) return false;
+    const chips = [];
+    if (f.range !== 'all') {
+      const val = f.range === 'custom' ? customRangeText() : f.range;
+      chips.push(focusChip('Range', val, 'Clear time range', () => setRange('all')));
+    }
+    if (f.project) {
+      const p = S.projects.get(f.project);
+      chips.push(focusChip('Repo', p ? projectName(p) : f.project, 'Show all repositories', () => setProject(null)));
+    }
+    if (f.author) {
+      chips.push(focusChip('Author', f.author, 'Clear author filter', () => setAuthor('')));
+    }
+    if (f.type !== 'all') {
+      chips.push(focusChip('Type', TYPE_LABELS[f.type] || f.type, 'Clear type filter', () => setType('all')));
+    }
+    if (f.model) {
+      chips.push(focusChip('Model', f.model, 'Clear model filter', () => setModel('')));
+    }
+    if (f.status !== 'all') {
+      chips.push(focusChip('Status', STATUS_LABELS[f.status] || f.status, 'Clear status filter', () => setStatus('all')));
+    }
+    for (const k of [...f.harness].sort((a, b) => ORDER.indexOf(a) - ORDER.indexOf(b))) {
+      chips.push(focusChip('Harness', labelFor(k), `Remove ${labelFor(k)} harness filter`, () => toggleSet(S.filters.harness, k)));
+    }
+    for (const x of [...f.host].sort((a, b) => a.localeCompare(b))) {
+      chips.push(focusChip('Host', hostLabel(x), `Remove ${hostLabel(x)} host filter`, () => toggleSet(S.filters.host, x)));
+    }
+    if (f.q) {
+      chips.push(focusChip('Search', f.q, 'Clear search query', () => {
+        S.filters.q = '';
+        if ($.search) $.search.value = '';
+        applyFilterChange();
+      }));
+    }
+    if (!chips.length) {
+      $.focusRow.hidden = true;
+      $.focusRow.replaceChildren();
+      return;
+    }
+    $.focusRow.hidden = false;
+    $.focusRow.replaceChildren(...chips, h('button', { type: 'button', class: 'clear-link', text: 'Clear all', onclick: clearFilters }));
+  }
+
+  function matches(c, { ignoreProject = false, now = Date.now() } = {}) {
+    const f = S.filters;
+    if (!matchesRange(c, now)) return false;
+    if (!ignoreProject && f.project && c.projectKey !== f.project) return false;
+    if (f.author && String(c.authorName || '').trim() !== f.author) return false;
+    if (f.type !== 'all' && !matchesType(c, f.type)) return false;
+    if (f.model && !commitModels(c).includes(f.model)) return false;
     const k = classKey(c);
     if (f.status === 'governed' && !isHarnessKey(k)) return false;
     if (f.status !== 'all' && f.status !== 'governed' && k !== f.status) return false;
@@ -1428,6 +1977,9 @@
     for (const c of snap.commits || []) {
       if (upsertCommit(c, S.hosted && (projectRemoved || refreshDetails))) fresh.push(keyOf(c));
     }
+    const pruned = reconcileFilters({ pruneMissing: S.urlPendingReconcile || projectRemoved });
+    S.urlPendingReconcile = false;
+    if (pruned) syncUrl();
     const first = !S.loaded;
     S.loaded = true;
     renderFreshness();
@@ -1437,9 +1989,15 @@
     renderProjects({ initial: first });
     renderFilters();
     renderFocus();
-    const arrivals = animateNew && !first && fresh.length > 0 && fresh.length <= 6 ? new Set(fresh) : null;
+    const matchingFresh = fresh.filter((key) => {
+      const item = S.commits.get(key);
+      return item && matches(item);
+    });
+    const hiddenFresh = fresh.length - matchingFresh.length;
+    const arrivals = animateNew && !first && matchingFresh.length > 0 && matchingFresh.length <= 6 ? new Set(matchingFresh) : null;
     renderTimeline({ initial: first, arrivals });
-    if (arrivals) noteArrivals(arrivals.size);
+    if (arrivals) noteArrivals(arrivals.size, true);
+    if (animateNew && !first && hiddenFresh > 0) noteArrivals(hiddenFresh, false);
   }
 
   async function loadSnapshot(opts) {
@@ -1503,6 +2061,7 @@
       if (d.stats) S.stats = d.stats;
       renderKpis();
       renderProjects({ pulse: d.project ? { key: d.project.key, h: dominantHarness(d.project) } : null });
+      renderFilters();
       renderFocus();
     });
     on('hosts_updated', (d) => {
@@ -1556,8 +2115,9 @@
     renderFilters();
     renderFocus();
     const key = keyOf(c);
-    renderTimeline({ arrivals: isNew ? new Set([key]) : null });
-    if (isNew) noteArrivals(1, matches(c));
+    const matched = matches(c);
+    renderTimeline({ arrivals: isNew && matched ? new Set([key]) : null });
+    if (isNew) noteArrivals(1, matched);
   }
 
   function noteArrivals(n, visible = true) {
@@ -1566,9 +2126,9 @@
       $.newPillText.textContent = `${S.unseen} new commit${S.unseen === 1 ? '' : 's'}`;
       if ($.newPill.hidden) $.newPill.hidden = false;
     }
-    if (document.hidden) {
+    if (!visible || document.hidden) {
       S.hiddenArrivals += n;
-      document.title = `(${S.hiddenArrivals}) Commit Pulse · Usage Governor`;
+      if (document.hidden) document.title = `(${S.hiddenArrivals}) Commit Pulse · Usage Governor`;
     }
   }
   function clearUnseen() {
@@ -1614,8 +2174,13 @@
     const id = (x) => document.getElementById(x);
     $ = {
       live: id('live'), liveLabel: id('live-label'), freshness: id('freshness'), hosts: id('hosts'), refresh: id('refresh'), theme: id('theme'),
-      kpiCommits: id('kpi-commits'), kpiCommitsFoot: id('kpi-commits-foot'),
-      kpiProjects: id('kpi-projects'), kpiProjectsFoot: id('kpi-projects-foot'),
+      viewbar: id('viewbar'), rangeFilter: id('range-filter'), customRange: id('custom-range'),
+      rangeFrom: id('range-from'), rangeTo: id('range-to'),
+      filtersToggle: id('filters-toggle'), filtersToggleLabel: id('filters-toggle-label'),
+      resetFilters: id('reset-filters'), facetsPanel: id('facets-panel'),
+      repoFilter: id('repo-filter'), authorFilter: id('author-filter'), typeFilter: id('type-filter'), modelFilter: id('model-filter'),
+      kpiCommits: id('kpi-commits'), kpiCommitsScope: id('kpi-commits-scope'), kpiCommitsFoot: id('kpi-commits-foot'),
+      kpiProjects: id('kpi-projects'), kpiProjectsScope: id('kpi-projects-scope'), kpiProjectsFoot: id('kpi-projects-foot'),
       kpiGoverned: id('kpi-governed'), kpiGovernedPct: id('kpi-governed-pct'), kpiGovernedMeter: id('kpi-governed-meter'), kpiGovernedFoot: id('kpi-governed-foot'),
       kpiOffloaded: id('kpi-offloaded'), kpiOffloadedPct: id('kpi-offloaded-pct'), kpiOffloadedMeter: id('kpi-offloaded-meter'), kpiOffloadedFoot: id('kpi-offloaded-foot'),
       harnessBar: id('harness-bar'), harnessLegend: id('harness-legend'), harnessTotal: id('kpi-harness-total'),
@@ -1634,18 +2199,34 @@
     syncThemeButton();
     wireTips();
 
+    $.rangeFrom.addEventListener('change', () => setCustomRange($.rangeFrom.value, $.rangeTo.value));
+    $.rangeTo.addEventListener('change', () => setCustomRange($.rangeFrom.value, $.rangeTo.value));
+    $.repoFilter.addEventListener('change', () => setProject($.repoFilter.value));
+    $.authorFilter.addEventListener('change', () => setAuthor($.authorFilter.value));
+    $.typeFilter.addEventListener('change', () => setType($.typeFilter.value));
+    $.modelFilter.addEventListener('change', () => setModel($.modelFilter.value));
+    $.resetFilters.addEventListener('click', clearFilters);
+    $.filtersToggle.addEventListener('click', () => {
+      S.facetsOpen = !S.facetsOpen;
+      $.filtersToggle.setAttribute('aria-expanded', String(S.facetsOpen));
+      $.viewbar.classList.toggle('is-facets-open', S.facetsOpen);
+    });
+
     let qTimer = 0;
     $.search.addEventListener('input', () => {
       clearTimeout(qTimer);
       qTimer = setTimeout(() => {
         S.filters.q = $.search.value.trim();
-        S.limit = PAGE;
-        renderFocus();
-        renderTimeline();
+        applyFilterChange();
       }, 90);
     });
     $.search.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') { $.search.value = ''; S.filters.q = ''; renderFocus(); renderTimeline(); $.search.blur(); }
+      if (e.key === 'Escape') {
+        $.search.value = '';
+        S.filters.q = '';
+        applyFilterChange();
+        $.search.blur();
+      }
     });
     document.addEventListener('keydown', (e) => {
       const t = e.target;
@@ -1654,8 +2235,8 @@
         e.preventDefault();
         $.search.focus();
         $.search.select();
-      } else if (e.key === 'Escape' && !typing && S.filters.project) {
-        focusProject(S.filters.project);
+      } else if (e.key === 'Escape' && !typing && anyFilter()) {
+        clearFilters();
       }
     });
 
@@ -1698,8 +2279,10 @@
 
   function boot() {
     grab();
+    readUrlState();
     wire();
     renderFilters();
+    renderFocus();
     boot2().then(connect);
   }
 

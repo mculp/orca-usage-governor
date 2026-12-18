@@ -84,7 +84,7 @@ test('public snapshots preserve model and summary attribution and recompute ever
   assert.deepEqual(safe.projects.map((item) => item.key), [projectKey]);
   assert.deepEqual(safe.commits.map((item) => item.sha), [contaminated.sha]);
   assert.deepEqual(safe.stats, {
-    totalCommitsLoaded: 1, commits24h: 1, commits7d: 1, activeProjects24h: 1, governedCount: 1,
+    totalCommitsLoaded: 1, commits1h: 1, commits24h: 1, commits7d: 1, commits30d: 1, activeProjects24h: 1, governedCount: 1,
     manualCount: 0, ungovernedAgentCount: 0, notRecordedCount: 0, overrideCount: 1, offloadedCount: 1,
     harnessBreakdown: [{ key: 'codex', label: 'Codex', count: 1 }]
   });
@@ -125,24 +125,36 @@ test('swarm activity counts the full feed and exposes only commit counts and coa
   const ago = (minutes) => new Date(now - minutes * 60000).toISOString();
   const github = commit(1, { originHost: 'github', sourceHosts: ['github'] });
   const olderPublic = commit(3, { committedAt: ago(2 * 1440) });
+  const monthPublic = commit(5, { committedAt: ago(20 * 1440) });
+  const expiredPublic = commit(6, { committedAt: ago(30 * 1440 + 1) });
   const oldPrivate = { ...privateCommit, sha: shaFor(4), committedAt: ago(7 * 1440 + 1) };
+  const expiredPrivate = { ...privateCommit, sha: shaFor(7), committedAt: ago(30 * 1440 + 1) };
   for (const [minutes, window, active] of [
     [15, 'active_15m', true], [16, 'active_1h', true], [60, 'active_1h', true],
     [61, 'active_6h', false], [360, 'active_6h', false], [361, 'active_24h', false],
-    [1440, 'active_24h', false], [1441, 'quiet', false], [7 * 1440 + 1, 'quiet', false]
+    [1440, 'active_24h', false], [1441, 'quiet', false], [7 * 1440 + 1, 'quiet', false],
+    [30 * 1440 + 1, 'quiet', false]
   ]) {
     const privateEntry = { ...privateCommit, committedAt: ago(minutes), authorName: 'Fixture-only author',
       diffstat: { files: 73842 }, files: ['closed/internal-fixture.js'] };
     const raw = snapshot([github], [project, privateProject]);
     raw[fullFeed] = {
-      groups: new Map([[projectKey, [github, olderPublic]], [hiddenKey, [privateEntry, oldPrivate]]]),
+      groups: new Map([
+        [projectKey, [github, olderPublic, monthPublic, expiredPublic]],
+        [hiddenKey, [privateEntry, oldPrivate, expiredPrivate]]
+      ]),
       selectTimeline: (groups) => groups.flat().slice(0, 1)
     };
     const safe = sanitizePublicSnapshot(raw, publicOptions);
-    const privateCommits24h = Number(minutes <= 1440), privateCommits7d = Number(minutes <= 7 * 1440);
+    const privateCommits1h = Number(minutes <= 60);
+    const privateCommits24h = Number(minutes <= 1440);
+    const privateCommits7d = Number(minutes <= 7 * 1440);
+    const privateCommits30d = 1 + Number(minutes <= 30 * 1440);
     assert.deepEqual(safe.swarmActivity, {
+      publicCommits1h: 1, privateCommits1h, totalCommits1h: 1 + privateCommits1h,
       publicCommits24h: 1, privateCommits24h, totalCommits24h: 1 + privateCommits24h,
       publicCommits7d: 2, privateCommits7d, totalCommits7d: 2 + privateCommits7d,
+      publicCommits30d: 3, privateCommits30d, totalCommits30d: 3 + privateCommits30d,
       privateActivityWindow: window, privateActiveRecently: active
     });
     assert.deepEqual(safe.commits.map(({ originHost, sourceHosts }) => [originHost, sourceHosts]), [['github', ['github']]]);
@@ -176,22 +188,28 @@ test('public activity counts full distinct windows across renamed slugs and give
     privateRecent, privateWeek, { ...privateRecent, sha: privateRecent.sha.toUpperCase(), projectKey: newKey },
     { sha: 'abcdef0', committedAt: ago(1), projectKey: newKey },
     { sha: shaFor(83), committedAt: ago(10081), projectKey: newKey },
+    { sha: shaFor(85), committedAt: ago(30 * 1440 + 1), projectKey: newKey },
     { sha: shaFor(84), committedAt: ago(-1), projectKey: newKey }
   ] });
   raw.commits.push({ ...publicRows[0], sha: publicRows[0].sha.toUpperCase() });
   const options = { ...publicOptions, publicProjects: [projectKey, otherPublic], now };
   const safe = sanitizePublicSnapshot(raw, options);
   assert.deepEqual(safe.swarmActivity, {
+    publicCommits1h: 59, privateCommits1h: 1, totalCommits1h: 60,
     publicCommits24h: 70, privateCommits24h: 1, totalCommits24h: 71,
     publicCommits7d: 70, privateCommits7d: 2, totalCommits7d: 72,
+    publicCommits30d: 70, privateCommits30d: 3, totalCommits30d: 73,
     privateActivityWindow: 'active_1h', privateActiveRecently: true
   });
   assert.equal(safe.commits.length, 60);
   assert.equal(safe.stats.totalCommitsLoaded, 60);
+  assert.equal(safe.stats.commits1h, 59);
   assert.equal(safe.stats.commits24h, 70);
   assert.equal(safe.stats.commits7d, 70);
-  assert.deepEqual(safe.projects.map(({ key, commits24h, commits7d }) => [key, commits24h, commits7d]), [
-    [projectKey, 70, 70], [otherPublic, 1, 1]
+  assert.equal(safe.stats.commits30d, 70);
+  assert.deepEqual(safe.projects.map(({ key, commits1h, commits24h, commits7d, commits30d }) =>
+    [key, commits1h, commits24h, commits7d, commits30d]), [
+    [projectKey, 59, 70, 70, 70], [otherPublic, 0, 1, 1, 1]
   ]);
 
   const event = sanitizePublicEvent({ type: 'snapshot', data: raw }, options);
@@ -555,38 +573,38 @@ function sqliteStorage(t) {
   };
 }
 
-test('SQLite persists oversized snapshots, prunes to 400 details, supports prefixes and keeps stale data browsable',
+test('SQLite persists oversized snapshots, prunes to 500 details, supports prefixes and keeps stale data browsable',
   { skip: !Sqlite && 'Requires Node with the SQLite built-in' }, async (t) => {
     const storage = sqliteStorage(t);
     const store = createSqliteStore(storage);
     const clock = new TestClock();
     const hub = createFeedHub(store, { now: clock.now, timers: clock });
-    const commits = Array.from({ length: 401 }, (_, i) => commit(i + 1, { body: '💡'.repeat(i === 0 ? 125001 : 0) }));
+    const commits = Array.from({ length: 501 }, (_, i) => commit(i + 1, { body: '💡'.repeat(i === 0 ? 125001 : 0) }));
     const input = snapshot(commits);
     const details = commits.map((item) => ({ ...item, files: [{ path: 'src/detail.js' }] }));
     assert.equal((await routeThrough(hub, write(input, [], details))).status, 200);
-    assert.equal([...storage.sql.exec('SELECT count(*) AS count FROM commit_details')][0].count, 400);
+    assert.equal([...storage.sql.exec('SELECT count(*) AS count FROM commit_details')][0].count, 500);
     const reopened = createFeedHub(createSqliteStore(storage), { now: clock.now, timers: clock });
     const send = (req) => routeThrough(reopened, req);
     assert.equal((await (await send(read('/api/snapshot'))).json()).commits[0].body, input.commits[0].body);
     assert.equal((await (await send(read('/api/commits/' + shaFor(1).slice(0, 7)))).json()).files[0].path, 'src/detail.js');
-    assert.equal((await (await send(read('/api/commits/' + shaFor(401)))).json()).files[0].path, 'src/app.js');
+    assert.equal((await (await send(read('/api/commits/' + shaFor(501)))).json()).files[0].path, 'src/app.js');
     assert.equal((await (await send(read('/api/projects/' + encodeURIComponent(projectKey)))).json()).key, projectKey);
     await clock.tick(120001);
     const stale = await (await send(read('/api/snapshot'))).json();
     assert.equal(stale.hubStale, true);
     assert.equal(stale.lastPublishedAt, date);
     assert.ok(stale.hosts.every((host) => !host.online));
-    assert.equal(stale.commits.length, 401);
+    assert.equal(stale.commits.length, 501);
     assert.equal((await send(read('/api/commits/' + shaFor(1)))).status, 200);
     assert.equal((await send(read('/api/refresh', { method: 'POST' }))).status, 200);
-    await routeThrough(reopened, write(snapshot([commit(401)])));
+    await routeThrough(reopened, write(snapshot([commit(501)])));
     assert.equal((await send(read('/api/commits/' + shaFor(1).slice(0, 7)))).status, 404);
     await routeThrough(reopened, write(snapshot([], [])));
     assert.equal((await send(read('/api/commits/' + shaFor(1)))).status, 404);
     const publicOnly = sanitizePublicSnapshot(snapshot([commit(1)]), publicOptions);
     await routeThrough(reopened, write(publicOnly));
-    assert.equal((await send(read('/api/commits/' + shaFor(401)))).status, 404);
+    assert.equal((await send(read('/api/commits/' + shaFor(501)))).status, 404);
     assert.equal(store.detail(shaFor(1)), null);
   });
 

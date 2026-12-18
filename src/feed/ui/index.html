@@ -50,14 +50,55 @@
   </header>
 
   <main class="page" id="main">
+    <section class="viewbar" id="viewbar" aria-label="View controls">
+      <div class="viewbar-primary">
+        <div class="seg range-seg" id="range-filter" role="radiogroup" aria-label="Time period"></div>
+        <div class="custom-range" id="custom-range" hidden>
+          <label class="date-field">
+            <span>From</span>
+            <input id="range-from" type="date" aria-label="Start date">
+          </label>
+          <label class="date-field">
+            <span>To</span>
+            <input id="range-to" type="date" aria-label="End date">
+          </label>
+        </div>
+        <div class="viewbar-actions">
+          <button class="filters-toggle" id="filters-toggle" type="button" aria-expanded="false" aria-controls="facets-panel">
+            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            <span id="filters-toggle-label">Filters</span>
+          </button>
+          <button class="reset-btn" id="reset-filters" type="button" hidden>Reset</button>
+        </div>
+      </div>
+      <div class="facets-panel" id="facets-panel">
+        <label class="facet">
+          <span class="facet-label">Repository</span>
+          <select id="repo-filter" aria-label="Filter by repository"></select>
+        </label>
+        <label class="facet">
+          <span class="facet-label">Author</span>
+          <select id="author-filter" aria-label="Filter by author"></select>
+        </label>
+        <label class="facet">
+          <span class="facet-label">Type</span>
+          <select id="type-filter" aria-label="Filter by commit type"></select>
+        </label>
+        <label class="facet">
+          <span class="facet-label">Model</span>
+          <select id="model-filter" aria-label="Filter by model"></select>
+        </label>
+      </div>
+    </section>
+
     <section class="kpis" id="kpis" aria-label="Key metrics">
       <article class="kpi" data-kpi="commits">
-        <div class="kpi-label">Commits <span class="kpi-scope">24h</span></div>
+        <div class="kpi-label">Commits <span class="kpi-scope" id="kpi-commits-scope">24h</span></div>
         <div class="kpi-value"><span class="num" id="kpi-commits">0</span></div>
         <div class="kpi-foot" id="kpi-commits-foot">&nbsp;</div>
       </article>
       <article class="kpi" data-kpi="projects">
-        <div class="kpi-label">Active projects <span class="kpi-scope">24h</span></div>
+        <div class="kpi-label">Active projects <span class="kpi-scope" id="kpi-projects-scope">24h</span></div>
         <div class="kpi-value"><span class="num" id="kpi-projects">0</span></div>
         <div class="kpi-foot" id="kpi-projects-foot">&nbsp;</div>
       </article>
@@ -104,7 +145,7 @@
       <div class="block-head">
         <div>
           <h2 class="block-title" id="timeline-title"><span class="serif">Live</span> commit timeline</h2>
-          <p class="block-note timeline-note" id="timeline-note" hidden>Public repositories are listed below. Private work appears only in the overall 24h and 7d counts. Full history is on the local dashboard.</p>
+          <p class="block-note timeline-note" id="timeline-note" hidden>Public repositories are listed below. Private work appears only in aggregate period counts. Full history is on the local dashboard.</p>
         </div>
         <span class="count-badge" id="count-badge" aria-live="polite">0 commits</span>
       </div>

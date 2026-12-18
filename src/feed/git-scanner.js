@@ -11,8 +11,9 @@ const refFormat = '%(refname)%09%(objectname)%09%(symref)';
 const branchRefs = ['refs/heads', 'refs/remotes'];
 const checkpointRefs = 'refs/orca/';
 const filePreviewLimit = 20;
+export const hour = 3600e3;
 export const day = 86400e3;
-export const recentShaLimit = 1000;
+export const recentShaLimit = 2000;
 export const commitSha40 = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value) ? value.toLowerCase() : null;
 export const isCommitSha = (value) => typeof value === 'string' && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(value);
 export const isCheckpointSubject = (subject) => subject.startsWith('orca checkpoint ref=');
@@ -88,7 +89,7 @@ function parseLog(raw) {
 
 async function scanRecentShas(path, now) {
   const raw = await readGit(path, [
-    'log', '--exclude=' + checkpointRefs + '*', '--all', '--since=' + new Date(now - 7 * day).toISOString(),
+    'log', '--exclude=' + checkpointRefs + '*', '--all', '--since=' + new Date(now - 30 * day).toISOString(),
     '--format=%H%x1f%cI%x1f%s', '--max-count=' + recentShaLimit, '--no-color', '--no-notes', '--no-show-signature'
   ]);
   const commits = raw.trimEnd().split('\n').flatMap((line) => {
@@ -99,11 +100,15 @@ async function scanRecentShas(path, now) {
 }
 
 function recentActivity(result, now) {
-  const recentShas = commitsInWindow(result.windowScan, now, 7 * day);
+  const recentShas = commitsInWindow(result.windowScan, now, 30 * day);
+  const commits1h = commitsInWindow(recentShas, now, hour).length;
   const commits24h = commitsInWindow(recentShas, now, day).length;
-  return commits24h === result.commits24h && recentShas.length === result.commits7d &&
+  const commits7d = commitsInWindow(recentShas, now, 7 * day).length;
+  const commits30d = recentShas.length;
+  return commits1h === result.commits1h && commits24h === result.commits24h &&
+    commits7d === result.commits7d && commits30d === result.commits30d &&
     recentShas.every((item, i) => item === result.recentShas[i]) ? result :
-    { ...result, recentShas, commits24h, commits7d: recentShas.length };
+    { ...result, recentShas, commits1h, commits24h, commits7d, commits30d };
 }
 
 export async function scanRepo(path, limit, previous, now = Date.now()) {

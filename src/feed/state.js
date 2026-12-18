@@ -8,7 +8,7 @@ import { readLocalHealth } from '../core/health.mjs';
 import { hostRef } from '../core/privacy.mjs';
 import { capacity } from '../core/status.mjs';
 import { indexOrcaProvenance, loadProvenanceLaunches, loadProvenanceStore, resolveCommitProvenance, rollupMergeProvenance } from '../provenance.js';
-import { byRecency, commitsInWindow, commitSha40, day as DAY, getCommitDetails, indexCommitTimes, isCheckpointSubject,
+import { byRecency, commitsInWindow, commitSha40, day as DAY, getCommitDetails, hour as HOUR, indexCommitTimes, isCheckpointSubject,
   recentShaLimit, scanRepo, watchFeed } from './git-scanner.js';
 import { githubSha } from './github-sync.js';
 import { createOrcaDbReader } from './orca-db.js';
@@ -376,8 +376,10 @@ function activity(project, commits, recentShas, summarizer, now, summaryMode) {
     : (week.length ? week : commits.slice(0, 12));
   return {
     ...project,
+    commits1h: commitsInWindow(recentShas, now, HOUR).length,
     commits24h: commitsInWindow(recentShas, now, DAY).length,
-    commits7d: recentShas.length,
+    commits7d: commitsInWindow(recentShas, now, 7 * DAY).length,
+    commits30d: recentShas.length,
     lastCommitAt: [commits[0], ...recentShas].filter(Boolean).sort(byRecency)[0]?.committedAt ?? null,
     activeBranches: new Set(week.flatMap(({ branches }) => branches)).size,
     sparkline7d,
@@ -392,8 +394,10 @@ function statsFor(commits, window, activeProjects24h, now, pairedPlacements, pai
   const count = (status) => commits.filter(({ provenance }) => provenance.status === status).length;
   return {
     totalCommitsLoaded: commits.length,
+    commits1h: commitsInWindow(window, now, HOUR).length,
     commits24h: commitsInWindow(window, now, DAY).length,
-    commits7d: window.length,
+    commits7d: commitsInWindow(window, now, 7 * DAY).length,
+    commits30d: window.length,
     activeProjects24h,
     governedCount: count('governed'), manualCount: count('manual'),
     ungovernedAgentCount: count('ungoverned_agent'), notRecordedCount: count('not_recorded'),
@@ -611,7 +615,7 @@ export function buildSnapshot(local, bridges, config, summarizer, now, prMerges,
   for (const [key, { commits, recentShas, members, local: _local, ...project }] of canonical) {
     grouped.set(key, commits);
     membersByProject.set(key, members);
-    const window = commitsInWindow(indexCommitTimes([...recentShas, ...commits]).values(), now, 7 * DAY);
+    const window = commitsInWindow(indexCommitTimes([...recentShas, ...commits]).values(), now, 30 * DAY);
     projectWindows.set(key, window);
     for (const item of window) {
       const prior = distinct.get(item.sha);

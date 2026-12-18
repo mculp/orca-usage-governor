@@ -1,5 +1,5 @@
 import { hostRef, redactSecrets } from '../core/privacy.mjs';
-import { commitsInWindow, commitSha40, day, indexCommitTimes } from './git-scanner.js';
+import { commitsInWindow, commitSha40, day, hour, indexCommitTimes } from './git-scanner.js';
 
 const list = (value) => Array.isArray(value) ? value : [];
 const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -229,7 +229,7 @@ function project(source, ctx) {
   return {
     key: source.key,
     ...textFields(source, ['name', 'displayName', 'defaultBranch', 'lastCommitAt'], ctx),
-    ...numbers(source, ['commits24h', 'commits7d', 'activeBranches']),
+    ...numbers(source, ['commits1h', 'commits24h', 'commits7d', 'commits30d', 'activeBranches']),
     ...(source.diffstat && { diffstat: numbers(source.diffstat, ['files', 'insertions', 'deletions']) }),
     hosts: hostIds(source.hosts, ctx),
     sparkline7d: list(source.sparkline7d).filter(Number.isFinite),
@@ -260,8 +260,10 @@ function statsFor(commits, projects, swarmActivity) {
   }
   return {
     totalCommitsLoaded: commits.length,
+    commits1h: swarmActivity.publicCommits1h,
     commits24h: swarmActivity.publicCommits24h,
     commits7d: swarmActivity.publicCommits7d,
+    commits30d: swarmActivity.publicCommits30d,
     activeProjects24h: projects.filter((item) => item.commits24h > 0).length,
     governedCount: count('governed'),
     manualCount: count('manual'),
@@ -275,16 +277,23 @@ function statsFor(commits, projects, swarmActivity) {
 }
 
 function swarmActivityFor(commits, publicShas, now) {
-  let publicCommits24h = 0, privateCommits24h = 0, publicCommits7d = 0, privateCommits7d = 0;
+  let publicCommits1h = 0, privateCommits1h = 0;
+  let publicCommits24h = 0, privateCommits24h = 0;
+  let publicCommits7d = 0, privateCommits7d = 0;
+  let publicCommits30d = 0, privateCommits30d = 0;
   let youngestPrivate = Infinity;
   for (const { sha, committedAt } of commits) {
     const elapsed = now - Date.parse(committedAt);
     if (publicShas.has(sha)) {
-      publicCommits7d++;
+      publicCommits30d++;
+      if (elapsed <= 7 * day) publicCommits7d++;
       if (elapsed <= day) publicCommits24h++;
+      if (elapsed <= hour) publicCommits1h++;
     } else {
-      privateCommits7d++;
+      privateCommits30d++;
+      if (elapsed <= 7 * day) privateCommits7d++;
       if (elapsed <= day) privateCommits24h++;
+      if (elapsed <= hour) privateCommits1h++;
       youngestPrivate = Math.min(youngestPrivate, elapsed);
     }
   }
@@ -294,8 +303,10 @@ function swarmActivityFor(commits, publicShas, now) {
       : youngestPrivate <= 360 * minute ? 'active_6h'
         : youngestPrivate <= day ? 'active_24h' : 'quiet';
   return {
+    publicCommits1h, privateCommits1h, totalCommits1h: publicCommits1h + privateCommits1h,
     publicCommits24h, privateCommits24h, totalCommits24h: publicCommits24h + privateCommits24h,
     publicCommits7d, privateCommits7d, totalCommits7d: publicCommits7d + privateCommits7d,
+    publicCommits30d, privateCommits30d, totalCommits30d: publicCommits30d + privateCommits30d,
     privateActivityWindow, privateActiveRecently: privateActivityWindow === 'active_15m' || privateActivityWindow === 'active_1h'
   };
 }
@@ -317,7 +328,7 @@ function windowActivity(snapshot, full, allowed, now) {
   const windows = new Map();
   const window = [];
   for (const [key, rows] of byProject) {
-    const recent = commitsInWindow(indexCommitTimes(rows).values(), now, 7 * day);
+    const recent = commitsInWindow(indexCommitTimes(rows).values(), now, 30 * day);
     window.push(...recent);
     if (!allowed.has(key)) continue;
     windows.set(key, recent);
@@ -351,7 +362,13 @@ export function sanitizePublicSnapshot(snapshot, options = {}) {
   }
   const projects = list(snapshot?.projects).map((item) => project(item, ctx)).filter(Boolean).map((card) => {
     const recent = windows.get(card.key) ?? [];
-    return { ...card, commits24h: commitsInWindow(recent, now, day).length, commits7d: recent.length };
+    return {
+      ...card,
+      commits1h: commitsInWindow(recent, now, hour).length,
+      commits24h: commitsInWindow(recent, now, day).length,
+      commits7d: commitsInWindow(recent, now, 7 * day).length,
+      commits30d: recent.length
+    };
   });
   return {
     ...textFields(snapshot, ['generatedAt', 'trackingStartedAt'], ctx),
