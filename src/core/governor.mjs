@@ -1,5 +1,6 @@
 import { askWorker } from './bridge.mjs';
 import { existsSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { parseArgs } from 'node:util';
 import { expressReserveSlots, normalizeConfig, readConfig, runtimePaths, record, safeHost } from './config.mjs';
 import { localCredentials, sanitizeTaskSummary, hasCredential } from './privacy.mjs';
@@ -443,8 +444,14 @@ export async function governWorkers(request = {}, dependencies = {}) {
     base.repoHash = handleHashes(repo.replace(/^id:/, ''))[0];
   }
   const scorecardEnabled = config.scorecard?.routingEnabled !== false;
+  const scorecardDir = request.stateDir ?? (request.stateFile ? dirname(stateFile) : undefined);
+  const hasRealStateScope = Boolean(scorecardDir || env.ORCA_GOVERNOR_STATE_DIR || env.HOME || env.USERPROFILE);
   const scorecard = scorecardEnabled
-    ? (dependencies.scorecard !== undefined ? dependencies.scorecard : readScorecardCache({ env, now }))
+    ? (dependencies.scorecard !== undefined
+        ? dependencies.scorecard
+        : hasRealStateScope
+          ? readScorecardCache({ ...(scorecardDir ? { stateDir: scorecardDir } : {}), env, now })
+          : null)
     : null;
   const jevQualityHint = buildJevQualityHint(scorecard, env);
   const explicitTier = request.task?.isScriptable === true ? 'script'

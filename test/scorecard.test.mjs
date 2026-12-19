@@ -599,3 +599,212 @@ test('CLI scorecard, MCP governor_scorecard, and local Commit Pulse expose sanit
     await feed.close();
   }
 });
+
+test('parseQaReport handles heading, colonless bold, and bulleted verdicts, and unknown verdicts never penalize qaChecked', (t) => {
+  const headingDoc = `# Pass 21
+Pinned commit: \`a1b2c3d\`
+## VERDICT: RELEASE-READINESS GREEN (no blockers)
+`;
+  assert.equal(parseQaReport(headingDoc, 'pass-21-report.md').verdict, 'green');
+
+  const colonlessDoc = `# Pass 22
+Pinned commit: \`b2c3d4e\`
+**RELEASE-READINESS GREEN**
+`;
+  assert.equal(parseQaReport(colonlessDoc, 'pass-22-report.md').verdict, 'green');
+
+  const bulletDoc = `# Pass 23
+Pinned commit: \`c3d4e5f\`
+- **Verdict:** **RELEASE-READINESS: GO**
+`;
+  assert.equal(parseQaReport(bulletDoc, 'pass-23-report.md').verdict, 'green');
+
+  const unknownDoc = `# Pass 24
+Pinned commit: \`d4e5f60\`
+Summary notes without a verdict line.
+`;
+  assert.equal(parseQaReport(unknownDoc, 'pass-24-report.md').verdict, 'unknown');
+
+  // Verify unknown-verdict report does NOT increment qaChecked or lower qaPassRatePct
+  const { env, stateFile } = fixture(t);
+  const stateDir = dirname(stateFile);
+  const { root, repoDir, commit } = makeRepo(t, 'demo-app');
+  const qaDir = join(root, 'qa');
+  mkdirSync(qaDir, { recursive: true });
+  const nowMs = Date.parse('2026-05-10T12:00:00Z');
+
+  const c1 = commit({ 'src/one.js': 'export const a = 1;\n' }, 'PROJ-601 Add one', '2026-05-05T10:00:00Z');
+  const c2 = commit({ 'src/two.js': 'export const b = 2;\n' }, 'PROJ-602 Add two', '2026-05-06T10:00:00Z');
+  writeFileSync(
+    join(qaDir, 'pass-1-report.md'),
+    `# Pass 1\nPinned commit: ${c1.slice(0, 7)}\n## VERDICT: RELEASE-READINESS GREEN (no blockers)\n`
+  );
+  writeFileSync(
+    join(qaDir, 'pass-2-report.md'),
+    `# Pass 2\nPinned commit: ${c2.slice(0, 7)}\nLive baseline: ${c1.slice(0, 7)}\nNotes only, no verdict stated.\n`
+  );
+  writeJsonl(join(stateDir, 'commit-provenance.jsonl'), [
+    { commitSha: c1, modelId: OPUS, effort: 'medium', tier: 'gpt_routine', provenanceStatus: 'governed' },
+    { commitSha: c2, modelId: OPUS, effort: 'medium', tier: 'gpt_routine', provenanceStatus: 'governed' }
+  ]);
+
+  const report = computeScorecard({
+    env,
+    stateDir,
+    now: () => nowMs,
+    config: {
+      scorecard: {
+        repos: [{ name: 'demo-app', path: repoDir }],
+        qaReportSources: [{ repo: 'demo-app', dir: qaDir, pattern: 'pass-*-report.md' }]
+      }
+    }
+  });
+  const opus = report.byModel.find((r) => r.modelId === OPUS);
+  assert.equal(report.totalQaPasses, 1);
+  assert.equal(opus.qaChecked, 1);
+  assert.equal(opus.qaClean, 1);
+  assert.equal(opus.qaPassRatePct, 100);
+});
+
+test('computeScorecard attributes commits via resolvedCommits and Orca SQLite orcaSources when commit-provenance.jsonl is missing rows', (t) => {
+  const { env, stateFile } = fixture(t);
+  const stateDir = dirname(stateFile);
+  const { repoDir, commit } = makeRepo(t, 'demo-app');
+  const nowMs = Date.parse('2026-05-10T12:00:00Z');
+
+  const cRemote = commit({ 'src/remote.js': 'export const r = 1;\n' }, 'PROJ-701 Remote worker commit', '2026-05-05T10:00:00Z');
+  const cOrca = commit({ 'src/orca.js': 'export const o = 2;\n' }, 'PROJ-702 Historical Orca worker commit', '2026-05-06T10:00:00Z');
+
+  // Empty commit-provenance.jsonl: attribution must come from resolvedCommits and orcaSources + launchDecisions.
+  const report = computeScorecard({
+    env,
+    stateDir,
+    now: () => nowMs,
+    config: { scorecard: { repos: [{ name: 'demo-app', path: repoDir }] } },
+    resolvedCommits: [
+      {
+        sha: cRemote,
+        projectKey: 'github:example/demo-app',
+        provenance: {
+          status: 'governed',
+          modelId: SONNET,
+          effort: 'medium',
+          tier: 'gpt_routine',
+          decisionId: 'dec_remote_1'
+        }
+      }
+    ],
+    orcaSources: [
+      {
+        host: 'local',
+        summary: {
+          sessionModels: {},
+          sessionDispatches: {},
+          dispatchWorktrees: {
+            ctx_hist_1: {
+              sessionId: null,
+              repoId: 'repo-demo',
+              repoKeys: ['github:example/demo-app'],
+              worktreePathHash: null,
+              isIsolatedWorktree: true,
+              createdAt: '2026-05-06T09:50:00Z',
+              completedAt: '2026-05-06T10:10:00Z',
+              reportedShas: [cOrca],
+              resolvedPrefixes: {}
+            }
+          }
+        }
+      }
+    ],
+    launchDecisions: [
+      {
+        dispatchId: 'ctx_hist_1',
+        decisionId: 'dec_hist_1',
+        modelId: SOL,
+        harness: 'codex',
+        model: 'gpt-6.2-sol',
+        effort: 'xhigh',
+        tier: 'gpt_routine',
+        log: true
+      }
+    ]
+  });
+
+  assert.equal(report.attributedCommits, 2);
+  const sonnet = report.byModel.find((r) => r.modelId === SONNET);
+  assert.equal(sonnet.commits, 1);
+  assert.equal(sonnet.tier, 'light');
+  const sol = report.byModel.find((r) => r.modelId === SOL);
+  assert.equal(sol.commits, 1);
+  assert.equal(sol.tier, 'code');
+});
+
+test('dynamic hub-file exclusion prevents false Rule 4 rework on unrelated tickets while preserving leaf-module and same-ticket rework', (t) => {
+  const { env, stateFile } = fixture(t);
+  const stateDir = dirname(stateFile);
+  const { repoDir, commit } = makeRepo(t, 'demo-app');
+  const nowMs = Date.parse('2026-05-10T12:00:00Z');
+
+  // Create 5 commits touching central hub file src/hub.js (exceeds max(4, ceil(n * 0.12)) -> hub file).
+  const cUnrelatedFeature = commit(
+    { 'src/hub.js': 'export const v = 1;\n', 'src/featureA.js': 'export const a = 1;\n' },
+    'PROJ-801 Add feature A',
+    '2026-05-05T08:00:00Z'
+  );
+  const cUnrelatedFixOnHub = commit(
+    { 'src/hub.js': 'export const v = 2;\n' },
+    'PROJ-802 Fix unrelated routing issue in hub',
+    '2026-05-05T10:00:00Z'
+  );
+  const cSameTicketOnHub = commit(
+    { 'src/hub.js': 'export const v = 3;\n' },
+    'PROJ-803 Wire feature B in hub',
+    '2026-05-05T12:00:00Z'
+  );
+  commit(
+    { 'src/hub.js': 'export const v = 4;\n' },
+    'PROJ-803 Fix regression in hub wiring',
+    '2026-05-05T13:00:00Z'
+  );
+  // Leaf-module commit + later focused fix touching the same leaf module (different ticket)
+  const cLeafFeature = commit(
+    { 'src/hub.js': 'export const v = 5;\n', 'src/widget.js': 'export const w = 1;\n' },
+    'PROJ-804 Add widget module',
+    '2026-05-05T15:00:00Z'
+  );
+  commit(
+    { 'src/widget.js': 'export const w = 2;\n' },
+    'PROJ-899 Fix widget clipping glitch',
+    '2026-05-05T16:00:00Z'
+  );
+
+  writeJsonl(join(stateDir, 'commit-provenance.jsonl'), [
+    { commitSha: cUnrelatedFeature, modelId: OPUS, effort: 'medium', tier: 'gpt_routine', provenanceStatus: 'governed' },
+    { commitSha: cUnrelatedFixOnHub, modelId: NEON, effort: 'high', tier: 'gpt_routine', provenanceStatus: 'governed' },
+    { commitSha: cSameTicketOnHub, modelId: SOL, effort: 'xhigh', tier: 'gpt_routine', provenanceStatus: 'governed' },
+    { commitSha: cLeafFeature, modelId: SONNET, effort: 'medium', tier: 'gpt_routine', provenanceStatus: 'governed' }
+  ]);
+
+  const report = computeScorecard({
+    env,
+    stateDir,
+    now: () => nowMs,
+    config: { scorecard: { repos: [{ name: 'demo-app', path: repoDir }] } }
+  });
+
+  // Opus (PROJ-801) touched src/hub.js, followed by unrelated PROJ-802 fix on src/hub.js -> must stay CLEAN!
+  const opus = report.byModel.find((r) => r.modelId === OPUS);
+  assert.equal(opus.cleanFirstPass, 1);
+  assert.equal(opus.reworkCount, 0);
+
+  // Sol (PROJ-803) had a same-ticket follow-up fix on src/hub.js -> Rule 3 still catches rework + regression!
+  const sol = report.byModel.find((r) => r.modelId === SOL);
+  assert.equal(sol.cleanFirstPass, 0);
+  assert.equal(sol.reworkCount, 1);
+  assert.equal(sol.regressionCount, 1);
+
+  // Sonnet (PROJ-804) had a focused cross-ticket fix on leaf file src/widget.js -> Rule 4 still catches rework!
+  const sonnet = report.byModel.find((r) => r.modelId === SONNET);
+  assert.equal(sonnet.cleanFirstPass, 0);
+  assert.equal(sonnet.reworkCount, 1);
+});

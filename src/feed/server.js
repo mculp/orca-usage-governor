@@ -94,7 +94,29 @@ export async function startFeedServer(config = {}, {
     scorecardRefreshing = true;
     try {
       const hasRepos = Boolean(config.scorecard?.repos?.length || config.feed?.extraRepos?.length);
-      const report = sanitizeScorecardForCache(computeScorecard({ config, stateDir, env, now }));
+      const resolvedCommits = snapshot?.[fullFeed]?.groups
+        ? [...snapshot[fullFeed].groups.values()].flat()
+        : (snapshot?.commits ?? []);
+      const collectorSources = [
+        ...(local.snapshot ? [{ id: 'local', snapshot: local.snapshot }] : []),
+        ...bridges.filter((bridge) => bridge.snapshot).map((bridge) => ({ id: bridge.id, snapshot: bridge.snapshot }))
+      ];
+      const orcaSources = collectorSources
+        .filter((source) => source.snapshot?.orcaFacts)
+        .map((source) => ({ summary: source.snapshot.orcaFacts, host: source.id }));
+      const launchDecisions = collectorSources.flatMap((source) => source.snapshot?.launchDecisions ?? []);
+      const extraProvenanceRows = collectorSources.flatMap((source) => source.snapshot?.provenance ?? []);
+      const report = sanitizeScorecardForCache(
+        computeScorecard({
+          config,
+          stateDir,
+          env,
+          now,
+          resolvedCommits,
+          ...(orcaSources.length ? { orcaSources, launchDecisions } : {}),
+          ...(extraProvenanceRows.length ? { extraProvenanceRows } : {})
+        })
+      );
       if (report && (hasRepos || report.totalCommits > 0 || report.byTier.length > 0 || !localScorecard)) {
         localScorecard = report;
         if (hasRepos || report.totalCommits > 0 || report.byTier.length > 0) {

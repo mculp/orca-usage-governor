@@ -4,7 +4,7 @@ import { parseGovernorArgs, governWorkers, runtimePaths } from '../core/governor
 import { appendTelemetry, launchOrigin, runAgentLauncher, runLauncher } from '../core/launcher.mjs';
 import { runSavingsReport } from '../core/savings.mjs';
 import {
-  computeScorecard,
+  computeScorecardWithOrca,
   filterScorecardByTier,
   readScorecardCache,
   sanitizeScorecardForCache,
@@ -143,7 +143,7 @@ export async function callTool(name, input = {}, dependencies = {}) {
     let report = cached;
     if (!report) {
       report = sanitizeScorecardForCache(
-        computeScorecard({
+        await computeScorecardWithOrca({
           ...dependencies,
           windowDays: input.days
         })

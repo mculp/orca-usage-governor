@@ -1,7 +1,7 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, extname, join, resolve, sep } from 'node:path';
-import { parseArgs } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
 import {
   ASTRA,
   CURSOR,
@@ -16,8 +16,19 @@ import {
   canonicalModel
 } from './catalog.mjs';
 import { normalizeConfig, readConfig, record, runtimePaths, scorecardDefaults, writePrivate } from './config.mjs';
+import { handleHashes } from './fleet.mjs';
 import { hasCredential } from './privacy.mjs';
-import { loadProvenanceStore, provenancePaths } from '../provenance.js';
+import { createOrcaDbReader } from '../feed/orca-db.js';
+import { collectorOrcaFacts } from '../feed/remote-collector.js';
+import {
+  indexOrcaProvenance,
+  loadProvenanceLaunches,
+  loadProvenanceStore,
+  provenancePaths,
+  resolveCommitProvenance
+} from '../provenance.js';
+
+const execFileAsync = promisify(execFile);
 
 export const SCORECARD_TIERS = Object.freeze([
   'intensive_3d',
@@ -341,6 +352,15 @@ function stripMarkdown(value) {
   return value.replace(/[*`~_]+/g, '').trim();
 }
 
+function stripVerdictPrefix(line) {
+  return stripMarkdown(
+    line
+      .trim()
+      .replace(/^#{1,6}\s*/, '')
+      .replace(/^(?:[-*+]\s+)+/, '')
+  );
+}
+
 function findShaInLine(line, excludeSha = null) {
   const matches = line.matchAll(/(?:`|\b)([0-9a-f]{7,40})(?:`|\b)/gi);
   for (const match of matches) {
@@ -425,8 +445,8 @@ export function parseQaReport(text, fileName = '') {
 
   let verdict = 'unknown';
   for (let i = 0; i < lines.length; i++) {
-    const clean = stripMarkdown(lines[i]);
-    const inline = /^(?:VERDICT|RELEASE[- ]READINESS)\s*:\s*(.+)$/i.exec(clean);
+    const clean = stripVerdictPrefix(lines[i]);
+    const inline = /^(?:VERDICT|RELEASE[- ]READINESS)\s*(?::|[-—–])?\s*(.+)$/i.exec(clean);
     if (inline) {
       const parsed = parseVerdictText(inline[1]);
       if (parsed !== 'unknown') {
@@ -437,7 +457,7 @@ export function parseQaReport(text, fileName = '') {
     if (/^#{1,4}\s*(?:verdict|release[- ]readiness)\b/i.test(lines[i].trim())) {
       for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
         if (!lines[j].trim()) continue;
-        const parsed = parseVerdictText(lines[j]);
+        const parsed = parseVerdictText(stripVerdictPrefix(lines[j]));
         if (parsed !== 'unknown') {
           verdict = parsed;
           break;
@@ -556,10 +576,12 @@ function matchFindingToCommits(finding, testedAttributed, allRepoCommits) {
   // 1. Later fix commit for finding.ticket whose specific files overlap a tested commit.
   const fixCommits = allRepoCommits.filter((commit) => commit.tickets.includes(finding.ticket));
   for (const fix of fixCommits) {
-    const fixFiles = new Set(fix.specificFiles);
+    const useLeaf = fix.leafFiles && fix.leafFiles.length > 0;
+    const fixFiles = new Set(useLeaf ? fix.leafFiles : fix.specificFiles);
     if (!fixFiles.size) continue;
     for (const candidate of testedAttributed) {
-      if (fix.committedAtMs > candidate.committedAtMs && candidate.specificFiles.some((f) => fixFiles.has(f))) {
+      const candidateFiles = useLeaf ? (candidate.leafFiles ?? candidate.specificFiles) : candidate.specificFiles;
+      if (fix.committedAtMs > candidate.committedAtMs && candidateFiles.some((f) => fixFiles.has(f))) {
         matched.add(candidate);
       }
     }
@@ -735,7 +757,7 @@ export function readScorecardCache(options = {}) {
     if (!record(parsed) || parsed.version !== 1) return null;
     const generatedMs = Date.parse(parsed.generatedAt);
     if (!Number.isFinite(generatedMs)) return null;
-    if (now() - generatedMs > maxAgeMs) return null;
+    if (now() - generatedMs > maxAgeMs || generatedMs - now() > maxAgeMs) return null;
     if (!Array.isArray(parsed.byTier) || !Array.isArray(parsed.byModel) || !Array.isArray(parsed.models)) return null;
     return parsed;
   } catch {
@@ -829,6 +851,131 @@ function resolveQaSources(config, options, repos) {
   return config.scorecard?.qaReportSources ?? [];
 }
 
+function provenanceRank(prov) {
+  if (!record(prov)) return 0;
+  const status = prov.provenanceStatus ?? prov.status;
+  if (status === 'governed' && normalizeModelId(prov)) return 4;
+  if (status === 'governed') return 3;
+  if (status === 'ungoverned_agent' && normalizeModelId(prov)) return 2;
+  if (status !== 'manual' && status !== 'not_recorded' && normalizeModelId(prov)) return 1;
+  return 0;
+}
+
+function repoWorktreePaths(repoPath, execGit) {
+  const paths = new Set();
+  const addPath = (value) => {
+    if (!value) return;
+    paths.add(value);
+    try {
+      paths.add(realpathSync(value));
+    } catch {
+      // Ignore unresolvable worktree paths.
+    }
+  };
+  addPath(repoPath);
+  try {
+    const out = execGit(repoPath, ['worktree', 'list', '--porcelain']);
+    for (const line of out.split(/\r?\n/)) {
+      if (line.startsWith('worktree ')) addPath(line.slice('worktree '.length).trim());
+    }
+  } catch {
+    // Non-worktree or unavailable git; keep main path only.
+  }
+  return paths;
+}
+
+export async function loadLocalOrcaSources({
+  repos = [],
+  env = process.env,
+  now = Date.now,
+  orcaDataDir,
+  sessionDbPath,
+  orchestrationDbPath,
+  execGit = defaultExecGit
+} = {}) {
+  try {
+    const readOrcaFacts = createOrcaDbReader({
+      env,
+      now,
+      ...(orcaDataDir !== undefined ? { orcaDataDir } : {}),
+      ...(sessionDbPath !== undefined ? { sessionDbPath } : {}),
+      ...(orchestrationDbPath !== undefined ? { orchestrationDbPath } : {})
+    });
+    const facts = await readOrcaFacts();
+    if (!facts.sessionModels.size && !facts.sessionDispatches.size && !facts.dispatchMeta.size) {
+      return [];
+    }
+    const reposById = new Map();
+    const registerRepo = (id, entry) => {
+      if (!id) return;
+      for (const key of new Set([id, ...handleHashes(id)])) {
+        const list = reposById.get(key) ?? [];
+        if (!list.some((item) => item.key === entry.key && item.path === entry.path)) list.push(entry);
+        reposById.set(key, list);
+      }
+    };
+    const pathToRepo = new Map();
+    const repoEntries = [];
+    for (const repo of repos) {
+      if (!repo?.path || !existsSync(repo.path)) continue;
+      let mainPath = repo.path;
+      try {
+        mainPath = realpathSync(repo.path);
+      } catch {
+        // Keep raw path.
+      }
+      const entry = { key: repo.name, path: repo.path, mainPath };
+      repoEntries.push(entry);
+      registerRepo(repo.name, entry);
+      registerRepo(basename(repo.path), entry);
+      registerRepo(basename(mainPath), entry);
+      for (const wtPath of repoWorktreePaths(repo.path, execGit)) {
+        pathToRepo.set(wtPath, entry);
+      }
+    }
+    for (const fact of facts.dispatchMeta.values()) {
+      if (!fact.repoId || !fact.worktreePath) continue;
+      let match = pathToRepo.get(fact.worktreePath);
+      if (!match) {
+        try {
+          match = pathToRepo.get(realpathSync(fact.worktreePath));
+        } catch {
+          match = undefined;
+        }
+      }
+      if (match) registerRepo(fact.repoId, match);
+    }
+    if (!process.env.NODE_TEST_CONTEXT && repoEntries.length) {
+      try {
+        const { stdout } = await execFileAsync(
+          env.ORCA_CLI_COMMAND || 'orca',
+          ['project', 'setups', '--environment', 'local', '--json'],
+          { env, timeout: 2000, maxBuffer: 8 * 1024 * 1024, windowsHide: true }
+        );
+        const reply = JSON.parse(stdout);
+        const setups = reply.ok !== false && Array.isArray(reply.result?.setups) ? reply.result.setups : [];
+        for (const setup of setups) {
+          if (typeof setup?.path !== 'string' || typeof setup?.repoId !== 'string') continue;
+          let resolvedSetup = setup.path;
+          try {
+            resolvedSetup = realpathSync(setup.path);
+          } catch {
+            // Keep raw setup path.
+          }
+          const match = repoEntries.find((entry) => entry.path === setup.path || entry.mainPath === resolvedSetup);
+          if (match) registerRepo(setup.repoId.replace(/^id:/, ''), match);
+        }
+      } catch {
+        // Orca CLI setups are optional; keep git-derived mappings.
+      }
+    }
+    const summary = await collectorOrcaFacts(facts, reposById);
+    return [{ summary, host: 'local' }];
+  } catch {
+    return [];
+  }
+}
+
 export function computeScorecard(options = {}) {
   const { env = process.env, now = Date.now, stateDir, logFile, execGit = defaultExecGit } = options;
   const config = options.config ? normalizeConfig(options.config) : readConfig(env);
@@ -864,27 +1011,117 @@ export function computeScorecard(options = {}) {
     if (row.dispatchId) bindingsByDispatch.set(row.dispatchId, row);
   }
 
-  const allLanded = [];
-  const globalSeenShas = new Set();
-  const repoCommitsByName = new Map();
-  let totalQaPasses = 0;
+  // Index optional pre-resolved Commit Pulse commits (local + remote collectors + PR rollups).
+  const resolvedBySha = new Map();
+  const resolvedProjectKeyBySha = new Map();
+  if (Array.isArray(options.resolvedCommits)) {
+    for (const item of options.resolvedCommits) {
+      const sha = typeof (item?.sha ?? item?.commitSha) === 'string' ? (item.sha ?? item.commitSha).toLowerCase() : null;
+      if (!sha || !/^[0-9a-f]{40}$/.test(sha)) continue;
+      if (typeof item.projectKey === 'string' && item.projectKey) resolvedProjectKeyBySha.set(sha, item.projectKey);
+      if (!record(item.provenance)) continue;
+      const existing = resolvedBySha.get(sha);
+      if (!existing || provenanceRank(item.provenance) > provenanceRank(existing)) {
+        resolvedBySha.set(sha, item.provenance);
+      }
+    }
+  }
+  // Merge optional extra raw provenance rows (e.g., from paired remote collectors).
+  if (Array.isArray(options.extraProvenanceRows)) {
+    for (const row of options.extraProvenanceRows) {
+      const sha = typeof row?.commitSha === 'string' ? row.commitSha.toLowerCase() : null;
+      if (!sha || !/^[0-9a-f]{40}$/.test(sha)) continue;
+      const existing = byCommit.get(sha);
+      if (!existing || provenanceRank(row) > provenanceRank(existing)) byCommit.set(sha, row);
+    }
+  }
 
+  // Read landed commits per repo first so Orca provenance resolution has project-scoped SHAs.
+  const landedByRepo = [];
+  const globalSeenShas = new Set();
+  const projectShas = new Map();
   for (const repo of repos) {
     const commits = readLandedCommits(repo.path, repo.name, cutoffMs, execGit).filter((commit) => {
       if (globalSeenShas.has(commit.sha)) return false;
       globalSeenShas.add(commit.sha);
       return true;
     });
+    const projectKey =
+      commits.map((commit) => resolvedProjectKeyBySha.get(commit.sha)).find(Boolean) ?? repo.name;
+    landedByRepo.push({ repo, commits, projectKey });
+    const shas = commits.map((commit) => commit.sha);
+    projectShas.set(repo.name, shas);
+    if (projectKey !== repo.name) projectShas.set(projectKey, shas);
+  }
 
-    // Attach model/tier attribution from provenance store.
-    for (const commit of commits) {
-      let prov = byCommit.get(commit.sha);
-      if (prov && !normalizeModelId(prov)) {
-        const binding = (prov.bindingId && bindingsById.get(prov.bindingId)) ||
-          (prov.dispatchId && bindingsByDispatch.get(prov.dispatchId));
-        if (binding) prov = { ...binding, ...prov, modelId: prov.modelId ?? binding.modelId, model: prov.model ?? binding.model, harness: prov.harness ?? binding.harness, effort: prov.effort ?? binding.effort, tier: prov.tier ?? binding.tier };
+  let orcaFacts = options.orcaFacts ?? null;
+  if (!orcaFacts && Array.isArray(options.orcaSources) && options.orcaSources.length) {
+    let launchDecisions = options.launchDecisions;
+    if (!launchDecisions) {
+      try {
+        launchDecisions = loadProvenanceLaunches({ stateDir, env });
+      } catch {
+        launchDecisions = [];
       }
-      const modelId = prov && prov.provenanceStatus !== 'manual' ? normalizeModelId(prov) : null;
+    }
+    orcaFacts = indexOrcaProvenance(options.orcaSources, launchDecisions, nowMs, projectShas);
+  }
+
+  const allLanded = [];
+  const repoCommitsByName = new Map();
+  let totalQaPasses = 0;
+
+  for (const { repo, commits, projectKey } of landedByRepo) {
+    // Dynamically identify central hub files touched across many unrelated commits in this repo.
+    const fileTouchCounts = new Map();
+    for (const commit of commits) {
+      for (const file of commit.files) {
+        fileTouchCounts.set(file, (fileTouchCounts.get(file) ?? 0) + 1);
+      }
+    }
+    const hubThreshold = Math.max(4, Math.ceil(commits.length * 0.12));
+    const hubFiles = new Set(
+      [...fileTouchCounts.entries()]
+        .filter(([, count]) => count >= hubThreshold)
+        .map(([file]) => file)
+    );
+
+    // Attach model/tier attribution from provenance store, resolved Commit Pulse commits, or Orca SQLite facts.
+    for (const commit of commits) {
+      commit.leafFiles = commit.specificFiles.filter((file) => !hubFiles.has(file));
+      let localProv = byCommit.get(commit.sha);
+      if (localProv && !normalizeModelId(localProv)) {
+        const binding = (localProv.bindingId && bindingsById.get(localProv.bindingId)) ||
+          (localProv.dispatchId && bindingsByDispatch.get(localProv.dispatchId));
+        if (binding) {
+          localProv = {
+            ...binding,
+            ...localProv,
+            modelId: localProv.modelId ?? binding.modelId,
+            model: localProv.model ?? binding.model,
+            harness: localProv.harness ?? binding.harness,
+            effort: localProv.effort ?? binding.effort,
+            tier: localProv.tier ?? binding.tier
+          };
+        }
+      }
+      const resolvedProv = resolvedBySha.get(commit.sha);
+      let prov = provenanceRank(resolvedProv) > provenanceRank(localProv) ? resolvedProv : localProv;
+      if (orcaFacts && provenanceRank(prov) < 3) {
+        try {
+          const orcaResolved = resolveCommitProvenance(
+            { sha: commit.sha, projectKey, committedAt: new Date(commit.committedAtMs).toISOString() },
+            { trackingStartedAt: store.trackingStartedAt ?? null, commits: localProv ? new Map([[commit.sha, localProv]]) : new Map() },
+            {},
+            { orcaFacts }
+          );
+          if (provenanceRank(orcaResolved) > provenanceRank(prov)) prov = orcaResolved;
+        } catch {
+          // Fail-open if Orca provenance resolution encounters partial records.
+        }
+      }
+      const provStatus = prov?.provenanceStatus ?? prov?.status ?? null;
+      const modelId = prov && provStatus !== 'manual' && provStatus !== 'not_recorded' ? normalizeModelId(prov) : null;
       if (modelId) {
         const rawTier = prov.tier ?? prov.jevTier ?? null;
         commit.attributed = true;
@@ -934,15 +1171,25 @@ export function computeScorecard(options = {}) {
         const rangeShas = resolveGitRange(repo.path, report.baselineSha, report.targetSha, execGit);
         const testedCommits = rangeShas.map((sha) => commitBySha.get(sha)).filter(Boolean);
         if (!testedCommits.length) continue;
-        totalQaPasses++;
         const testedAttributed = testedCommits.filter((commit) => commit.attributed);
-        for (const commit of testedAttributed) commit.qaChecked = true;
+        const resolvedVerdict = report.verdict === 'green' || report.verdict === 'blocked';
 
-        let anyFindingMatchedNarrowly = false;
-        for (const finding of report.findings) {
-          const matched = matchFindingToCommits(finding, testedAttributed, commits);
-          if (matched.length) anyFindingMatchedNarrowly = true;
+        const findingMatches = report.findings.map((finding) => ({
+          finding,
+          matched: matchFindingToCommits(finding, testedAttributed, commits)
+        }));
+        const anyFindingMatchedNarrowly = findingMatches.some(({ matched }) => matched.length > 0);
+
+        // Never penalize qaChecked for an unresolved "unknown" verdict unless explicit findings matched.
+        if (!resolvedVerdict && !anyFindingMatchedNarrowly) continue;
+        totalQaPasses++;
+
+        if (resolvedVerdict) {
+          for (const commit of testedAttributed) commit.qaChecked = true;
+        }
+        for (const { finding, matched } of findingMatches) {
           for (const commit of matched) {
+            commit.qaChecked = true;
             commit.qaLinkedTickets.add(finding.ticket);
             if (finding.severity === 'low') {
               commit.lowFindings++;
@@ -978,10 +1225,10 @@ export function computeScorecard(options = {}) {
       const laterIsFix = isFixCommit(later);
       const laterIsRegression = REGRESSION_SUBJECT_RE.test(later.subject);
       const laterHasCode = hasCodeFile(later.files);
-      const laterSpecific = new Set(later.specificFiles);
-      const focusedFix = laterIsFix && laterSpecific.size > 0 && laterSpecific.size <= 6;
+      const laterLeaf = new Set(later.leafFiles);
+      const focusedFix = laterIsFix && laterLeaf.size > 0 && laterLeaf.size <= 6;
 
-      // Track most recent attributed commit per specific file for focused-fix attribution.
+      // Track most recent attributed commit per non-hub leaf file for focused-fix attribution.
       const latestByFile = new Map();
 
       for (let j = i - 1; j >= 0; j--) {
@@ -1013,10 +1260,10 @@ export function computeScorecard(options = {}) {
           continue;
         }
 
-        // 4. Specific-module file overlap for focused fix commits
+        // 4. Specific non-hub leaf module file overlap for focused fix commits
         if (focusedFix) {
-          for (const file of earlier.specificFiles) {
-            if (laterSpecific.has(file) && !latestByFile.has(file)) {
+          for (const file of earlier.leafFiles) {
+            if (laterLeaf.has(file) && !latestByFile.has(file)) {
               latestByFile.set(file, earlier);
             }
           }
@@ -1261,6 +1508,21 @@ const scorecardHelp = `Usage: orca-governor scorecard [options]
   --no-cache         Do not update scorecard-cache.json
   --json             Print sanitized scorecard JSON`;
 
+export async function computeScorecardWithOrca(options = {}) {
+  if (options.resolvedCommits || options.orcaSources || options.orcaFacts) {
+    return computeScorecard(options);
+  }
+  const { env = process.env, now = Date.now } = options;
+  const config = options.config ? normalizeConfig(options.config) : readConfig(env);
+  let repos = resolveConfiguredRepos(config, options);
+  if (options.repo) {
+    const target = options.repo.toLowerCase();
+    repos = repos.filter((entry) => entry.name.toLowerCase() === target);
+  }
+  const orcaSources = repos.length ? await loadLocalOrcaSources({ repos, env, now, execGit: options.execGit }) : [];
+  return computeScorecard({ ...options, config, orcaSources });
+}
+
 export async function runScorecard(argv = [], dependencies = {}) {
   const { values } = parseArgs({
     args: argv,
@@ -1289,7 +1551,7 @@ export async function runScorecard(argv = [], dependencies = {}) {
     throw new Error('--tier expects one of: ' + SCORECARD_TIERS.join(', '));
   }
 
-  const full = computeScorecard({
+  const full = await computeScorecardWithOrca({
     ...dependencies,
     windowDays,
     repo: values.repo,
