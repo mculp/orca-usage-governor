@@ -25,6 +25,7 @@ import {
 import { askJev, NO_JEV, localTier, isUnsafeJevResponse } from './jev.mjs';
 import { healthReason, healthWarning, hostLimits } from './health.mjs';
 import { evaluateQuotas } from './quotas.mjs';
+import { buildJevQualityHint, lookupScorecardMultiplier, readScorecardCache } from './scorecard.mjs';
 import { resolveLaunchCaller } from '../feed/orca-db.js';
 import { sanitizeOverrideReason } from '../provenance.js';
 import {
@@ -75,7 +76,11 @@ function preferences(tier, heavyCoding) {
   return [light, code, [tuple(LUNA, 'medium')], cursor];
 }
 
-function selectModels(quotas, groups, { policy, counts, count, unavailable }) {
+function selectModels(
+  quotas,
+  groups,
+  { policy, counts, count, unavailable, scorecard = null, tierGroup = null, allowScorecard = true }
+) {
   const choices = groups.flat();
   const candidates = Object.entries(MODEL_POLICY)
     .map(([id, { pool }]) => {
@@ -110,16 +115,22 @@ function selectModels(quotas, groups, { policy, counts, count, unavailable }) {
     row.eligible &&
     (used.get(row.pool) ?? 0) < quotas[row.pool].safeParallelCapacity &&
     (byModel.get(canonicalModel(row.id)) ?? 0) < row.safeParallelCapacity;
+  const qualityFor = (row) =>
+    allowScorecard && scorecard
+      ? lookupScorecardMultiplier(scorecard, { tierGroup, modelId: row.id, effort: row.effort })
+      : { multiplier: 1, row: null };
   const runway = (row) => row.runwayPctPerDay / (1 + 0.1 * (used.get(row.pool) ?? 0));
+  const poolRank = (row) => runway(row) * qualityFor(row).multiplier;
   for (let lane = 1; lane <= count; lane++) {
     const available = ordered.find((group) => group.some(canRun))?.filter(canRun);
     if (!available) break;
     const protectPaid = (row) =>
       row.paidUsage && row.weeklyLeftPct !== null && row.weeklyLeftPct < 20 &&
       available.some((peer) => peer.pool !== row.pool && peer.effectiveLeftPct >= 30);
-    const [pick] = available.sort((a, b) => Number(protectPaid(a)) - Number(protectPaid(b)) || runway(b) - runway(a));
+    const [pick] = available.sort((a, b) => Number(protectPaid(a)) - Number(protectPaid(b)) || poolRank(b) - poolRank(a));
     if (!pick) break;
     const { id, agent, model, effort, pool } = pick;
+    const quality = qualityFor(pick);
     used.set(pool, (used.get(pool) ?? 0) + 1);
     byModel.set(canonicalModel(id), (byModel.get(canonicalModel(id)) ?? 0) + 1);
     assignments.push({
@@ -128,7 +139,19 @@ function selectModels(quotas, groups, { policy, counts, count, unavailable }) {
       agent,
       model,
       effort,
-      flags: '--agent ' + agent + ' --model ' + model + (effort ? ' --effort ' + effort : '')
+      flags: '--agent ' + agent + ' --model ' + model + (effort ? ' --effort ' + effort : ''),
+      ...(quality.multiplier !== 1 && quality.row
+        ? {
+            scorecardAdjustment: {
+              modelId: id,
+              qualityScore: quality.row.qualityScore,
+              cleanFirstPassRatePct: quality.row.cleanFirstPassRatePct,
+              commits: quality.row.commits,
+              multiplier: quality.multiplier,
+              signal: quality.row.routingSignal
+            }
+          }
+        : {})
     });
   }
   return { assignments, candidates };
@@ -419,6 +442,11 @@ export async function governWorkers(request = {}, dependencies = {}) {
       return { leases, decision: blocked('invalid_placement', 'remote_repo_not_ready_on_target') };
     base.repoHash = handleHashes(repo.replace(/^id:/, ''))[0];
   }
+  const scorecardEnabled = config.scorecard?.routingEnabled !== false;
+  const scorecard = scorecardEnabled
+    ? (dependencies.scorecard !== undefined ? dependencies.scorecard : readScorecardCache({ env, now }))
+    : null;
+  const jevQualityHint = buildJevQualityHint(scorecard, env);
   const explicitTier = request.task?.isScriptable === true ? 'script'
     : request.task?.needs3d === true ? 'fable_complex'
       : request.tier === 'fast_inference' || request.fast === true ||
@@ -428,12 +456,22 @@ export async function governWorkers(request = {}, dependencies = {}) {
     : !policy.jevEnabled
       ? { ...NO_JEV, fallbackReason: 'jev_disabled' }
       : ((dependencies.decisionSocket ? await askWorker(dependencies.decisionSocket, summary) : null) ??
-        (await askJev(summary, { ...dependencies, env, fetch })));
+        (await askJev(summary, { ...dependencies, env, fetch, qualityHint: jevQualityHint })));
   const tier = override ? null : explicitTier ?? (jev.fallbackReason ? local : jev.jevTier);
   Object.assign(base, jev, { tier });
   if (isUnsafeJevResponse(jev.fallbackReason)) return { leases, decision: blocked('jev_rejected', jev.fallbackReason) };
   if (tier === 'script') return { leases, decision: blocked('script', 'prefer_script') };
   const heavy = jev.fallbackReason ? Number(request.task?.fileCount >= 4) : jev.heavyCoding;
+  const targetTierGroup =
+    tier === 'fable_complex'
+      ? 'intensive_3d'
+      : tier === 'neon_coord'
+        ? 'orchestrator'
+        : tier === 'fast_inference'
+          ? 'fast_inference'
+          : heavy >= 0.6
+            ? 'code'
+            : 'light';
   const preferred = override ? [[override]] : preferences(tier, heavy);
   // An automatic intensive 3D selection may only use the two max-effort models.
   const choiceFor = (choice) => tier === 'fable_complex' ? choice : routeModel(choice, policy);
@@ -477,7 +515,10 @@ export async function governWorkers(request = {}, dependencies = {}) {
       count: Math.min(count, slots(name), browserSlots(name)),
       policy,
       counts,
-      unavailable: unavailableHosts
+      unavailable: unavailableHosts,
+      scorecard,
+      tierGroup: targetTierGroup,
+      allowScorecard: !override
     });
     if (strict && fields.assignments.length < count) {
       const candidate = fields.candidates.find((row) => row.id === primary.id);
@@ -493,7 +534,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
     return fields;
   };
   const allowed = (target, targetRepo, fields) => {
-    const { id, agent, model, effort } = fields.assignments[0];
+    const { id, agent, model, effort, scorecardAdjustment } = fields.assignments[0];
     const picked = preferred.flat().find((choice) => {
       const routed = choiceFor(choice);
       return routed.id === id && routed.effort === effort;
@@ -507,6 +548,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
       decision: {
         ...base,
         ...fields,
+        ...(scorecardAdjustment ? { scorecardAdjustment } : {}),
         ...(selectionFallbackReason ? {
           selectionFallbackReason,
           downgradeReason: base.downgradeReason ?? selectionFallbackReason

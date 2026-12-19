@@ -22,7 +22,7 @@ import {
   Text,
   type PanelContext
 } from 'orca';
-import type { Host, HostStatus, PanelState, Policy, Quota, Savings } from './protocol';
+import type { Host, HostStatus, PanelState, Policy, Quota, Savings, Scorecard } from './protocol';
 
 const state = atom<PanelState | null>(null);
 const tab = atom('overview');
@@ -140,8 +140,71 @@ function hostHealth({ health, healthReason, healthWarning, activeBrowser, maxCon
   );
 }
 
+function fmtScorePct(value: number | null | undefined) {
+  return value == null ? '—' : value.toFixed(1) + '%';
+}
+
+function signalTone(signal: string) {
+  if (signal === 'boost') return 'accent' as const;
+  if (signal === 'caution') return 'warning' as const;
+  return 'neutral' as const;
+}
+
+function modelOutcomes(scorecard: Scorecard | null | undefined) {
+  if (!scorecard || (!scorecard.byTier.length && !scorecard.byModel.length)) return null;
+  const rows = scorecard.byModel.length ? scorecard.byModel : scorecard.byTier;
+  return (
+    <Card>
+      <Stack gap="sm">
+        <Heading level={3}>Model Outcomes</Heading>
+        <Text size="xs" muted>
+          {`${scorecard.windowDays}d · ${scorecard.attributedCommits} attributed commits · ${scorecard.totalQaPasses} QA passes`}
+        </Text>
+        {scorecard.byTier.length > 0 && (
+          <Stack gap="xs">
+            {scorecard.byTier.map((row) => (
+              <Row key={'tier-' + row.tier} justify="between" wrap>
+                <Text size="sm" weight="medium">
+                  {row.tier}
+                </Text>
+                <Text size="xs" muted>
+                  {`Clean ${fmtScorePct(row.cleanFirstPassRatePct)} · QA ${fmtScorePct(row.qaPassRatePct)} · n=${row.commits}`}
+                </Text>
+              </Row>
+            ))}
+          </Stack>
+        )}
+        {scorecard.byModel.length > 0 && (
+          <>
+            <Separator />
+            <Stack gap="xs">
+              {rows.map((row) => {
+                const label = 'modelId' in row ? (row.effort ? `${row.modelId}:${row.effort}` : row.modelId) : row.tier;
+                const key = 'modelId' in row ? `${row.tier}-${row.modelId}-${row.effort ?? ''}` : row.tier;
+                return (
+                  <Stack key={key} gap="xs">
+                    <Row justify="between" wrap>
+                      <Text size="sm" weight="medium">
+                        {label}
+                      </Text>
+                      <Badge tone={signalTone(row.routingSignal)}>{row.routingSignal.replace('_', ' ')}</Badge>
+                    </Row>
+                    <Text size="xs" muted>
+                      {`Clean ${fmtScorePct(row.cleanFirstPassRatePct)} · QA ${fmtScorePct(row.qaPassRatePct)} · Rework ${fmtScorePct(row.reworkRatePct)} · n=${row.commits}`}
+                    </Text>
+                  </Stack>
+                );
+              })}
+            </Stack>
+          </>
+        )}
+      </Stack>
+    </Card>
+  );
+}
+
 function overview(data: PanelState) {
-  const { hosts, refreshedAt, activeLeases, recentOffloads } = data.snapshot;
+  const { hosts, refreshedAt, activeLeases, recentOffloads, scorecard } = data.snapshot;
   return (
     <Stack gap="md">
       <Row justify="between" wrap>
@@ -193,6 +256,7 @@ function overview(data: PanelState) {
           </Stack>
         </Card>
       ))}
+      {modelOutcomes(scorecard)}
       <Text muted size="xs">
         {data.policy.hookMode === 'shadow'
           ? 'Shadow records proposed changes. Launches continue unchanged.'

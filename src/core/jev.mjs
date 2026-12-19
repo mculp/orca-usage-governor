@@ -1,6 +1,8 @@
 import { record } from './config.mjs';
+import { hasCredential } from './privacy.mjs';
 export const JEV_ENDPOINT = 'https://openrouter.ai/api/alpha/decisions';
 export const JEV_MODELS = Object.freeze(['typesafe/jev-1.14']);
+const SAFE_QUALITY_HINT_RE = /^[a-z0-9_=% ();.-]{1,180}$/i;
 const TIER_CRITERIA = Object.freeze({
   script:
     'Deterministic script, shell or CLI check, data query, lint/test command, or status check needing no LLM worker.',
@@ -90,7 +92,7 @@ export const NO_JEV = Object.freeze({
 
 export async function askJev(
   summary,
-  { env, fetch, jevEndpoint = JEV_ENDPOINT, jevModel = JEV_MODELS[0], timeoutMs = 4_000, minConfidence }
+  { env, fetch, jevEndpoint = JEV_ENDPOINT, jevModel = JEV_MODELS[0], timeoutMs = 4_000, minConfidence, qualityHint }
 ) {
   let url;
   try {
@@ -116,6 +118,11 @@ export async function askJev(
       positiveInteger(timeoutMs) ? Math.min(timeoutMs, 2_147_483_647) : 4_000
     );
   });
+  const safeQualityHint =
+    typeof qualityHint === 'string' && SAFE_QUALITY_HINT_RE.test(qualityHint) && !hasCredential(qualityHint, env)
+      ? qualityHint
+      : null;
+  const statePayload = safeQualityHint ? `${summary}\noutcome_evidence: ${safeQualityHint}` : summary;
   const ask = async () => {
     try {
       const response = await fetch(JEV_ENDPOINT, {
@@ -125,7 +132,7 @@ export async function askJev(
         headers: { Authorization: `Bearer ${env.OPENROUTER_API_KEY.trim()}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model: jevModel,
-          state: summary,
+          state: statePayload,
           questions: {
             tier: {
               type: 'choice',

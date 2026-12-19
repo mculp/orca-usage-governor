@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { hostname } from 'node:os';
 import { normalizeConfig, runtimePaths } from '../core/config.mjs';
+import { computeScorecard, readScorecardCache, sanitizeScorecardForCache, writeScorecardCache } from '../core/scorecard.mjs';
 import { listStopwatch } from '../core/stopwatch.mjs';
 import { localCredentials } from '../core/privacy.mjs';
 import { resolveCommitProvenance } from '../provenance.js';
@@ -84,6 +85,28 @@ export async function startFeedServer(config = {}, {
     ]
   }, { execGh, fetchImpl: fetcher, env, now });
   const stateDir = runtimePaths({}, env).dir;
+  let localScorecard = collector ? null : readScorecardCache({ stateDir, env, now });
+  let scorecardTimer = null;
+  let scorecardInitTimer = null;
+  let scorecardRefreshing = false;
+  function refreshScorecard() {
+    if (collector || closed || scorecardRefreshing) return;
+    scorecardRefreshing = true;
+    try {
+      const hasRepos = Boolean(config.scorecard?.repos?.length || config.feed?.extraRepos?.length);
+      const report = sanitizeScorecardForCache(computeScorecard({ config, stateDir, env, now }));
+      if (report && (hasRepos || report.totalCommits > 0 || report.byTier.length > 0 || !localScorecard)) {
+        localScorecard = report;
+        if (hasRepos || report.totalCommits > 0 || report.byTier.length > 0) {
+          writeScorecardCache(report, { stateDir, env });
+        }
+      }
+    } catch {
+      // Keep the last known local scorecard on transient errors.
+    } finally {
+      scorecardRefreshing = false;
+    }
+  }
   const prMerges = collector ? null : createPrMergeQueue({ stateDir, env, now, execGh, onUpdate: () => publish(false) });
   const summarizer = !collector && createSummarizer(feed.summarizer, {
     stateDir, env, now, onUpdate: publish, runCodex
@@ -213,10 +236,21 @@ export async function startFeedServer(config = {}, {
     }
     await ready;
     if (path === route + 'snapshot') {
-      // The stopwatch is local-only: it never enters the snapshot that the publisher sees.
-      return send(res, 200, collector ? snapshot : { ...snapshot, stopwatch: listStopwatch({ limit: 10, stateDir, env }) });
+      // Stopwatch and scorecard are local-only: they never enter the snapshot that the publisher sees.
+      return send(
+        res,
+        200,
+        collector
+          ? snapshot
+          : {
+              ...snapshot,
+              stopwatch: listStopwatch({ limit: 10, stateDir, env }),
+              ...(localScorecard ? { scorecard: localScorecard } : {})
+            }
+      );
     }
     if (!collector && path === route + 'stopwatch') return send(res, 200, { stopwatch: listStopwatch({ limit: 10, stateDir, env }) });
+    if (!collector && path === route + 'scorecard') return send(res, 200, { scorecard: localScorecard });
     if (path === route + 'events') {
       const initial = [['connected', { trackingStartedAt: snapshot.trackingStartedAt, revision: snapshot.revision }]];
       if (collector) initial.push(['snapshot', collectorEventSnapshot(snapshot)]);
@@ -240,6 +274,8 @@ export async function startFeedServer(config = {}, {
   function stop() {
     if (closed) return;
     closed = true;
+    if (scorecardInitTimer != null) clearTimeout(scorecardInitTimer);
+    if (scorecardTimer != null) clearInterval(scorecardTimer);
     githubSync?.stop();
     publisher?.stop();
     visibility?.stop();
@@ -272,6 +308,10 @@ export async function startFeedServer(config = {}, {
         publisher.start(snapshot);
       }
       githubSync?.start();
+      scorecardInitTimer = setTimeout(refreshScorecard, 0);
+      scorecardInitTimer.unref?.();
+      scorecardTimer = setInterval(refreshScorecard, 120_000);
+      scorecardTimer.unref?.();
     }
   } catch (error) {
     stop();

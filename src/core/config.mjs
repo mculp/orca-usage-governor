@@ -24,7 +24,8 @@ export function runtimePaths(options = {}, env = process.env) {
     stateFile: resolve(options.stateFile ?? resolve(dir, 'state.json')),
     logFile: resolve(options.logFile ?? resolve(dir, 'decisions.jsonl')),
     autoStateFile: resolve(options.autoStateFile ?? resolve(dir, 'automations-state.json')),
-    metricsFile: resolve(dir, 'prospective-metrics.jsonl')
+    metricsFile: resolve(dir, 'prospective-metrics.jsonl'),
+    scorecardCacheFile: resolve(options.scorecardCacheFile ?? resolve(dir, 'scorecard-cache.json'))
   };
 }
 
@@ -221,8 +222,53 @@ export const HEALTH_LIMITS = {
   maxConcurrentBrowser: (value) => integer(value)
 };
 
+export const scorecardDefaults = Object.freeze({
+  windowDays: 30,
+  reworkWindowHours: 72,
+  minSamples: 5,
+  routingWeight: 0.2,
+  routingEnabled: true,
+  repos: [],
+  qaReportSources: []
+});
+
+function normalizeScorecard(scorecard) {
+  keys(scorecard, Object.keys(scorecardDefaults));
+  const normalized = {
+    ...scorecardDefaults,
+    ...scorecard,
+    repos: scorecard.repos ?? [],
+    qaReportSources: scorecard.qaReportSources ?? []
+  };
+  check(integer(normalized.windowDays, 1, 180));
+  check(integer(normalized.reworkWindowHours, 1, 720));
+  check(integer(normalized.minSamples, 1, 100));
+  check(Number.isFinite(normalized.routingWeight) && normalized.routingWeight >= 0 && normalized.routingWeight <= 0.5);
+  check(typeof normalized.routingEnabled === 'boolean');
+  check(Array.isArray(normalized.repos) && Array.isArray(normalized.qaReportSources));
+  normalized.repos = normalized.repos.map((entry) => {
+    keys(entry, ['name', 'path']);
+    check(feedText(entry.path) && (entry.name === undefined || feedText(entry.name)));
+    return entry.name === undefined ? { path: entry.path } : { name: entry.name, path: entry.path };
+  });
+  normalized.qaReportSources = normalized.qaReportSources.map((source) => {
+    keys(source, ['repo', 'dir', 'pattern']);
+    check(
+      feedText(source.dir) &&
+      (source.repo === undefined || feedText(source.repo)) &&
+      (source.pattern === undefined || feedText(source.pattern))
+    );
+    return {
+      ...(source.repo === undefined ? {} : { repo: source.repo }),
+      dir: source.dir,
+      ...(source.pattern === undefined ? {} : { pattern: source.pattern })
+    };
+  });
+  return normalized;
+}
+
 export function normalizeConfig(config = {}, { migrate = false } = {}) {
-  keys(config, ['hosts', 'automations', 'policy', 'feed']);
+  keys(config, ['hosts', 'automations', 'policy', 'feed', 'scorecard']);
   const defaults = defaultConfig();
   if (config.policy !== undefined) keys(config.policy, Object.keys(defaults.policy));
   const { hosts = {}, automations = {} } = config;
@@ -290,7 +336,8 @@ export function normalizeConfig(config = {}, { migrate = false } = {}) {
   }
   return {
     hosts, automations, policy,
-    ...(config.feed === undefined ? {} : { feed: normalizeFeed(config.feed) })
+    ...(config.feed === undefined ? {} : { feed: normalizeFeed(config.feed) }),
+    ...(config.scorecard === undefined ? {} : { scorecard: normalizeScorecard(config.scorecard) })
   };
 }
 

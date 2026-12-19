@@ -68,6 +68,42 @@ export type Decision = {
   jevLatencyMs: number | null;
   jevCostUsd: number | null;
 };
+export type ScorecardMetrics = {
+  commits: number;
+  cleanFirstPass: number;
+  cleanFirstPassRatePct: number | null;
+  qaChecked: number;
+  qaClean: number;
+  qaPassRatePct: number | null;
+  lowFindings?: number;
+  reworkCount: number;
+  reworkRatePct: number | null;
+  regressionCount: number;
+  regressionRatePct: number | null;
+  revertCount?: number;
+  launches?: number;
+  launchFailures?: number;
+  launchReliabilityPct: number | null;
+  confidence: 'insufficient' | 'directional' | 'confident';
+  qualityScore: number | null;
+  routingMultiplier: number;
+  routingSignal: 'boost' | 'neutral' | 'caution' | 'insufficient_data';
+};
+export type ScorecardTierRow = ScorecardMetrics & { tier: string };
+export type ScorecardModelRow = ScorecardMetrics & { tier: string; modelId: string; effort: string | null };
+export type Scorecard = {
+  version?: number;
+  generatedAt: string;
+  windowDays: number;
+  minSamples: number;
+  totalCommits: number;
+  attributedCommits: number;
+  totalQaPasses: number;
+  qaCoveredCommits: number;
+  byTier: ScorecardTierRow[];
+  byModel: ScorecardModelRow[];
+  models?: (ScorecardMetrics & { modelId: string })[];
+};
 export type Snapshot = {
   refreshedAt: number | null;
   hosts: Record<string, HostStatus>;
@@ -75,6 +111,7 @@ export type Snapshot = {
   modelCounts: Record<string, number>;
   activeLeases?: number;
   recentOffloads?: { local: number; remote: number; autoOffloaded: number };
+  scorecard?: Scorecard | null;
 };
 export type PanelState = {
   snapshot: Snapshot;

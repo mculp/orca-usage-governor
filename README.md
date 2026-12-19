@@ -124,6 +124,33 @@ orca-governor stopwatch list --limit 10 --json
 
 Stages are `queued`, `building`, `testing`, `qa`, `deploying` and `live`. A reported `--duration-ms` replaces the time measured between marks for that stage. The local Commit Pulse page shows the latest ten runs; the public hub snapshot never includes them.
 
+## Retrospective Model-Outcome Scorecard
+
+`orca-governor scorecard` scores models and tiers from existing local Git history, governor provenance (`commit-provenance.jsonl` and `decisions.jsonl`), and optional local QA pass reports at zero LLM cost:
+
+```sh
+orca-governor scorecard --days 30
+orca-governor scorecard --tier code --repo-path /path/to/demo-app --qa-dir /path/to/qa-reports --json
+```
+
+Configure repositories and optional QA report sources under `scorecard` in `~/.config/orca-governor/config.json`:
+
+```json
+{
+  "scorecard": {
+    "windowDays": 30,
+    "reworkWindowHours": 72,
+    "minSamples": 5,
+    "routingWeight": 0.2,
+    "routingEnabled": true,
+    "repos": [{ "name": "demo-app", "path": "/path/to/demo-app" }],
+    "qaReportSources": [{ "repo": "demo-app", "dir": "/path/to/qa-reports", "pattern": "pass-*-report.md" }]
+  }
+}
+```
+
+Sanitized aggregate numbers are cached in `<stateDir>/scorecard-cache.json` (`0600`) with no repo names, commit SHAs, ticket IDs, or file paths. Models with fewer than `minSamples` landed commits keep a neutral `1.0x` multiplier. Above the threshold, a bounded `[0.75, 1.15]` multiplier gently favors higher-quality peers within a balanced tier without overriding tier precedence, hard quota floors, paid-overage brakes, concurrency caps, or explicit `--override` requests. The local Commit Pulse page and Orca panel show the scorecard locally; public snapshots and published hub payloads never include it.
+
 ## Host health and browser limits
 
 | Setting | Default | Effect |
@@ -174,6 +201,7 @@ Activation atomically refreshes `~/.orca/usage-governor/mcp-entry.mjs` for the c
 | `governor_launch` | Preview a `worker`, `retry` or `agent` using `kind`. Only `launch: true` can start work. `dryRun: true` takes precedence. |
 | `governor_status` | Read live quotas, active slots, host policy and recent decisions. |
 | `governor_savings` | Reconcile coverage, Jev overhead and measured usage, optionally by repo and host. |
+| `governor_scorecard` | Compute or read the sanitized retrospective model-outcome scorecard (`days`, `tier`, `refresh`). |
 
 ## Privacy and reporting
 

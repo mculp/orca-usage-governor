@@ -99,6 +99,58 @@ export default defineCheck({
               healthReason: 'host_low_disk',
               healthWarning: null
             }
+          },
+          scorecard: {
+            version: 1,
+            generatedAt: '2026-12-11T20:00:00Z',
+            windowDays: 30,
+            minSamples: 5,
+            totalCommits: 12,
+            attributedCommits: 10,
+            totalQaPasses: 2,
+            qaCoveredCommits: 8,
+            byTier: [
+              {
+                tier: 'code',
+                commits: 10,
+                cleanFirstPass: 9,
+                cleanFirstPassRatePct: 90,
+                qaChecked: 8,
+                qaClean: 8,
+                qaPassRatePct: 100,
+                reworkCount: 1,
+                reworkRatePct: 10,
+                regressionCount: 0,
+                regressionRatePct: 0,
+                launchReliabilityPct: 100,
+                confidence: 'directional',
+                qualityScore: 94.5,
+                routingMultiplier: 1.116,
+                routingSignal: 'boost'
+              }
+            ],
+            byModel: [
+              {
+                tier: 'code',
+                modelId: 'claude/claude-opus-5-5',
+                effort: 'medium',
+                commits: 10,
+                cleanFirstPass: 9,
+                cleanFirstPassRatePct: 90,
+                qaChecked: 8,
+                qaClean: 8,
+                qaPassRatePct: 100,
+                reworkCount: 1,
+                reworkRatePct: 10,
+                regressionCount: 0,
+                regressionRatePct: 0,
+                launchReliabilityPct: 100,
+                confidence: 'directional',
+                qualityScore: 94.5,
+                routingMultiplier: 1.116,
+                routingSignal: 'boost'
+              }
+            ]
           }
         }
       }

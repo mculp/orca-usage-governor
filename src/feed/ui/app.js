@@ -115,6 +115,7 @@
     connectedOnce: false,
     groupSig: '',
     stopwatch: null,
+    scorecard: null,
   };
   let $ = {};
   let sparkSeq = 0;
@@ -1931,6 +1932,58 @@
     } catch { /* The next poll retries. */ }
   }
 
+  function fmtScorePct(v) { return Number.isFinite(v) ? `${v.toFixed(1)}%` : '—'; }
+  function renderScorecard() {
+    const sc = S.scorecard;
+    const tiers = Array.isArray(sc?.byTier) ? sc.byTier : [];
+    const models = Array.isArray(sc?.byModel) ? sc.byModel : [];
+    $.scBlock.hidden = S.publicView || !sc || (!tiers.length && !models.length);
+    if ($.scBlock.hidden) {
+      $.scMeta.textContent = '';
+      $.scBody.replaceChildren();
+      return;
+    }
+    const meta = [
+      `${sc.windowDays || 30}d window`,
+      `${sc.attributedCommits ?? 0} attributed / ${sc.totalCommits ?? 0} landed commits`,
+      `${sc.totalQaPasses ?? 0} QA passes (${sc.qaCoveredCommits ?? 0} covered)`
+    ].join(' · ');
+    $.scMeta.textContent = meta;
+
+    const children = [];
+    if (tiers.length) {
+      children.push(h('div', { class: 'sc-tiers' }, tiers.map((row) =>
+        h('div', { class: 'sc-tier', dataset: { signal: row.routingSignal || 'neutral' } },
+          h('div', { class: 'sc-tier-head' },
+            h('span', { class: 'sc-tier-name', text: row.tier }),
+            h('span', { class: `sc-signal is-${row.routingSignal || 'neutral'}`, text: (row.routingSignal || 'neutral').replace('_', ' ') })),
+          h('div', { class: 'sc-tier-stats num' },
+            h('span', { text: `Clean ${fmtScorePct(row.cleanFirstPassRatePct)}` }),
+            h('span', { text: `QA ${fmtScorePct(row.qaPassRatePct)}` }),
+            h('span', { text: `Rework ${fmtScorePct(row.reworkRatePct)}` }),
+            h('span', { text: `n=${row.commits ?? 0}` }))))));
+    }
+    if (models.length) {
+      const head = h('thead', null, h('tr', null,
+        ['Tier', 'Model', 'n', 'Clean', 'QA', 'Rework', 'Regr', 'Score', 'Mult', 'Signal']
+          .map((label) => h('th', { scope: 'col', text: label }))));
+      const body = h('tbody', null, models.map((row) =>
+        h('tr', null,
+          h('td', { class: 'sc-mono', text: row.tier || '—' }),
+          h('td', { class: 'sc-mono', text: row.effort ? `${row.modelId}:${row.effort}` : (row.modelId || '—') }),
+          h('td', { class: 'num', text: String(row.commits ?? 0) }),
+          h('td', { class: 'num', text: fmtScorePct(row.cleanFirstPassRatePct) }),
+          h('td', { class: 'num', text: fmtScorePct(row.qaPassRatePct) }),
+          h('td', { class: 'num', text: fmtScorePct(row.reworkRatePct) }),
+          h('td', { class: 'num', text: fmtScorePct(row.regressionRatePct) }),
+          h('td', { class: 'num', text: Number.isFinite(row.qualityScore) ? row.qualityScore.toFixed(1) : '—' }),
+          h('td', { class: 'num', text: Number.isFinite(row.routingMultiplier) ? `${row.routingMultiplier.toFixed(3)}x` : '1.000x' }),
+          h('td', null, h('span', { class: `sc-signal is-${row.routingSignal || 'neutral'}`, text: (row.routingSignal || 'neutral').replace('_', ' ') })))));
+      children.push(h('div', { class: 'sc-table-wrap' }, h('table', { class: 'sc-table' }, head, body)));
+    }
+    $.scBody.replaceChildren(...children);
+  }
+
   function applySnapshot(snap, { animateNew = false, refreshDetails = false } = {}) {
     if (snap.revision < S.revision || (S.lastPublishedAt && ts(snap.lastPublishedAt) < ts(S.lastPublishedAt))) return;
     S.revision = snap.revision || S.revision;
@@ -1941,6 +1994,8 @@
     S.hubStale = snap.hubStale === true;
     S.swarmActivity = snap.swarmActivity || null;
     if (Array.isArray(snap.stopwatch)) S.stopwatch = snap.stopwatch;
+    if (S.publicView) S.scorecard = null;
+    else if (snap.scorecard && typeof snap.scorecard === 'object') S.scorecard = snap.scorecard;
     $.timelineNote.hidden = !S.publicView;
     if ('trackingStartedAt' in snap) S.tracking = snap.trackingStartedAt;
     S.hosts = Array.isArray(snap.hosts) ? snap.hosts : S.hosts;
@@ -1985,6 +2040,7 @@
     renderFreshness();
     renderHosts();
     renderStopwatch();
+    renderScorecard();
     renderKpis();
     renderProjects({ initial: first });
     renderFilters();
@@ -2186,6 +2242,7 @@
       harnessBar: id('harness-bar'), harnessLegend: id('harness-legend'), harnessTotal: id('kpi-harness-total'),
       pgrid: id('pgrid'), projectsNote: id('projects-note'),
       swBlock: id('stopwatch-block'), swList: id('stopwatch-list'),
+      scBlock: id('scorecard-block'), scMeta: id('scorecard-meta'), scBody: id('scorecard-body'),
       timeline: id('timeline'), timelineNote: id('timeline-note'), search: id('search'), statusFilter: id('status-filter'), harnessFilter: id('harness-filter'), hostFilter: id('host-filter'),
       focusRow: id('focus-row'), stream: id('stream'), countBadge: id('count-badge'),
       newPill: id('new-pill'), newPillText: id('new-pill-text'), tip: id('tip'), toasts: id('toasts'),

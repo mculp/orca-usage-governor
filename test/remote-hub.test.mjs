@@ -879,3 +879,49 @@ test('the local Light-Pole Stopwatch never reaches a public snapshot or an unfil
   assert.doesNotMatch(JSON.stringify(sent), /Private client launch|closed-repo|private note|stopwatch/i);
   publisher.stop();
 });
+
+test('the local Model Outcome Scorecard never reaches a public snapshot, event, or unfiltered publish', async () => {
+  const scorecardPayload = {
+    version: 1,
+    generatedAt: date,
+    windowDays: 30,
+    minSamples: 5,
+    totalCommits: 14,
+    attributedCommits: 12,
+    totalQaPasses: 3,
+    qaCoveredCommits: 9,
+    // Even if sensitive metadata were accidentally injected, public filter & publisher must strip scorecard completely.
+    debugLeak: { repo: 'closed-repo', ticket: 'PRIV-777', qaDir: '/srv/private-qa/pass-1-report.md' },
+    byTier: [{ tier: 'code', commits: 12, cleanFirstPassRatePct: 91.7, qualityScore: 93.4, routingMultiplier: 1.1, routingSignal: 'boost' }],
+    byModel: [{ tier: 'code', modelId: 'claude/claude-opus-5-5', effort: 'medium', commits: 12, cleanFirstPassRatePct: 91.7, qualityScore: 93.4, routingMultiplier: 1.1, routingSignal: 'boost' }],
+    models: []
+  };
+  const input = { ...snapshot(), scorecard: scorecardPayload };
+  const safe = sanitizePublicSnapshot(input, publicOptions);
+  assert.equal('scorecard' in safe, false);
+  assert.doesNotMatch(JSON.stringify(safe), /scorecard|PRIV-777|private-qa|closed-repo|routingMultiplier/i);
+
+  const event = sanitizePublicEvent({ type: 'snapshot', data: input }, publicOptions);
+  assert.equal('scorecard' in event.data, false);
+  assert.doesNotMatch(JSON.stringify(event), /scorecard|PRIV-777|private-qa|closed-repo|routingMultiplier/i);
+
+  for (const publicSafe of [true, false]) {
+    const clock = new TestClock();
+    const sent = [];
+    const publisher = new RemoteFeedPublisher({
+      url: 'https://hub.example.test', key: secret, publicSafe, verifyPublicVisibility: false, publicProjects: []
+    }, {
+      now: clock.now, timers: clock, execGh,
+      fetchImpl: async (_url, params) => {
+        sent.push(JSON.parse(params.body));
+        return new Response(null, { status: 204 });
+      }
+    });
+    publisher.start(input);
+    await clock.tick(0);
+    assert.ok(sent.length >= 1);
+    assert.equal('scorecard' in sent[0].snapshot, false);
+    assert.doesNotMatch(JSON.stringify(sent), /scorecard|PRIV-777|private-qa|routingMultiplier/i);
+    publisher.stop();
+  }
+});

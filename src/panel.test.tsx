@@ -40,6 +40,10 @@ test('refreshes quotas and host health and shows recent decisions and measured s
     assert.equal(view.find({ text: 'Low disk space' })?.props.tone, 'warning');
     assert.equal(view.find({ text: 'Blocked · Low disk space' })?.props.tone, 'danger');
     for (const text of ['27 GiB', '34%', '5.5 GiB · 40%', '1 / 2', '8 GiB', '0%']) assert(view.find({ text }));
+    assert(view.find({ text: 'Model Outcomes' }));
+    assert(view.find({ text: 'claude/claude-opus-5-5:medium' }));
+    assert(view.find({ text: 'Clean 90.0% · QA 100.0% · Rework 10.0% · n=10' }));
+    assert.equal(view.find({ text: 'boost' })?.props.tone, 'accent');
     await view.select({ label: 'Governor' }, 'decisions');
     assert(view.find({ text: 'codex/gpt-6-luna' }));
     await view.select({ label: 'Governor' }, 'savings');
@@ -101,6 +105,7 @@ test('edits the default health and browser limits', async () => {
 test('masks and clears the key field after saving', async () => {
   const { view, close } = await render();
   try {
+    assert.equal(view.find({ text: 'Model Outcomes' }), null);
     await view.select({ label: 'Governor' }, 'policy');
     const field = { label: 'OpenRouter key' };
     assert.equal(view.find(field)?.props.type, 'password');

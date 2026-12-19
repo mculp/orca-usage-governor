@@ -3,6 +3,14 @@ import { pathToFileURL } from 'node:url';
 import { parseGovernorArgs, governWorkers, runtimePaths } from '../core/governor.mjs';
 import { appendTelemetry, launchOrigin, runAgentLauncher, runLauncher } from '../core/launcher.mjs';
 import { runSavingsReport } from '../core/savings.mjs';
+import {
+  computeScorecard,
+  filterScorecardByTier,
+  readScorecardCache,
+  sanitizeScorecardForCache,
+  SCORECARD_TIERS,
+  writeScorecardCache
+} from '../core/scorecard.mjs';
 import { status, savingsSummary } from '../core/status.mjs';
 import { record } from '../core/config.mjs';
 
@@ -64,6 +72,11 @@ export const tools = [
     since: string,
     until: string,
     cutoverAt: string
+  }),
+  tool('scorecard', 'Compute or read the sanitized retrospective model-outcome scorecard.', {
+    days: { type: 'integer', minimum: 1, maximum: 180 },
+    tier: { type: 'string', enum: [...SCORECARD_TIERS] },
+    refresh: boolean
   })
 ];
 
@@ -72,7 +85,11 @@ function validate(schema, input) {
   for (const [key, value] of Object.entries(input)) {
     if (!Object.hasOwn(schema.properties, key)) throw new Error();
     const spec = schema.properties[key];
-    if (spec.type === 'integer' ? !Number.isSafeInteger(value) || value < spec.minimum : typeof value !== spec.type)
+    if (
+      spec.type === 'integer'
+        ? !Number.isSafeInteger(value) || value < spec.minimum || (spec.maximum !== undefined && value > spec.maximum)
+        : typeof value !== spec.type
+    )
       throw new Error();
     if (
       typeof value === 'string' &&
@@ -117,6 +134,23 @@ export async function callTool(name, input = {}, dependencies = {}) {
   if (name === 'governor_savings') {
     const { result } = await runSavingsReport([...toFlags(input), '--json'], dependencies);
     return savingsSummary(result);
+  }
+  if (name === 'governor_scorecard') {
+    const cached =
+      !input.refresh && input.days === undefined
+        ? readScorecardCache({ env: dependencies.env, now: dependencies.now })
+        : null;
+    let report = cached;
+    if (!report) {
+      report = sanitizeScorecardForCache(
+        computeScorecard({
+          ...dependencies,
+          windowDays: input.days
+        })
+      );
+      if (input.days === undefined) writeScorecardCache(report, { env: dependencies.env });
+    }
+    return filterScorecardByTier(report, input.tier);
   }
   if (name === 'governor_select') return select(toFlags(input), { ...dependencies, origin: 'mcp' });
   const { kind = 'worker', launch = false, dryRun = !launch, ...args } = input;

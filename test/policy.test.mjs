@@ -279,3 +279,101 @@ test('a pinned host applies the routine model groups to its own quota', async (t
   assert.equal((await governWorkers(request, deps)).decision.selected.id, SONNET);
   assert.equal((await governWorkers({ ...request, preferRemote: true }, deps)).decision.selected.id, SONNET);
 });
+
+test('quality-aware routing gently prefers higher-quality peers without breaking caps, paid brake or overrides', async (t) => {
+  const { deps } = fixture(t);
+  // Close runways in the code group: codex slightly ahead (85% left) vs claude (82% left).
+  const closeRates = () => ({
+    codex: { session: { usedPercent: 10 }, weekly: { usedPercent: 15 } },
+    claude: { session: { usedPercent: 15 }, weekly: { usedPercent: 18 }, fableWeekly: { usedPercent: 25 } }
+  });
+  deps.readQuotas = closeRates;
+  const heavyRequest = { selectOnly: true, task: { summary: 'Implement module', fileCount: 5 } };
+
+  // Without scorecard, Codex Sol wins on slightly higher runway.
+  deps.scorecard = null;
+  assert.equal((await governWorkers(heavyRequest, deps)).decision.selected.id, SOL);
+
+  // With insufficient samples (< minSamples), scorecard never distorts routing.
+  deps.scorecard = {
+    version: 1,
+    generatedAt: '2026-01-03T05:00:00Z',
+    minSamples: 5,
+    byTier: [],
+    byModel: [
+      { tier: 'code', modelId: OPUS, effort: 'medium', commits: 4, qualityScore: 98, cleanFirstPassRatePct: 100, routingMultiplier: 1.15, routingSignal: 'boost' },
+      { tier: 'code', modelId: SOL, effort: 'xhigh', commits: 4, qualityScore: 40, cleanFirstPassRatePct: 40, routingMultiplier: 0.75, routingSignal: 'caution' }
+    ],
+    models: []
+  };
+  const insufficient = (await governWorkers(heavyRequest, deps)).decision;
+  assert.equal(insufficient.selected.id, SOL);
+  assert.equal(insufficient.scorecardAdjustment, undefined);
+
+  // With sufficient samples, proven Opus wins the close runway tie and emits compact scorecardAdjustment.
+  deps.scorecard = {
+    version: 1,
+    generatedAt: '2026-01-03T05:00:00Z',
+    minSamples: 5,
+    byTier: [{ tier: 'code', commits: 20, cleanFirstPassRatePct: 80 }],
+    byModel: [
+      { tier: 'code', modelId: OPUS, effort: 'medium', commits: 12, qualityScore: 95, cleanFirstPassRatePct: 91.7, routingMultiplier: 1.12, routingSignal: 'boost' },
+      { tier: 'code', modelId: SOL, effort: 'xhigh', commits: 10, qualityScore: 55, cleanFirstPassRatePct: 50, routingMultiplier: 0.82, routingSignal: 'caution' }
+    ],
+    models: []
+  };
+  const boosted = (await governWorkers(heavyRequest, deps)).decision;
+  assert.equal(boosted.selected.id, OPUS);
+  assert.deepEqual(boosted.scorecardAdjustment, {
+    modelId: OPUS,
+    qualityScore: 95,
+    cleanFirstPassRatePct: 91.7,
+    commits: 12,
+    multiplier: 1.12,
+    signal: 'boost'
+  });
+
+  // Explicit --override still wins even if model has a caution multiplier.
+  const overridden = (await governWorkers({ selectOnly: true, override: SOL + ':xhigh' }, deps)).decision;
+  assert.equal(overridden.selected.id, SOL);
+  assert.equal(overridden.scorecardAdjustment, undefined);
+
+  // Paid-overage brake still overrides quality boost when Claude has paid overage < 20% weekly left and Codex >= 30%.
+  deps.readQuotas = () => ({
+    codex: { session: { usedPercent: 20 }, weekly: { usedPercent: 40 } },
+    claude: { session: { usedPercent: 20 }, weekly: { usedPercent: 85 }, paidUsage: true }
+  });
+  const paidBrake = (await governWorkers(heavyRequest, deps)).decision;
+  assert.equal(paidBrake.selected.id, SOL);
+
+  // Hard Fable concurrency cap still takes strict precedence over quality boost.
+  deps.readQuotas = closeRates;
+  deps.config = { policy: { modelConcurrencyCaps: { [FABLE]: 0 } } };
+  deps.scorecard = {
+    version: 1,
+    generatedAt: '2026-01-03T05:00:00Z',
+    minSamples: 5,
+    byTier: [],
+    byModel: [
+      { tier: 'intensive_3d', modelId: FABLE, effort: 'max', commits: 10, qualityScore: 99, cleanFirstPassRatePct: 100, routingMultiplier: 1.15, routingSignal: 'boost' }
+    ],
+    models: []
+  };
+  const capped = (await governWorkers({ selectOnly: true, task: { needs3d: true } }, deps)).decision;
+  assert.equal(capped.selected.id, ASTRA);
+
+  // routingEnabled: false disables scorecard adjustment cleanly.
+  deps.config = { scorecard: { routingEnabled: false } };
+  deps.scorecard = {
+    version: 1,
+    generatedAt: '2026-01-03T05:00:00Z',
+    minSamples: 5,
+    byTier: [],
+    byModel: [
+      { tier: 'code', modelId: OPUS, effort: 'medium', commits: 12, qualityScore: 95, cleanFirstPassRatePct: 91.7, routingMultiplier: 1.12, routingSignal: 'boost' },
+      { tier: 'code', modelId: SOL, effort: 'xhigh', commits: 10, qualityScore: 55, cleanFirstPassRatePct: 50, routingMultiplier: 0.82, routingSignal: 'caution' }
+    ],
+    models: []
+  };
+  assert.equal((await governWorkers(heavyRequest, deps)).decision.selected.id, SOL);
+});

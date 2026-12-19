@@ -4,6 +4,7 @@ import { runAgentLauncher, runLauncher } from '../src/core/launcher.mjs';
 import { runAutomationGovernor } from '../src/core/automation.mjs';
 import { runGitHooks } from '../src/core/git-hooks.mjs';
 import { runSavingsReport } from '../src/core/savings.mjs';
+import { runScorecard } from '../src/core/scorecard.mjs';
 import { runStopwatch } from '../src/core/stopwatch.mjs';
 import { readConfig } from '../src/core/config.mjs';
 import { capacity, status } from '../src/core/status.mjs';
@@ -24,6 +25,7 @@ const help = `Usage: orca-governor COMMAND [options]
            finish --id ID [--commit SHA] [--outcome live|canceled|failed] [--note TEXT]
            list   [--limit N] [--json]   Newest first, with elapsed time and per-stage totals
   savings  [--repo ID] [--host HOST] [--since ISO] [--until ISO] [--json]
+  scorecard [--days N] [--repo NAME] [--tier TIER] [--repo-path PATH] [--qa-dir DIR] [--refresh] [--json]
   status   Show live quotas, fleet slots, policy and recent decisions
   capacity [--dry-run]   Show sanitized fleet capacity and health (alias: health)
   config   Show validated configuration, including allowed override efforts
@@ -66,7 +68,7 @@ async function main([command, ...args]) {
   if (
     !command ||
     ['--help', '-h', 'help'].includes(command) ||
-    (argv.includes('--help') && !['job', 'savings'].includes(command))
+    (argv.includes('--help') && !['job', 'savings', 'scorecard'].includes(command))
   ) {
     console.log(help);
     return 0;
@@ -116,6 +118,7 @@ async function main([command, ...args]) {
     job: runAutomationGovernor,
     hooks: runGitHooks,
     savings: runSavingsReport,
+    scorecard: runScorecard,
     stopwatch: runStopwatch
   };
   if (!Object.hasOwn(handlers, command)) throw new Error();

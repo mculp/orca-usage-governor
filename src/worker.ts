@@ -1,10 +1,11 @@
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker';
-import type { Config, PanelState, Policy, Savings, Snapshot } from './protocol';
+import type { Config, PanelState, Policy, Savings, Scorecard, Snapshot } from './protocol';
 import { FABLE } from './core/catalog.mjs';
 import { HEALTH_LIMITS, normalizeConfig, readConfig, saveConfig } from './core/config.mjs';
 import { installBridge } from './core/bridge.mjs';
 import { handleLaunchHook } from './core/launch-hook.mjs';
 import { background, hasEnvironmentKey, openPanel } from './core/runtime.mjs';
+import { readScorecardCache } from './core/scorecard.mjs';
 
 let stop: (() => void) | undefined;
 const keyName = 'openrouterApiKey';
@@ -109,7 +110,11 @@ export default async function activate(orca: OrcaWorkerApi) {
       }
       const list = await orca.host.call('workspace.list').catch(() => null);
       workspaces = new Map((list?.workspaces ?? []).map((row) => [row.id, row]));
-      if (!sample) snapshot = await background('snapshot', config);
+      if (!sample) {
+        const live = await background('snapshot', config);
+        const scorecard = readScorecardCache() as Scorecard | null;
+        snapshot = scorecard ? { ...live, scorecard } : live;
+      }
       error = null;
       publish();
     } catch {

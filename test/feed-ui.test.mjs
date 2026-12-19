@@ -560,10 +560,16 @@ test('public view period KPIs use multi-period swarmActivity, derive zero privat
     ...hostedSnapshot, generatedAt: new Date(now).toISOString(),
     projects: [pubProject], commits: [pubCommit], swarmActivity,
     stopwatch: [{ id: 'sw-1', label: 'Should stay hidden on public view' }],
+    scorecard: {
+      windowDays: 30, attributedCommits: 10, totalCommits: 12, totalQaPasses: 2, qaCoveredCommits: 8,
+      byTier: [{ tier: 'code', commits: 10, cleanFirstPassRatePct: 90, qaPassRatePct: 100, reworkRatePct: 10, routingSignal: 'boost' }],
+      byModel: [{ tier: 'code', modelId: 'claude/claude-opus-5-5', effort: 'medium', commits: 10, cleanFirstPassRatePct: 90, qaPassRatePct: 100, reworkRatePct: 10, regressionRatePct: 0, qualityScore: 95, routingMultiplier: 1.12, routingSignal: 'boost' }]
+    },
     stats: { totalCommitsLoaded: 1, commits1h: 1, commits24h: 2, commits7d: 5, commits30d: 9, activeProjects24h: 1, governedCount: 1 }
   });
 
   assert.equal(fields.swBlock.hidden, true);
+  assert.equal(fields.scBlock.hidden, true);
   setRange('1h');
   assert.equal(fields.kpiCommitsScope.textContent, '1h');
   assert.equal(fields.kpiCommits.attrs.get('aria-label'), '3');
@@ -653,4 +659,48 @@ test('URL query round-trip parses, prunes invalid/private params without leaking
   assert.equal(fields.focusRow.hidden, true);
   assert.equal(fields.resetFilters.hidden, true);
   assert.equal(S.hiddenArrivals, 0);
+});
+
+test('local view renders Model Outcome Scorecard with tier cards and model table', () => {
+  const now = Date.parse('2026-04-02T12:00:00Z');
+  const { fields, applySnapshot } = browser(undefined, () => now);
+  applySnapshot({
+    revision: 1,
+    generatedAt: new Date(now).toISOString(),
+    trackingStartedAt: new Date(now).toISOString(),
+    hosts: [{ id: 'local', label: 'Local', online: true }],
+    projects: [],
+    commits: [],
+    stats: { totalCommitsLoaded: 0, commits24h: 0, activeProjects24h: 0, governedCount: 0, harnessBreakdown: [] },
+    scorecard: {
+      windowDays: 30,
+      attributedCommits: 10,
+      totalCommits: 12,
+      totalQaPasses: 2,
+      qaCoveredCommits: 8,
+      byTier: [
+        { tier: 'code', commits: 10, cleanFirstPassRatePct: 90, qaPassRatePct: 100, reworkRatePct: 10, routingSignal: 'boost' }
+      ],
+      byModel: [
+        {
+          tier: 'code',
+          modelId: 'claude/claude-opus-5-5',
+          effort: 'medium',
+          commits: 10,
+          cleanFirstPassRatePct: 90,
+          qaPassRatePct: 100,
+          reworkRatePct: 10,
+          regressionRatePct: 0,
+          qualityScore: 94.5,
+          routingMultiplier: 1.116,
+          routingSignal: 'boost'
+        }
+      ]
+    }
+  });
+  assert.equal(fields.scBlock.hidden, false);
+  assert.match(fields.scMeta.textContent, /30d window · 10 attributed \/ 12 landed commits · 2 QA passes/);
+  assert.match(fields.scBody.textContent, /claude\/claude-opus-5-5:medium/);
+  assert.match(fields.scBody.textContent, /90\.0%/);
+  assert.match(fields.scBody.textContent, /1\.116x/);
 });
