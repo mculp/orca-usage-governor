@@ -155,6 +155,11 @@ Sanitized aggregate numbers are cached in `<stateDir>/scorecard-cache.json` (`06
 
 `policy.abTest` (default `enabled: false`) enables balanced 50/50 alternation between `codex/gpt-6.3-astra:max` and `claude/claude-fable-5-2:max` for selected tiers (default `["fable_complex"]`), bypassing only soft ranking preference and the Codex burn-pace damper while enforcing concurrency caps, QA guards (`--origin qa` / `kind=qa` never enter A/B or `fable_complex`), explicit `--override` precedence, `maxCodexWeeklyUsedPct` (`<= 90`), and `minFableWeeklyLeftPct`.
 
+Optional lane-routing fields on `policy.abTest` (default `lanePrimaryArms: {}`, `abLanes: []`, `defaultArm: null`) let you pin routine lanes to a primary arm while keeping other lanes in 50/50 A/B:
+- `lanePrimaryArms`: map of normalized lowercase lane slugs (e.g. `{ "3d": "codex/gpt-6.3-astra:max" }`) to a catalog arm spec. Matching launches run `mode: "lane_primary"` and prefer that arm first, falling back to the secondary arm only on concurrency cap or quota guard.
+- `abLanes`: array of lane slugs (e.g. `["shader", "architecture", "visual"]`) that always stay in balanced 50/50 alternating A/B. Alternation counts exclude `lane_primary` / `default_primary` launches (and lanes in `lanePrimaryArms`), so primary-lane runs never skew A/B balance.
+- `defaultArm`: optional catalog arm spec (or `null`) used as primary (`mode: "default_primary"`) for unlabeled `fable_complex` launches without `--ab-lane` or explicit `--ab-test`.
+
 ```sh
 bin/orca-governor.mjs select --ab-test --ab-lane architecture --ab-pair arch-01 --summary 'Heavy architecture refactor'
 bin/orca-governor.mjs ab status [--experiment ID] [--json]
@@ -162,7 +167,7 @@ bin/orca-governor.mjs ab record --arm codex/gpt-6.3-astra:max --verdict pass --q
 bin/orca-governor.mjs ab report [--experiment ID] [--lane SLUG] [--json]
 ```
 
-Use `--ab-test`, `--ab-lane <slug>`, `--ab-pair <slug>`, or `--no-ab-test` on `select`, `worker`, `retry`, or `agent` (or `abTest`, `abLane`, `abPair`, `noAbTest` in MCP). Executed launches append sanitized `type: "launch"` records to `<stateDir>/ab-experiments.jsonl` (`0600`); dry runs and `select` previews never write to it. The ledger and local `GET /api/ab` endpoint are strictly private and never appear in public snapshots or hosted hub payloads.
+Use `--ab-test`, `--ab-lane <slug>`, `--ab-pair <slug>`, or `--no-ab-test` on `select`, `worker`, `retry`, or `agent` (or `abTest`, `abLane`, `abPair`, `noAbTest` in MCP). Executed launches append sanitized `type: "launch"` records (including `mode` and `primaryArm`) to `<stateDir>/ab-experiments.jsonl` (`0600`); dry runs and `select` previews never write to it. The ledger and local `GET /api/ab` endpoint are strictly private and never appear in public snapshots or hosted hub payloads.
 
 ## Host health and browser limits
 

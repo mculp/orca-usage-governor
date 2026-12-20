@@ -74,14 +74,33 @@ test('policy.abTest defaults disabled and validates all schema bounds strictly',
     tiers: ['fable_complex'],
     strategy: 'alternate',
     maxCodexWeeklyUsedPct: 80,
-    minFableWeeklyLeftPct: 5
+    minFableWeeklyLeftPct: 5,
+    lanePrimaryArms: {},
+    abLanes: [],
+    defaultArm: null
   });
 
-  // Valid partial override merges cleanly.
-  const enabled = normalizeConfig({ policy: { abTest: { enabled: true, maxCodexWeeklyUsedPct: 90 } } });
+  // Valid partial override merges cleanly and normalizes lane slugs.
+  const enabled = normalizeConfig({
+    policy: {
+      abTest: {
+        enabled: true,
+        maxCodexWeeklyUsedPct: 90,
+        lanePrimaryArms: { ' 3D ': `${ASTRA}:max`, Fighter_Mesh: `${ASTRA}:max` },
+        abLanes: [' Shader ', 'ARCHITECTURE', 'visual'],
+        defaultArm: `${ASTRA}:max`
+      }
+    }
+  });
   assert.equal(enabled.policy.abTest.enabled, true);
   assert.equal(enabled.policy.abTest.maxCodexWeeklyUsedPct, 90);
   assert.equal(enabled.policy.abTest.minFableWeeklyLeftPct, 5);
+  assert.deepEqual(enabled.policy.abTest.lanePrimaryArms, {
+    '3d': `${ASTRA}:max`,
+    fighter_mesh: `${ASTRA}:max`
+  });
+  assert.deepEqual(enabled.policy.abTest.abLanes, ['shader', 'architecture', 'visual']);
+  assert.equal(enabled.policy.abTest.defaultArm, `${ASTRA}:max`);
 
   // Invalid configurations throw.
   for (const invalid of [
@@ -99,6 +118,18 @@ test('policy.abTest defaults disabled and validates all schema bounds strictly',
     { maxCodexWeeklyUsedPct: NaN },
     { minFableWeeklyLeftPct: -1 },
     { minFableWeeklyLeftPct: 101 },
+    { lanePrimaryArms: 'bad' },
+    { lanePrimaryArms: { 'bad/lane': `${ASTRA}:max` } },
+    { lanePrimaryArms: { '3d': `${ASTRA}:max`, '3D': `${FABLE}:max` } },
+    { lanePrimaryArms: { '3d': 'not-a-model:max' } },
+    { lanePrimaryArms: { '3d': `${ASTRA}:invented` } },
+    { lanePrimaryArms: { '3d': 42 } },
+    { abLanes: 'shader' },
+    { abLanes: ['bad lane'] },
+    { abLanes: ['shader', 'SHADER'] },
+    { defaultArm: 'not-a-model:max' },
+    { defaultArm: `${ASTRA}:invented` },
+    { defaultArm: 123 },
     { unknownField: true }
   ]) {
     assert.throws(() => normalizeConfig({ policy: { abTest: invalid } }), /Invalid governor configuration/);
@@ -416,8 +447,15 @@ test('public snapshots and events strictly strip abTest, abExperiment, and priva
   const rawSnapshot = {
     generatedAt: '2026-01-03T12:00:00Z',
     revision: 7,
-    abTest: { enabled: true, id: 'fable-vs-astra-v1', note: secretNote },
-    abExperiment: { id: 'fable-vs-astra-v1', arm: `${ASTRA}:max`, lane: 'secret-lane', note: secretNote },
+    abTest: {
+      enabled: true,
+      id: 'fable-vs-astra-v1',
+      lanePrimaryArms: { '3d': `${ASTRA}:max` },
+      abLanes: ['shader', 'architecture', 'visual'],
+      defaultArm: `${ASTRA}:max`,
+      note: secretNote
+    },
+    abExperiment: { id: 'fable-vs-astra-v1', arm: `${ASTRA}:max`, lane: 'secret-lane', primaryArm: `${ASTRA}:max`, note: secretNote },
     hosts: [{ id: 'local', label: 'primary', online: true }],
     projects: [{
       key: 'github:example/public-app',
@@ -446,15 +484,231 @@ test('public snapshots and events strictly strip abTest, abExperiment, and priva
   const snapText = JSON.stringify(safeSnap);
   assert.ok(!snapText.includes('abTest'));
   assert.ok(!snapText.includes('abExperiment'));
+  assert.ok(!snapText.includes('lanePrimaryArms'));
+  assert.ok(!snapText.includes('abLanes'));
+  assert.ok(!snapText.includes('defaultArm'));
   assert.ok(!snapText.includes(secretNote));
   assert.ok(!snapText.includes('fable-vs-astra-v1'));
 
   const safeEvent = sanitizePublicEvent(
-    { type: 'commit', data: { commit: rawSnapshot.commits[0], project: rawSnapshot.projects[0], abTest: { secretNote }, abExperiment: { secretNote } } },
+    {
+      type: 'commit',
+      data: {
+        commit: rawSnapshot.commits[0],
+        project: rawSnapshot.projects[0],
+        abTest: { lanePrimaryArms: { '3d': `${ASTRA}:max` }, abLanes: ['shader'], defaultArm: `${ASTRA}:max`, secretNote },
+        abExperiment: { secretNote }
+      }
+    },
     { ...options, publicSnapshot: safeSnap }
   );
   const eventText = JSON.stringify(safeEvent);
   assert.ok(!eventText.includes('abTest'));
   assert.ok(!eventText.includes('abExperiment'));
+  assert.ok(!eventText.includes('lanePrimaryArms'));
+  assert.ok(!eventText.includes('abLanes'));
+  assert.ok(!eventText.includes('defaultArm'));
   assert.ok(!eventText.includes(secretNote));
+});
+
+test('lanePrimaryArms and defaultArm pin 3D asset lanes to Astra-primary while preserving caps and quota guards', async (t) => {
+  const { deps, env } = fixture(t);
+  const at = deps.now();
+  deps.config = abConfig({
+    enabled: true,
+    lanePrimaryArms: { '3d': `${ASTRA}:max`, fighter: `${ASTRA}:max`, meshy: `${ASTRA}:max` },
+    abLanes: ['shader', 'architecture', 'visual'],
+    defaultArm: `${ASTRA}:max`
+  });
+  deps.readQuotas = () => dampedHealthyRates(at);
+
+  // Even after prior Astra launches, --ab-lane 3d consistently selects Astra-primary (bypassing soft burn-pace damper).
+  const priorLaunches = [
+    { type: 'launch', timestamp: '2026-01-03T01:00:00Z', experimentId: 'fable-vs-astra-v1', arm: `${ASTRA}:max`, lane: '3d', mode: 'lane_primary' },
+    { type: 'launch', timestamp: '2026-01-03T02:00:00Z', experimentId: 'fable-vs-astra-v1', arm: `${ASTRA}:max`, lane: 'fighter', mode: 'lane_primary' },
+    { type: 'launch', timestamp: '2026-01-03T03:00:00Z', experimentId: 'fable-vs-astra-v1', arm: `${ASTRA}:max`, lane: 'meshy', mode: 'lane_primary' }
+  ];
+
+  // 1. --needs-3d --ab-lane 3d selects Astra with mode lane_primary.
+  const lane3d = (
+    await governWorkers(
+      { selectOnly: true, abLane: '3d', task: { summary: 'Integrate hero mesh', needs3d: true } },
+      { ...deps, abLaunches: priorLaunches }
+    )
+  ).decision;
+  assert.equal(lane3d.selected.id, ASTRA);
+  assert.equal(lane3d.selected.effort, 'max');
+  assert.equal(lane3d.abExperiment.mode, 'lane_primary');
+  assert.equal(lane3d.abExperiment.primaryArm, `${ASTRA}:max`);
+  assert.equal(lane3d.abExperiment.fallbackReason, null);
+
+  // 2. Unlabeled --needs-3d (no --ab-lane, no --ab-test) uses defaultArm with mode default_primary.
+  const unlabeled = (
+    await governWorkers(
+      { selectOnly: true, task: { summary: 'Rig prop asset', needs3d: true } },
+      { ...deps, abLaunches: priorLaunches }
+    )
+  ).decision;
+  assert.equal(unlabeled.selected.id, ASTRA);
+  assert.equal(unlabeled.selected.effort, 'max');
+  assert.equal(unlabeled.abExperiment.mode, 'default_primary');
+  assert.equal(unlabeled.abExperiment.primaryArm, `${ASTRA}:max`);
+  assert.equal(unlabeled.abExperiment.fallbackReason, null);
+
+  // 3. Executed launch persists mode and primaryArm into ab-experiments.jsonl.
+  const executed = await runLauncher(
+    ['--launch', '--needs-3d', '--ab-lane', '3d', '--summary', 'Import fighter mesh', '--spec', 'Mesh spec', '--dedup-key', 'ab-primary-1'],
+    deps
+  );
+  assert.equal(executed.result.action, 'launched');
+  assert.equal(executed.result.abExperiment.mode, 'lane_primary');
+  assert.equal(executed.result.abExperiment.primaryArm, `${ASTRA}:max`);
+  const written = readFileSync(abExperimentsFile({}, env), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(written[0].mode, 'lane_primary');
+  assert.equal(written[0].primaryArm, `${ASTRA}:max`);
+
+  // 4. Astra concurrency cap 1 blocks second Astra-primary launch and fails over to Fable.
+  deps.readWorkers = () => [
+    { dispatchId: 'ctx_astra_1', taskId: 'task_a1', agent: 'codex', model: 'gpt-6.3-astra', state: 'running', workspace: '/other' }
+  ];
+  const capped = (
+    await governWorkers(
+      { selectOnly: true, abLane: '3d', task: { summary: 'Second hero mesh', needs3d: true } },
+      { ...deps, abLaunches: priorLaunches }
+    )
+  ).decision;
+  assert.equal(capped.selected.id, FABLE);
+  assert.equal(capped.abExperiment.mode, 'lane_primary');
+  assert.equal(capped.abExperiment.primaryArm, `${ASTRA}:max`);
+  assert.equal(capped.abExperiment.fallbackReason, 'arm_concurrency_capped');
+
+  // 5. Codex at 81% weekly used fails over to Fable with arm_quota_guard.
+  const tick = at + 4 * 3_600_000;
+  deps.now = () => tick;
+  deps.readWorkers = () => [];
+  deps.readQuotas = () => dampedHealthyRates(tick, { codexWeeklyUsed: 81, fableWeeklyUsed: 50 });
+  const quotaGuarded = (
+    await governWorkers(
+      { selectOnly: true, abLane: 'fighter', task: { summary: 'Integrate fighter', needs3d: true } },
+      { ...deps, abLaunches: priorLaunches }
+    )
+  ).decision;
+  assert.equal(quotaGuarded.selected.id, FABLE);
+  assert.equal(quotaGuarded.abExperiment.mode, 'lane_primary');
+  assert.equal(quotaGuarded.abExperiment.primaryArm, `${ASTRA}:max`);
+  assert.equal(quotaGuarded.abExperiment.fallbackReason, 'arm_quota_guard');
+
+  // 6. Both arms blocked -> strictly defers with no substitute.
+  deps.readQuotas = () => dampedHealthyRates(tick, { codexWeeklyUsed: 85, fableWeeklyUsed: 96 });
+  const deferred = (
+    await governWorkers(
+      { selectOnly: true, abLane: '3d', task: { summary: 'Blocked 3d task', needs3d: true } },
+      { ...deps, abLaunches: priorLaunches }
+    )
+  ).decision;
+  assert.equal(deferred.action, 'deferred');
+  assert.equal(deferred.selected, null);
+  assert.equal(deferred.deferral.substituteAllowed, false);
+});
+
+test('abLanes alternate 50/50 unskewed by lane_primary launches while QA and coding stay protected', async (t) => {
+  const { deps, env } = fixture(t);
+  const at = deps.now();
+  deps.config = abConfig({
+    enabled: true,
+    lanePrimaryArms: { '3d': `${ASTRA}:max`, fighter: `${ASTRA}:max` },
+    abLanes: ['shader', 'architecture', 'visual'],
+    defaultArm: `${ASTRA}:max`
+  });
+  deps.readQuotas = () => dampedHealthyRates(at);
+
+  // Seed 6 Astra-primary launches (including a legacy 3d row without mode) into ab-experiments.jsonl.
+  for (let i = 0; i < 4; i++) {
+    recordAbLaunch(
+      { timestamp: `2026-01-03T0${i + 1}:00:00Z`, experimentId: 'fable-vs-astra-v1', arm: `${ASTRA}:max`, lane: '3d', mode: 'lane_primary', primaryArm: `${ASTRA}:max` },
+      { env, now: deps.now }
+    );
+  }
+  recordAbLaunch(
+    { timestamp: '2026-01-03T05:00:00Z', experimentId: 'fable-vs-astra-v1', arm: `${ASTRA}:max`, lane: 'fighter' },
+    { env, now: deps.now }
+  );
+  recordAbLaunch(
+    { timestamp: '2026-01-03T06:00:00Z', experimentId: 'fable-vs-astra-v1', arm: `${ASTRA}:max`, lane: null, mode: 'default_primary', primaryArm: `${ASTRA}:max` },
+    { env, now: deps.now }
+  );
+
+  // ab status exposes lanePrimaryArms, abLanes, defaultArm, and unskewed nextArm = Astra (0 A/B launches vs 6 primary launches).
+  const statusOut = await runAb(['status', '--json'], { env, config: deps.config });
+  assert.equal(statusOut.exitCode, 0);
+  assert.deepEqual(statusOut.result.lanePrimaryArms, { '3d': `${ASTRA}:max`, fighter: `${ASTRA}:max` });
+  assert.deepEqual(statusOut.result.abLanes, ['shader', 'architecture', 'visual']);
+  assert.equal(statusOut.result.defaultArm, `${ASTRA}:max`);
+  assert.equal(statusOut.result.totalLaunches, 6);
+  assert.equal(statusOut.result.abLaunches, 0);
+  assert.equal(statusOut.result.nextArm, `${ASTRA}:max`);
+
+  const textStatus = await runAb(['status'], { env, config: deps.config });
+  assert.match(textStatus.line, /Default arm: codex\/gpt-6\.3-astra:max/);
+  assert.match(textStatus.line, /Lane primary arms: 3d=codex\/gpt-6\.3-astra:max, fighter=codex\/gpt-6\.3-astra:max/);
+  assert.match(textStatus.line, /A\/B lanes: shader, architecture, visual/);
+
+  // 4 alternating A/B launches across shader and architecture: Astra, Fable, Astra, Fable!
+  const sequence = [
+    { lane: 'shader', explicit: false, expected: ASTRA, mode: 'auto' },
+    { lane: 'architecture', explicit: true, expected: FABLE, mode: 'explicit' },
+    { lane: 'shader', explicit: false, expected: ASTRA, mode: 'auto' },
+    { lane: 'architecture', explicit: true, expected: FABLE, mode: 'explicit' }
+  ];
+  for (let i = 0; i < sequence.length; i++) {
+    const step = sequence[i];
+    const req = {
+      selectOnly: true,
+      abLane: step.lane,
+      abTest: step.explicit || undefined,
+      task: step.explicit
+        ? { summary: `Architecture refactor ${i}`, fileCount: 6 }
+        : { summary: `Shader pass ${i}`, needs3d: true }
+    };
+    const decision = (await governWorkers(req, deps)).decision;
+    assert.equal(decision.selected.id, step.expected, `Step ${i} (${step.lane}) expected ${step.expected}`);
+    assert.equal(decision.abExperiment.mode, step.mode);
+    assert.equal(decision.abExperiment.primaryArm, undefined);
+    recordAbLaunch(
+      {
+        timestamp: `2026-01-03T0${i + 7}:00:00Z`,
+        experimentId: 'fable-vs-astra-v1',
+        arm: decision.abExperiment.arm,
+        lane: step.lane,
+        mode: step.mode
+      },
+      { env, now: deps.now }
+    );
+  }
+
+  // Report filtering by lane still works cleanly.
+  const shaderReport = buildAbReport({ config: deps.config, env, lane: 'shader' });
+  assert.equal(shaderReport.totalLaunches, 2);
+  const lane3dReport = buildAbReport({ config: deps.config, env, lane: '3d' });
+  assert.equal(lane3dReport.totalLaunches, 4);
+
+  // QA origin with --needs-3d --ab-lane 3d OR --ab-test --ab-lane shader ignores both and stays on Helium.
+  for (const qaReq of [
+    { selectOnly: true, origin: 'qa', abLane: '3d', task: { summary: 'QA check mesh', needs3d: true } },
+    { selectOnly: true, origin: 'qa', abTest: true, abLane: 'shader', task: { summary: 'QA check shader', needs3d: true } }
+  ]) {
+    const qaDecision = (await governWorkers(qaReq, deps)).decision;
+    assert.equal(qaDecision.selected.id, HELIUM);
+    assert.equal(qaDecision.ignoredNeeds3dReason, 'qa_origin_ignored_needs_3d');
+    assert.equal(qaDecision.abExperiment, undefined);
+  }
+
+  // Normal coding without --needs-3d / --ab-test stays on Helium high.
+  const normal = (
+    await governWorkers({ selectOnly: true, task: { summary: 'Implement feature module', fileCount: 5 } }, deps)
+  ).decision;
+  assert.equal(normal.selected.id, HELIUM);
+  assert.equal(normal.selected.effort, 'high');
+  assert.equal(normal.heliumPreferred, true);
+  assert.equal(normal.abExperiment, undefined);
 });

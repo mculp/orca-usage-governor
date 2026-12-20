@@ -28,7 +28,7 @@ import {
 import { askJev, NO_JEV, localTier, isUnsafeJevResponse } from './jev.mjs';
 import { healthReason, healthWarning, hostLimits } from './health.mjs';
 import { evaluateQuotas } from './quotas.mjs';
-import { chooseAbArm } from './ab-test.mjs';
+import { chooseAbArm, sanitizeAbSlug } from './ab-test.mjs';
 import { buildJevQualityHint, lookupScorecardMultiplier, readScorecardCache } from './scorecard.mjs';
 import { resolveLaunchCaller } from '../feed/orca-db.js';
 import { sanitizeOverrideReason } from '../provenance.js';
@@ -535,6 +535,21 @@ export async function governWorkers(request = {}, dependencies = {}) {
   const abConfig = policy.abTest;
   const abArms = abConfig?.arms?.map((spec) => resolveOverride(spec)).filter(Boolean) ?? [];
   const abExplicit = !isQaLaunch && request.abTest === true;
+  const safeAbLane = sanitizeAbSlug(request.abLane, 48, env);
+  const lanePrimarySpec =
+    safeAbLane && Object.hasOwn(abConfig?.lanePrimaryArms ?? {}, safeAbLane)
+      ? abConfig.lanePrimaryArms[safeAbLane]
+      : null;
+  const isConfiguredAbLane = Boolean(
+    safeAbLane && Array.isArray(abConfig?.abLanes) && abConfig.abLanes.includes(safeAbLane)
+  );
+  const defaultPrimarySpec = !safeAbLane && !abExplicit && abConfig?.defaultArm ? abConfig.defaultArm : null;
+  const effectivePrimarySpec = lanePrimarySpec ?? (isConfiguredAbLane ? null : defaultPrimarySpec);
+  const effectivePrimary = effectivePrimarySpec ? resolveOverride(effectivePrimarySpec) : null;
+  const effectiveAbArms =
+    effectivePrimary && !abArms.some((arm) => arm.id === effectivePrimary.id && arm.effort === effectivePrimary.effort)
+      ? [effectivePrimary, ...abArms]
+      : abArms;
   const abTierMatch =
     Boolean(abConfig?.enabled) &&
     !isQaLaunch &&
@@ -544,7 +559,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
     !override &&
     !isQaLaunch &&
     request.noAbTest !== true &&
-    abArms.length >= 2 &&
+    effectiveAbArms.length >= 2 &&
     (abExplicit || abTierMatch);
   const targetTierGroup =
     tier === 'fable_complex'
@@ -556,7 +571,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
           : heavy >= 0.6
             ? 'code'
             : 'light';
-  const preferred = override ? [[override]] : abActive ? [abArms] : preferences(tier, heavy);
+  const preferred = override ? [[override]] : abActive ? [effectiveAbArms] : preferences(tier, heavy);
   // An automatic intensive 3D or A/B selection may only use the configured arms.
   const choiceFor = (choice) => (tier === 'fable_complex' || abActive) ? choice : routeModel(choice, policy);
   const groups = preferred.map((group) => group.map(choiceFor));
@@ -617,6 +632,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
         lane: request.abLane,
         pairKey: request.abPair,
         mode: abExplicit ? 'explicit' : 'auto',
+        explicitAb: abExplicit,
         existingLaunches: dependencies.abLaunches
       });
       fields.abExperiment = {
@@ -626,7 +642,8 @@ export async function governWorkers(request = {}, dependencies = {}) {
         pairKey: abResult.pairKey,
         counts: abResult.counts,
         fallbackReason: abResult.fallbackReason,
-        mode: abResult.mode
+        mode: abResult.mode,
+        ...(abResult.primaryArm ? { primaryArm: abResult.primaryArm } : {})
       };
       fields.abQuotaBefore = abResult.quotaBefore;
       const abAssignments = abResult.eligibleAssignments

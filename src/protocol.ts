@@ -15,6 +15,9 @@ export type AbTestPolicy = {
   strategy: 'alternate';
   maxCodexWeeklyUsedPct: number;
   minFableWeeklyLeftPct: number;
+  lanePrimaryArms: Record<string, string>;
+  abLanes: string[];
+  defaultArm: string | null;
 };
 export type AbTestStatusSummary = {
   enabled: boolean;
@@ -22,8 +25,13 @@ export type AbTestStatusSummary = {
   arms: string[];
   tiers: string[];
   strategy: 'alternate';
+  lanePrimaryArms: Record<string, string>;
+  abLanes: string[];
+  defaultArm: string | null;
   counts: Record<string, number>;
+  abCounts: Record<string, number>;
   totalLaunches: number;
+  abLaunches: number;
   lastArm: string | null;
   nextArm: string | null;
   maxCodexWeeklyUsedPct: number;

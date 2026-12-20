@@ -70,7 +70,10 @@ export const abTestDefaults = Object.freeze({
   tiers: Object.freeze(['fable_complex']),
   strategy: 'alternate',
   maxCodexWeeklyUsedPct: 80,
-  minFableWeeklyLeftPct: 5
+  minFableWeeklyLeftPct: 5,
+  lanePrimaryArms: Object.freeze({}),
+  abLanes: Object.freeze([]),
+  defaultArm: null
 });
 
 export function defaultConfig() {
@@ -98,7 +101,10 @@ export function defaultConfig() {
       abTest: {
         ...abTestDefaults,
         arms: [...abTestDefaults.arms],
-        tiers: [...abTestDefaults.tiers]
+        tiers: [...abTestDefaults.tiers],
+        lanePrimaryArms: {},
+        abLanes: [],
+        defaultArm: null
       },
       allowlistedOverrides: Object.fromEntries(
         Object.entries(MODEL_POLICY).map(([id, spec]) => [id, [...spec.efforts]])
@@ -298,7 +304,24 @@ function normalizeAbTest(abTest) {
     ...abTestDefaults,
     arms: [...abTestDefaults.arms],
     tiers: [...abTestDefaults.tiers],
+    lanePrimaryArms: {},
+    abLanes: [],
+    defaultArm: null,
     ...abTest
+  };
+  const canonicalArm = (spec) => {
+    check(typeof spec === 'string');
+    const resolved = resolveOverride(spec);
+    check(resolved !== null);
+    return resolved.effort === null ? resolved.id : `${resolved.id}:${resolved.effort}`;
+  };
+  const normalizeLaneSlug = (value) => {
+    check(typeof value === 'string');
+    const trimmed = value.trim();
+    check(trimmed.length >= 1 && trimmed.length <= 48 && /^[a-z\d][a-z\d_-]*$/i.test(trimmed));
+    const lower = trimmed.toLowerCase();
+    check(!Object.hasOwn(Object.prototype, lower));
+    return lower;
   };
   check(typeof normalized.enabled === 'boolean');
   check(safeName(normalized.id));
@@ -316,10 +339,7 @@ function normalizeAbTest(abTest) {
   check(Array.isArray(normalized.arms) && normalized.arms.length >= 2);
   const seenArms = new Set();
   normalized.arms = normalized.arms.map((spec) => {
-    check(typeof spec === 'string');
-    const resolved = resolveOverride(spec);
-    check(resolved !== null);
-    const canonical = resolved.effort === null ? resolved.id : `${resolved.id}:${resolved.effort}`;
+    const canonical = canonicalArm(spec);
     check(!seenArms.has(canonical));
     seenArms.add(canonical);
     return canonical;
@@ -331,6 +351,25 @@ function normalizeAbTest(abTest) {
     seenTiers.add(tier);
     return tier;
   });
+  check(record(normalized.lanePrimaryArms));
+  const lanePrimaryArms = {};
+  for (const [rawLane, rawSpec] of Object.entries(normalized.lanePrimaryArms)) {
+    const slug = normalizeLaneSlug(rawLane);
+    check(!Object.hasOwn(lanePrimaryArms, slug));
+    lanePrimaryArms[slug] = canonicalArm(rawSpec);
+  }
+  normalized.lanePrimaryArms = lanePrimaryArms;
+  check(Array.isArray(normalized.abLanes));
+  const seenLanes = new Set();
+  normalized.abLanes = normalized.abLanes.map((rawLane) => {
+    const slug = normalizeLaneSlug(rawLane);
+    check(!seenLanes.has(slug));
+    seenLanes.add(slug);
+    return slug;
+  });
+  if (normalized.defaultArm !== null) {
+    normalized.defaultArm = canonicalArm(normalized.defaultArm);
+  }
   return normalized;
 }
 

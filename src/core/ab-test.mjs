@@ -17,6 +17,7 @@ import { hasCredential, hostRef, sanitizeShortText } from './privacy.mjs';
 
 export const AB_EXPERIMENTS_FILE = 'ab-experiments.jsonl';
 export const AB_VERDICTS = Object.freeze(['pass', 'rework', 'fail']);
+const AB_MODES = new Set(['auto', 'explicit', 'lane_primary', 'default_primary']);
 
 const MAX_READ_BYTES = 8 * 1024 * 1024;
 const SLUG_RE = /^[a-z\d][a-z\d_-]*$/i;
@@ -164,6 +165,8 @@ export function recordAbLaunch(entry, { stateDir, env = process.env, now = Date.
     tier: typeof entry.tier === 'string' && /^[a-z\d_]{1,40}$/i.test(entry.tier) ? entry.tier : null,
     lane: sanitizeAbSlug(entry.lane, 48, env),
     pairKey: sanitizeAbSlug(entry.pairKey, 48, env),
+    mode: typeof entry.mode === 'string' && AB_MODES.has(entry.mode) ? entry.mode : null,
+    primaryArm: entry.primaryArm ? canonicalArmSpec(entry.primaryArm) : null,
     origin: typeof entry.origin === 'string' && /^[a-z\d_-]{1,32}$/i.test(entry.origin) ? entry.origin : null,
     host: hostRef(entry.host),
     repoHash: typeof entry.repoHash === 'string' && HASH_RE.test(entry.repoHash) ? entry.repoHash : null,
@@ -386,6 +389,13 @@ function armEligibility(armSpec, { candidates, quotas, abTest }) {
   return { eligible: true, reason: null, deferReason: null, candidate, resolved };
 }
 
+function isPrimaryModeLaunch(row, lanePrimaryArms = {}, env = process.env) {
+  if (row.mode === 'lane_primary' || row.mode === 'default_primary') return true;
+  const rowLane = sanitizeAbSlug(row.lane, 48, env);
+  if (rowLane && Object.hasOwn(lanePrimaryArms, rowLane)) return true;
+  return false;
+}
+
 export function chooseAbArm({
   abTest,
   candidates,
@@ -395,23 +405,65 @@ export function chooseAbArm({
   lane = null,
   pairKey = null,
   mode = 'auto',
+  explicitAb = false,
   existingLaunches
 } = {}) {
-  const experimentId = abTest?.id ?? abTestDefaults.id;
-  const arms = (abTest?.arms ?? abTestDefaults.arms).map(canonicalArmSpec).filter(Boolean);
+  const effectiveAbTest = abTest ?? abTestDefaults;
+  const experimentId = effectiveAbTest.id ?? abTestDefaults.id;
+  const arms = (effectiveAbTest.arms ?? abTestDefaults.arms).map(canonicalArmSpec).filter(Boolean);
+  const lanePrimaryArms = record(effectiveAbTest.lanePrimaryArms) ? effectiveAbTest.lanePrimaryArms : {};
+  const abLanes = Array.isArray(effectiveAbTest.abLanes) ? effectiveAbTest.abLanes : [];
+  const defaultArm = effectiveAbTest.defaultArm ? canonicalArmSpec(effectiveAbTest.defaultArm) : null;
+  const safeLane = sanitizeAbSlug(lane, 48, env);
+  const safePair = sanitizeAbSlug(pairKey, 48, env);
+  const isExplicit = Boolean(explicitAb || mode === 'explicit');
+
   const launches = Array.isArray(existingLaunches)
     ? existingLaunches.filter((row) => row.type === 'launch' && (!row.experimentId || row.experimentId === experimentId))
     : readAbRecords({ stateDir, env, experimentId }).filter((row) => row.type === 'launch');
 
-  const { counts, lastArm } = summarizeArmCounts(arms, launches);
-  const order = orderedArms(arms, counts, lastArm);
+  const lanePrimaryArm =
+    safeLane && Object.hasOwn(lanePrimaryArms, safeLane) ? canonicalArmSpec(lanePrimaryArms[safeLane]) : null;
+  const isAbLane = Boolean(safeLane && abLanes.includes(safeLane));
+
+  let selectedMode;
+  let primaryArm = null;
+  if (lanePrimaryArm) {
+    selectedMode = 'lane_primary';
+    primaryArm = lanePrimaryArm;
+  } else if (isAbLane) {
+    selectedMode = isExplicit ? 'explicit' : 'auto';
+  } else if (!safeLane && !isExplicit && defaultArm) {
+    selectedMode = 'default_primary';
+    primaryArm = defaultArm;
+  } else {
+    selectedMode = isExplicit ? 'explicit' : 'auto';
+  }
+
+  let counts;
+  let lastArm;
+  let order;
+  if (primaryArm) {
+    const trackedArms = arms.includes(primaryArm) ? arms : [primaryArm, ...arms];
+    const allSummary = summarizeArmCounts(trackedArms, launches);
+    counts = allSummary.counts;
+    lastArm = allSummary.lastArm;
+    order = [primaryArm, ...arms.filter((spec) => spec !== primaryArm)];
+  } else {
+    // Scope alternation counts to A/B-mode launches so lane_primary / default_primary
+    // runs (and lanes listed in lanePrimaryArms) do not skew A/B balance.
+    const abModeLaunches = launches.filter((row) => !isPrimaryModeLaunch(row, lanePrimaryArms, env));
+    const abSummary = summarizeArmCounts(arms, abModeLaunches);
+    counts = abSummary.counts;
+    lastArm = abSummary.lastArm;
+    order = orderedArms(arms, counts, lastArm);
+  }
+
   const preferredArm = order[0] ?? null;
   const checks = Object.fromEntries(
-    order.map((spec) => [spec, armEligibility(spec, { candidates, quotas, abTest: abTest ?? abTestDefaults })])
+    order.map((spec) => [spec, armEligibility(spec, { candidates, quotas, abTest: effectiveAbTest })])
   );
   const winnerSpec = order.find((spec) => checks[spec].eligible) ?? null;
-  const safeLane = sanitizeAbSlug(lane, 48, env);
-  const safePair = sanitizeAbSlug(pairKey, 48, env);
   const preferredCheck = preferredArm ? checks[preferredArm] : null;
   const fallbackReason =
     winnerSpec && winnerSpec !== preferredArm ? preferredCheck?.reason ?? 'arm_quota_guard' : null;
@@ -429,13 +481,14 @@ export function chooseAbArm({
     selected: winnerSpec ? checks[winnerSpec].resolved : null,
     eligibleAssignments,
     preferredArm,
+    primaryArm,
     lastArm,
     lane: safeLane,
     pairKey: safePair,
     counts,
     fallbackReason,
     deferReason,
-    mode,
+    mode: selectedMode,
     quotaBefore: quotaBeforeSnapshot(quotas)
   };
 }
@@ -449,7 +502,9 @@ export function getAbStatus({ config, stateDir, env = process.env, experimentId 
   const launches = rows.filter((row) => row.type === 'launch');
   const outcomes = rows.filter((row) => row.type === 'outcome');
   const { counts, lastArm, totalLaunches } = summarizeArmCounts(arms, launches);
-  const [nextArm = null] = orderedArms(arms, counts, lastArm);
+  const abModeLaunches = launches.filter((row) => !isPrimaryModeLaunch(row, abTest.lanePrimaryArms, env));
+  const abModeSummary = summarizeArmCounts(arms, abModeLaunches);
+  const [nextArm = null] = orderedArms(arms, abModeSummary.counts, abModeSummary.lastArm);
   return {
     enabled: abTest.enabled,
     id,
@@ -458,6 +513,9 @@ export function getAbStatus({ config, stateDir, env = process.env, experimentId 
     strategy: abTest.strategy,
     maxCodexWeeklyUsedPct: abTest.maxCodexWeeklyUsedPct,
     minFableWeeklyLeftPct: abTest.minFableWeeklyLeftPct,
+    lanePrimaryArms: { ...abTest.lanePrimaryArms },
+    abLanes: [...abTest.abLanes],
+    defaultArm: abTest.defaultArm,
     concurrencyCaps: Object.fromEntries(
       arms.map((spec) => {
         const resolved = resolveOverride(spec);
@@ -466,7 +524,9 @@ export function getAbStatus({ config, stateDir, env = process.env, experimentId 
       })
     ),
     counts,
+    abCounts: abModeSummary.counts,
     totalLaunches,
+    abLaunches: abModeSummary.totalLaunches,
     outcomesRecorded: outcomes.length,
     lastArm,
     nextArm
@@ -829,13 +889,23 @@ export async function runAb(argv, dependencies = {}) {
     const result = getAbStatus({ config, stateDir, env, experimentId: values.experiment });
     if (values.json) return { result, exitCode: 0 };
     const counts = Object.entries(result.counts).map(([arm, n]) => `${arm}=${n}`).join(', ');
-    const line = [
+    const lines = [
       `A/B Experiment: ${result.id} (${result.enabled ? 'enabled' : 'disabled'})`,
       `Arms: ${counts}`,
-      `Next arm: ${result.nextArm ?? '—'} (last: ${result.lastArm ?? 'none'})`,
-      `Guardrails: Codex <= ${result.maxCodexWeeklyUsedPct}% used, Fable >= ${result.minFableWeeklyLeftPct}% left`
-    ].join('\n');
-    return { line, exitCode: 0 };
+      `Next arm: ${result.nextArm ?? '—'} (last: ${result.lastArm ?? 'none'})`
+    ];
+    if (result.defaultArm) {
+      lines.push(`Default arm: ${result.defaultArm}`);
+    }
+    const primaryEntries = Object.entries(result.lanePrimaryArms ?? {});
+    if (primaryEntries.length) {
+      lines.push(`Lane primary arms: ${primaryEntries.map(([lane, arm]) => `${lane}=${arm}`).join(', ')}`);
+    }
+    if (result.abLanes?.length) {
+      lines.push(`A/B lanes: ${result.abLanes.join(', ')}`);
+    }
+    lines.push(`Guardrails: Codex <= ${result.maxCodexWeeklyUsedPct}% used, Fable >= ${result.minFableWeeklyLeftPct}% left`);
+    return { line: lines.join('\n'), exitCode: 0 };
   }
   if (sub === 'record') {
     const { values } = parseArgs({

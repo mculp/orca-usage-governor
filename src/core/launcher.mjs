@@ -696,6 +696,8 @@ async function runGovernedLaunch(request, values, dependencies) {
           tier: result.tier,
           lane: result.abExperiment.lane,
           pairKey: result.abExperiment.pairKey,
+          mode: result.abExperiment.mode,
+          primaryArm: result.abExperiment.primaryArm ?? null,
           origin: result.origin,
           host: result.host,
           repoHash: result.repoHash,
