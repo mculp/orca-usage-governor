@@ -6,6 +6,7 @@ import { runGitHooks } from '../src/core/git-hooks.mjs';
 import { runSavingsReport } from '../src/core/savings.mjs';
 import { runScorecard } from '../src/core/scorecard.mjs';
 import { runStopwatch } from '../src/core/stopwatch.mjs';
+import { runAb } from '../src/core/ab-test.mjs';
 import { readConfig } from '../src/core/config.mjs';
 import { capacity, status } from '../src/core/status.mjs';
 import { select, startMcp } from '../src/mcp/server.mjs';
@@ -26,6 +27,13 @@ const help = `Usage: orca-governor COMMAND [options]
            list   [--limit N] [--json]   Newest first, with elapsed time and per-stage totals
   savings  [--repo ID] [--host HOST] [--since ISO] [--until ISO] [--json]
   scorecard [--days N] [--repo NAME] [--tier TIER] [--repo-path PATH] [--qa-dir DIR] [--refresh] [--json]
+  ab       status|record|report   Controlled Astra vs Fable A/B testing & telemetry
+           status [--experiment ID] [--json]
+           record [--dispatch ID] [--decision ID] [--arm AGENT/MODEL[:EFFORT]] --verdict pass|rework|fail
+                  [--quality 1..5] [--first-pass true|false] [--lane SLUG] [--pair SLUG]
+                  [--wall-ms N] [--tokens-in N] [--tokens-uncached N] [--tokens-out N]
+                  [--quota-delta-pct N] [--experiment ID] [--note TEXT] [--json]
+           report [--experiment ID] [--lane SLUG] [--json]
   status   Show live quotas, fleet slots, policy and recent decisions
   capacity [--dry-run]   Show sanitized fleet capacity and health (alias: health)
   config   Show validated configuration, including allowed override efforts
@@ -41,6 +49,7 @@ Routing: --summary TEXT [--file-count N] [--needs-browser] [--needs-3d]
   [--is-coordination] [--is-scriptable] [--override AGENT/MODEL[:EFFORT]]
   [--fast | --tier fast_inference]  Use the lightweight inference tier.
   [--override-reason TEXT]  Record a short reason for an explicit override.
+  [--ab-test | --no-ab-test] [--ab-lane SLUG] [--ab-pair SLUG]  Opt into or tag an A/B run.
   [--repo SELECTOR] [--on HOST] [--prefer-remote] [--no-auto-offload]
   [--priority express|normal|background] [--express]  Express may use the slot held back
   by hosts.local.expressReserveSlots and stays on a healthy local host.
@@ -68,7 +77,7 @@ async function main([command, ...args]) {
   if (
     !command ||
     ['--help', '-h', 'help'].includes(command) ||
-    (argv.includes('--help') && !['job', 'savings', 'scorecard'].includes(command))
+    (argv.includes('--help') && !['job', 'savings', 'scorecard', 'ab'].includes(command))
   ) {
     console.log(help);
     return 0;
@@ -119,7 +128,8 @@ async function main([command, ...args]) {
     hooks: runGitHooks,
     savings: runSavingsReport,
     scorecard: runScorecard,
-    stopwatch: runStopwatch
+    stopwatch: runStopwatch,
+    ab: runAb
   };
   if (!Object.hasOwn(handlers, command)) throw new Error();
   if (command === 'retry' && !argv.some((arg) => /^--retry-of(?:=|$)/.test(arg))) throw new Error();

@@ -12,7 +12,8 @@ import {
   writeScorecardCache
 } from '../core/scorecard.mjs';
 import { status, savingsSummary } from '../core/status.mjs';
-import { record } from '../core/config.mjs';
+import { buildAbReport } from '../core/ab-test.mjs';
+import { record, readConfig } from '../core/config.mjs';
 
 const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
 const string = { type: 'string', minLength: 1 };
@@ -33,6 +34,10 @@ const routing = {
   express: boolean,
   override: string,
   overrideReason: { ...string, description: 'Short, non-sensitive reason for an explicit model override.' },
+  abTest: boolean,
+  noAbTest: boolean,
+  abLane: string,
+  abPair: string,
   on: string,
   repo: string,
   worktree: string,
@@ -77,6 +82,10 @@ export const tools = [
     days: { type: 'integer', minimum: 1, maximum: 180 },
     tier: { type: 'string', enum: [...SCORECARD_TIERS] },
     refresh: boolean
+  }),
+  tool('ab_report', 'Read the sanitized Astra vs Fable A/B experiment report.', {
+    experimentId: string,
+    lane: string
   })
 ];
 
@@ -151,6 +160,12 @@ export async function callTool(name, input = {}, dependencies = {}) {
       if (input.days === undefined) writeScorecardCache(report, { env: dependencies.env });
     }
     return filterScorecardByTier(report, input.tier);
+  }
+  if (name === 'governor_ab_report') {
+    const env = dependencies.env ?? process.env;
+    const config = dependencies.config ?? readConfig(env);
+    const stateDir = runtimePaths({}, env).dir;
+    return buildAbReport({ stateDir, env, config, experimentId: input.experimentId, lane: input.lane });
   }
   if (name === 'governor_select') return select(toFlags(input), { ...dependencies, origin: 'mcp' });
   const { kind = 'worker', launch = false, dryRun = !launch, ...args } = input;

@@ -13,6 +13,7 @@ import {
   readGovernorState
 } from './fleet.mjs';
 import { healthReason, healthWarning, hostLimits } from './health.mjs';
+import { getAbStatus } from './ab-test.mjs';
 import { hasCredential, hostRef } from './privacy.mjs';
 import { evaluateQuotas } from './quotas.mjs';
 
@@ -162,14 +163,30 @@ export async function status(dependencies = {}) {
     jevEnabled,
     preferHeliumWorkers,
     heliumMinLeftPct,
-    localOffloadThreshold
+    localOffloadThreshold,
+    abTest
   } = config.policy;
+  const env = dependencies.env ?? process.env;
+  const abSummary = getAbStatus({ config, env });
   return {
     refreshedAt,
     hosts,
     activeLeases: leases.length,
     recentOffloads: offloadCounts(rows),
     modelCounts: modelCounts(workers.rows, chats.rows, leases, canonicalHost),
+    abTest: {
+      enabled: abSummary.enabled,
+      id: abSummary.id,
+      arms: abSummary.arms,
+      tiers: abSummary.tiers,
+      strategy: abSummary.strategy,
+      counts: abSummary.counts,
+      totalLaunches: abSummary.totalLaunches,
+      lastArm: abSummary.lastArm,
+      nextArm: abSummary.nextArm,
+      maxCodexWeeklyUsedPct: abSummary.maxCodexWeeklyUsedPct,
+      minFableWeeklyLeftPct: abSummary.minFableWeeklyLeftPct
+    },
     policy: {
       hookMode,
       jevEnabled,
@@ -180,11 +197,12 @@ export async function status(dependencies = {}) {
       autoOffloadEnabled,
       defaultPairedHost,
       localOffloadThreshold,
+      abTest,
       modelRedirects: Object.fromEntries(
         Object.entries(modelRedirects).map(([id, { target, effort }]) => [id, effort ? { target, effort } : { target }])
       )
     },
-    decisions: displayedDecisions(rows, dependencies.env ?? process.env)
+    decisions: displayedDecisions(rows, env)
   };
 }
 

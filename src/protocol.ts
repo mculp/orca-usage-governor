@@ -7,6 +7,28 @@ export type HealthLimits = {
   maxSwapUsedGib: number | null;
   maxConcurrentBrowser: number;
 };
+export type AbTestPolicy = {
+  enabled: boolean;
+  id: string;
+  arms: string[];
+  tiers: string[];
+  strategy: 'alternate';
+  maxCodexWeeklyUsedPct: number;
+  minFableWeeklyLeftPct: number;
+};
+export type AbTestStatusSummary = {
+  enabled: boolean;
+  id: string;
+  arms: string[];
+  tiers: string[];
+  strategy: 'alternate';
+  counts: Record<string, number>;
+  totalLaunches: number;
+  lastArm: string | null;
+  nextArm: string | null;
+  maxCodexWeeklyUsedPct: number;
+  minFableWeeklyLeftPct: number;
+};
 export type Policy = HealthLimits & {
   hookMode: 'shadow' | 'enforce' | 'off';
   jevEnabled: boolean;
@@ -19,6 +41,7 @@ export type Policy = HealthLimits & {
   autoOffloadEnabled: boolean;
   defaultPairedHost: string | null;
   pollIntervalSec: number;
+  abTest: AbTestPolicy;
   allowlistedOverrides: Record<string, (string | null)[]>;
 };
 export type Host = Partial<HealthLimits> & {

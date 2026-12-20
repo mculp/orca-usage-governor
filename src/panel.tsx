@@ -301,6 +301,12 @@ function modelRules(policy: Policy) {
             .map((value) => ({ value: String(value), label: value + '%' }))}
           onChange={(value) => change({ heliumMinLeftPct: Number(value) })}
         />
+        <Row justify="between" wrap>
+          <Text size="sm">A/B experiment</Text>
+          <Badge tone={policy.abTest?.enabled ? 'accent' : 'neutral'}>
+            {policy.abTest?.enabled ? `Active · ${policy.abTest.id}` : 'Off'}
+          </Badge>
+        </Row>
         <Switch
           label="Redirect Fable → Opus 5.5"
           checked={modelRedirects[fable]?.target === opus}

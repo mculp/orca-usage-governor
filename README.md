@@ -151,6 +151,19 @@ Configure repositories and optional QA report sources under `scorecard` in `~/.c
 
 Sanitized aggregate numbers are cached in `<stateDir>/scorecard-cache.json` (`0600`) with no repo names, commit SHAs, ticket IDs, or file paths. Models with fewer than `minSamples` landed commits keep a neutral `1.0x` multiplier. Above the threshold, a bounded `[0.75, 1.15]` multiplier gently favors higher-quality peers within a balanced tier without overriding tier precedence, hard quota floors, paid-overage brakes, concurrency caps, or explicit `--override` requests. The local Commit Pulse page and Orca panel show the scorecard locally; public snapshots and published hub payloads never include it.
 
+## Controlled A/B Testing (Astra vs Fable)
+
+`policy.abTest` (default `enabled: false`) enables balanced 50/50 alternation between `codex/gpt-6.3-astra:max` and `claude/claude-fable-5-2:max` for selected tiers (default `["fable_complex"]`), bypassing only soft ranking preference and the Codex burn-pace damper while enforcing concurrency caps, QA guards (`--origin qa` / `kind=qa` never enter A/B or `fable_complex`), explicit `--override` precedence, `maxCodexWeeklyUsedPct` (`<= 90`), and `minFableWeeklyLeftPct`.
+
+```sh
+bin/orca-governor.mjs select --ab-test --ab-lane architecture --ab-pair arch-01 --summary 'Heavy architecture refactor'
+bin/orca-governor.mjs ab status [--experiment ID] [--json]
+bin/orca-governor.mjs ab record --arm codex/gpt-6.3-astra:max --verdict pass --quality 4 --first-pass true --lane 3d --pair viewmodel-01
+bin/orca-governor.mjs ab report [--experiment ID] [--lane SLUG] [--json]
+```
+
+Use `--ab-test`, `--ab-lane <slug>`, `--ab-pair <slug>`, or `--no-ab-test` on `select`, `worker`, `retry`, or `agent` (or `abTest`, `abLane`, `abPair`, `noAbTest` in MCP). Executed launches append sanitized `type: "launch"` records to `<stateDir>/ab-experiments.jsonl` (`0600`); dry runs and `select` previews never write to it. The ledger and local `GET /api/ab` endpoint are strictly private and never appear in public snapshots or hosted hub payloads.
+
 ## Host health and browser limits
 
 | Setting | Default | Effect |
@@ -202,6 +215,7 @@ Activation atomically refreshes `~/.orca/usage-governor/mcp-entry.mjs` for the c
 | `governor_status` | Read live quotas, active slots, host policy and recent decisions. |
 | `governor_savings` | Reconcile coverage, Jev overhead and measured usage, optionally by repo and host. |
 | `governor_scorecard` | Compute or read the sanitized retrospective model-outcome scorecard (`days`, `tier`, `refresh`). |
+| `governor_ab_report` | Read the sanitized Astra vs Fable A/B experiment report (`experimentId`, `lane`). |
 
 ## Privacy and reporting
 

@@ -35,6 +35,7 @@ import { MODEL_POLICY } from './catalog.mjs';
 import { formatDecisionReason, generateDecisionId, sanitizeCallerActor, sanitizeOverrideReason } from '../provenance.js';
 import { resolveActorOrigin } from '../feed/orca-db.js';
 import { receiptBinding, writeLaunchBinding } from './launch-provenance.mjs';
+import { recordAbLaunch } from './ab-test.mjs';
 
 const ORCA_FLAGS = [
   'task',
@@ -211,6 +212,8 @@ const telemetryFields = [
   'fallbackReason',
   'downgradeReason',
   'ignoredNeeds3dReason',
+  'ignoredAbTestReason',
+  'abExperiment',
   'reason',
   'orcaErrorCode',
   'tier',
@@ -680,6 +683,31 @@ async function runGovernedLaunch(request, values, dependencies) {
   if (receiptIdentity) Object.assign(result, writeLaunchBinding(result, receiptIdentity, {
     ...context, target: receiptTarget, runOrca, childEnv: governedChildEnv(env, Boolean(receiptTarget))
   }));
+  if (result.launchExecuted === true && result.abExperiment) {
+    const abStateDir = request.stateDir ?? (request.stateFile ? dirname(stateFile) : runtimePaths(request, env).dir);
+    try {
+      recordAbLaunch(
+        {
+          timestamp: result.timestamp,
+          experimentId: result.abExperiment.id,
+          decisionId: result.decisionId,
+          dispatchId: result.dispatchId,
+          arm: result.abExperiment.arm ?? result.selected,
+          tier: result.tier,
+          lane: result.abExperiment.lane,
+          pairKey: result.abExperiment.pairKey,
+          origin: result.origin,
+          host: result.host,
+          repoHash: result.repoHash,
+          quotaBefore: result.abQuotaBefore
+        },
+        { stateDir: abStateDir, env, now }
+      );
+      result.abLaunchWritten = true;
+    } catch {
+      result.abLaunchWritten = false;
+    }
+  }
   try {
     appendTelemetry(logFile, result, env);
     result.telemetryWritten = true;

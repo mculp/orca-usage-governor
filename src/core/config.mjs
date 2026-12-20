@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from '
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
-import { ASTRA, FABLE, MODEL_POLICY, routeModel, tuple } from './catalog.mjs';
+import { ASTRA, FABLE, MODEL_POLICY, resolveOverride, routeModel, tuple } from './catalog.mjs';
 
 export const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const safeHost = (name) =>
@@ -25,7 +25,8 @@ export function runtimePaths(options = {}, env = process.env) {
     logFile: resolve(options.logFile ?? resolve(dir, 'decisions.jsonl')),
     autoStateFile: resolve(options.autoStateFile ?? resolve(dir, 'automations-state.json')),
     metricsFile: resolve(dir, 'prospective-metrics.jsonl'),
-    scorecardCacheFile: resolve(options.scorecardCacheFile ?? resolve(dir, 'scorecard-cache.json'))
+    scorecardCacheFile: resolve(options.scorecardCacheFile ?? resolve(dir, 'scorecard-cache.json')),
+    abFile: resolve(options.abFile ?? resolve(dir, 'ab-experiments.jsonl'))
   };
 }
 
@@ -55,6 +56,23 @@ export function expressReserveSlots(hosts, name) {
   return name === 'local' && host.maxConcurrent > 1 ? 1 : 0;
 }
 
+export const KNOWN_AB_TIERS = Object.freeze([
+  'fable_complex',
+  'neon_coord',
+  'gpt_routine',
+  'fast_inference'
+]);
+
+export const abTestDefaults = Object.freeze({
+  enabled: false,
+  id: 'fable-vs-astra-v1',
+  arms: Object.freeze([`${ASTRA}:max`, `${FABLE}:max`]),
+  tiers: Object.freeze(['fable_complex']),
+  strategy: 'alternate',
+  maxCodexWeeklyUsedPct: 80,
+  minFableWeeklyLeftPct: 5
+});
+
 export function defaultConfig() {
   return {
     hosts: {},
@@ -77,6 +95,11 @@ export function defaultConfig() {
       minMemoryFreePct: 15,
       maxSwapUsedGib: 16,
       maxConcurrentBrowser: 1,
+      abTest: {
+        ...abTestDefaults,
+        arms: [...abTestDefaults.arms],
+        tiers: [...abTestDefaults.tiers]
+      },
       allowlistedOverrides: Object.fromEntries(
         Object.entries(MODEL_POLICY).map(([id, spec]) => [id, [...spec.efforts]])
       )
@@ -269,6 +292,48 @@ function normalizeScorecard(scorecard) {
   return normalized;
 }
 
+function normalizeAbTest(abTest) {
+  keys(abTest, Object.keys(abTestDefaults));
+  const normalized = {
+    ...abTestDefaults,
+    arms: [...abTestDefaults.arms],
+    tiers: [...abTestDefaults.tiers],
+    ...abTest
+  };
+  check(typeof normalized.enabled === 'boolean');
+  check(safeName(normalized.id));
+  check(normalized.strategy === 'alternate');
+  check(
+    Number.isFinite(normalized.maxCodexWeeklyUsedPct) &&
+      normalized.maxCodexWeeklyUsedPct >= 10 &&
+      normalized.maxCodexWeeklyUsedPct <= 90
+  );
+  check(
+    Number.isFinite(normalized.minFableWeeklyLeftPct) &&
+      normalized.minFableWeeklyLeftPct >= 0 &&
+      normalized.minFableWeeklyLeftPct <= 100
+  );
+  check(Array.isArray(normalized.arms) && normalized.arms.length >= 2);
+  const seenArms = new Set();
+  normalized.arms = normalized.arms.map((spec) => {
+    check(typeof spec === 'string');
+    const resolved = resolveOverride(spec);
+    check(resolved !== null);
+    const canonical = resolved.effort === null ? resolved.id : `${resolved.id}:${resolved.effort}`;
+    check(!seenArms.has(canonical));
+    seenArms.add(canonical);
+    return canonical;
+  });
+  check(Array.isArray(normalized.tiers) && normalized.tiers.length >= 1);
+  const seenTiers = new Set();
+  normalized.tiers = normalized.tiers.map((tier) => {
+    check(typeof tier === 'string' && KNOWN_AB_TIERS.includes(tier) && !seenTiers.has(tier));
+    seenTiers.add(tier);
+    return tier;
+  });
+  return normalized;
+}
+
 export function normalizeConfig(config = {}, { migrate = false } = {}) {
   keys(config, ['hosts', 'automations', 'policy', 'feed', 'scorecard']);
   const defaults = defaultConfig();
@@ -297,6 +362,7 @@ export function normalizeConfig(config = {}, { migrate = false } = {}) {
   );
   check(Array.isArray(policy.pausedModels) && policy.pausedModels.every(model));
   check(record(policy.modelRedirects) && record(policy.modelConcurrencyCaps) && record(policy.allowlistedOverrides));
+  policy.abTest = normalizeAbTest(policy.abTest);
   policy.modelConcurrencyCaps = { ...defaults.policy.modelConcurrencyCaps, ...policy.modelConcurrencyCaps };
   for (const [id, cap] of Object.entries(policy.modelConcurrencyCaps))
     check(model(id) && integer(cap, 0, id === FABLE ? 10 : 10000));

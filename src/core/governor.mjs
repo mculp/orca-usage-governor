@@ -28,6 +28,7 @@ import {
 import { askJev, NO_JEV, localTier, isUnsafeJevResponse } from './jev.mjs';
 import { healthReason, healthWarning, hostLimits } from './health.mjs';
 import { evaluateQuotas } from './quotas.mjs';
+import { chooseAbArm } from './ab-test.mjs';
 import { buildJevQualityHint, lookupScorecardMultiplier, readScorecardCache } from './scorecard.mjs';
 import { resolveLaunchCaller } from '../feed/orca-db.js';
 import { sanitizeOverrideReason } from '../provenance.js';
@@ -267,6 +268,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
     String(request.origin || '').trim().toLowerCase() === 'qa' ||
     String(request.task?.kind || '').trim().toLowerCase() === 'qa';
   const ignoredNeeds3d = isQaLaunch && request.task?.needs3d === true;
+  const ignoredAbTest = isQaLaunch && request.abTest === true;
   const effectiveNeeds3d = ignoredNeeds3d ? false : request.task?.needs3d === true;
   const cleared = { ...request.task };
   if (ignoredNeeds3d) cleared.needs3d = false;
@@ -305,6 +307,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
     }),
     browser: request.task?.needsBrowser === true,
     ...(ignoredNeeds3d ? { ignoredNeeds3dReason: 'qa_origin_ignored_needs_3d' } : {}),
+    ...(ignoredAbTest ? { ignoredAbTestReason: 'qa_origin_ignored_ab_test' } : {}),
     downgradeReason: null,
     heliumPreferred: false,
     selected: null,
@@ -504,6 +507,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
   }
   const scorecardEnabled = config.scorecard?.routingEnabled !== false;
   const scorecardDir = request.stateDir ?? (request.stateFile ? dirname(stateFile) : undefined);
+  const abStateDir = scorecardDir ?? runtimePaths(request, env).dir;
   const hasRealStateScope = Boolean(scorecardDir || env.ORCA_GOVERNOR_STATE_DIR || env.HOME || env.USERPROFILE);
   const scorecard = scorecardEnabled
     ? (dependencies.scorecard !== undefined
@@ -528,6 +532,20 @@ export async function governWorkers(request = {}, dependencies = {}) {
   if (isUnsafeJevResponse(jev.fallbackReason)) return { leases, decision: blocked('jev_rejected', jev.fallbackReason) };
   if (tier === 'script') return { leases, decision: blocked('script', 'prefer_script') };
   const heavy = jev.fallbackReason ? Number(request.task?.fileCount >= 4) : jev.heavyCoding;
+  const abConfig = policy.abTest;
+  const abArms = abConfig?.arms?.map((spec) => resolveOverride(spec)).filter(Boolean) ?? [];
+  const abExplicit = !isQaLaunch && request.abTest === true;
+  const abTierMatch =
+    Boolean(abConfig?.enabled) &&
+    !isQaLaunch &&
+    Array.isArray(abConfig?.tiers) &&
+    abConfig.tiers.includes(tier);
+  const abActive =
+    !override &&
+    !isQaLaunch &&
+    request.noAbTest !== true &&
+    abArms.length >= 2 &&
+    (abExplicit || abTierMatch);
   const targetTierGroup =
     tier === 'fable_complex'
       ? 'intensive_3d'
@@ -538,12 +556,12 @@ export async function governWorkers(request = {}, dependencies = {}) {
           : heavy >= 0.6
             ? 'code'
             : 'light';
-  const preferred = override ? [[override]] : preferences(tier, heavy);
-  // An automatic intensive 3D selection may only use the two max-effort models.
-  const choiceFor = (choice) => tier === 'fable_complex' ? choice : routeModel(choice, policy);
+  const preferred = override ? [[override]] : abActive ? [abArms] : preferences(tier, heavy);
+  // An automatic intensive 3D or A/B selection may only use the configured arms.
+  const choiceFor = (choice) => (tier === 'fable_complex' || abActive) ? choice : routeModel(choice, policy);
   const groups = preferred.map((group) => group.map(choiceFor));
   const [primary] = groups[0];
-  const strict = tier === 'fable_complex' || canonicalModel(override?.id) === FABLE;
+  const strict = tier === 'fable_complex' || abActive || canonicalModel(override?.id) === FABLE;
   const redirect = (choice) => policy.modelRedirects[choice.id] ?? policy.modelRedirects[canonicalModel(choice.id)];
   const redirectFields = (choice) => {
     const configuredReason = redirect(choice)?.reason;
@@ -559,7 +577,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
   if (override && primary.redirected) Object.assign(base, redirectFields(override));
   const defer = (reason) => ({
     requiredModel: primary.id,
-    ...(tier === 'fable_complex' && { requiredModels: groups[0].map(({ id }) => id) }),
+    ...((tier === 'fable_complex' || abActive) && { requiredModels: groups[0].map(({ id }) => id) }),
     reason,
     substituteAllowed: false,
     autoRetry: false
@@ -575,10 +593,12 @@ export async function governWorkers(request = {}, dependencies = {}) {
     }
   };
   const select = (name, rates) => {
-    const fields = selectModels(evaluateQuotas(rates ?? {}, now(), {
+    const evaluatedQuotas = evaluateQuotas(rates ?? {}, now(), {
       host: name, opencodeAvailable: hasOpencode(name)
-    }), groups, {
-      count: Math.min(count, slots(name), browserSlots(name)),
+    });
+    const maxCount = Math.min(count, slots(name), browserSlots(name));
+    const fields = selectModels(evaluatedQuotas, groups, {
+      count: maxCount,
       policy,
       counts,
       unavailable: unavailableHosts,
@@ -587,6 +607,53 @@ export async function governWorkers(request = {}, dependencies = {}) {
       allowScorecard: !override,
       allowHeliumFirst: !override
     });
+    if (abActive) {
+      const abResult = chooseAbArm({
+        abTest: abConfig,
+        candidates: fields.candidates,
+        quotas: evaluatedQuotas,
+        stateDir: abStateDir,
+        env,
+        lane: request.abLane,
+        pairKey: request.abPair,
+        mode: abExplicit ? 'explicit' : 'auto',
+        existingLaunches: dependencies.abLaunches
+      });
+      fields.abExperiment = {
+        id: abResult.id,
+        arm: abResult.arm,
+        lane: abResult.lane,
+        pairKey: abResult.pairKey,
+        counts: abResult.counts,
+        fallbackReason: abResult.fallbackReason,
+        mode: abResult.mode
+      };
+      fields.abQuotaBefore = abResult.quotaBefore;
+      const abAssignments = abResult.eligibleAssignments
+        .slice(0, maxCount)
+        .map(({ resolved: { id, agent, model, effort } }, index) => ({
+          lane: index + 1,
+          id,
+          agent,
+          model,
+          effort,
+          heliumPreferred: false,
+          flags: '--agent ' + agent + ' --model ' + model + (effort ? ' --effort ' + effort : '')
+        }));
+      fields.assignments = abAssignments;
+      if (abAssignments.length < count) {
+        const reason =
+          !rates && name !== 'local'
+            ? 'remote_quota_unavailable'
+            : abResult.deferReason ?? 'required_model_quota_unavailable';
+        fields.deferredCount = count - abAssignments.length;
+        fields.deferral = defer(reason);
+      } else {
+        delete fields.deferredCount;
+        delete fields.deferral;
+      }
+      return fields;
+    }
     if (strict && fields.assignments.length < count) {
       const candidate = fields.candidates.find((row) => row.id === primary.id);
       const reason =
@@ -745,7 +812,11 @@ const commonOptions = {
   origin: { type: 'string' },
   'override-agent': { type: 'string' },
   'override-model': { type: 'string' },
-  'override-effort': { type: 'string' }
+  'override-effort': { type: 'string' },
+  'ab-test': { type: 'boolean' },
+  'no-ab-test': { type: 'boolean' },
+  'ab-lane': { type: 'string' },
+  'ab-pair': { type: 'string' }
 };
 
 export function parseGovernorArgs(argv, extraOptions = {}, { selectOnly = false } = {}) {
@@ -791,6 +862,10 @@ export function parseGovernorArgs(argv, extraOptions = {}, { selectOnly = false 
     name: values.name,
     stateFile: values['state-file'],
     dedupKey: values['dedup-key'],
+    abTest: values['ab-test'] === true ? true : undefined,
+    noAbTest: values['no-ab-test'] === true ? true : undefined,
+    abLane: values['ab-lane'],
+    abPair: values['ab-pair'],
     task: {
       summary: values.summary,
       title: values.title,
