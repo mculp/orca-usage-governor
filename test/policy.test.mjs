@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { statSync, readFileSync } from 'node:fs';
 import { defaultConfig, normalizeConfig, readConfig, saveConfig, writeAtomicState } from '../src/core/config.mjs';
-import { ASTRA, DEEPSEEK_FREE, FABLE, HYDROGEN, NEON, OPUS, SONNET, SOL, LUNA, MODEL_POLICY } from '../src/core/catalog.mjs';
+import { ASTRA, CURSOR_HELIUM, DEEPSEEK_FREE, FABLE, HELIUM, HYDROGEN, NEON, OPUS, SONNET, SOL, LUNA, MODEL_POLICY } from '../src/core/catalog.mjs';
 import { governWorkers, resolveOverride, evaluateQuotas, activeHostCount, modelCounts } from '../src/core/governor.mjs';
 import { evaluateLaunchHook } from '../src/core/launch-hook.mjs';
 import { fixture, session, peer, rates } from './fixtures.mjs';
@@ -21,7 +21,7 @@ function hook(policy = {}, other = {}) {
 test('private config round trip and generic defaults', (t) => {
   const { configFile, env, config } = fixture(t);
   assert.deepEqual(readConfig(env), defaultConfig());
-  assert.deepEqual(defaultConfig().policy.modelConcurrencyCaps, { [FABLE]: 1 });
+  assert.deepEqual(defaultConfig().policy.modelConcurrencyCaps, { [FABLE]: 1, [ASTRA]: 1 });
   saveConfig(config, env);
   assert.equal(readConfig(env).policy.defaultPairedHost, peer);
   assert.equal(statSync(configFile).mode & 0o777, 0o600);
@@ -104,12 +104,19 @@ test('disabled Jev and a narrowed override allowlist apply to core selections', 
   assert.equal((await decide({ override: SOL + ':medium' })).selected.id, SOL);
 });
 
-test('default complex lanes use one Fable slot and Astra for the other lanes', async (t) => {
+test('default complex lanes cap both Fable and Astra at one slot each and defer overflow', async (t) => {
   const { deps } = fixture(t);
   const { decision } = await governWorkers({ task: { needs3d: true }, count: 3 }, deps);
   assert.deepEqual(decision.assignments.map(({ id, effort }) => [id, effort]),
+    [[ASTRA, 'max'], [FABLE, 'max']]);
+  assert.equal(decision.deferredCount, 1);
+  assert.deepEqual(decision.deferral.requiredModels, [FABLE, ASTRA]);
+  // Explicit user override for Astra concurrency cap is preserved.
+  deps.config = { policy: { modelConcurrencyCaps: { [ASTRA]: 2 } } };
+  const raised = (await governWorkers({ task: { needs3d: true }, count: 3 }, deps)).decision;
+  assert.deepEqual(raised.assignments.map(({ id, effort }) => [id, effort]),
     [[ASTRA, 'max'], [ASTRA, 'max'], [FABLE, 'max']]);
-  assert.equal(decision.deferral, undefined);
+  assert.equal(raised.deferral, undefined);
 });
 
 for (const [name, policy] of Object.entries({
@@ -135,9 +142,15 @@ for (const [name, policy] of Object.entries({
 test('complex deferral needs an authoritative cross-host cap count', async (t) => {
   const { deps } = fixture(t);
   deps.readWorkers = () => ({ workers: [], unavailableHosts: [peer] });
-  assert.equal((await governWorkers({ task: { needs3d: true } }, deps)).decision.selected.id, ASTRA);
+  const deferred = (await governWorkers({ task: { needs3d: true } }, deps)).decision;
+  assert.equal(deferred.action, 'deferred');
+  assert.equal(deferred.reason, 'cross_host_state_unavailable');
   assert.equal(
     (await governWorkers({ override: FABLE + ':max' }, deps)).decision.reason,
+    'cross_host_state_unavailable'
+  );
+  assert.equal(
+    (await governWorkers({ override: ASTRA + ':max' }, deps)).decision.reason,
     'cross_host_state_unavailable'
   );
   assert.equal((await governWorkers({}, deps)).decision.selected.id, SONNET);
@@ -376,4 +389,191 @@ test('quality-aware routing gently prefers higher-quality peers without breaking
     models: []
   };
   assert.equal((await governWorkers(heavyRequest, deps)).decision.selected.id, SOL);
+});
+
+test('Google Helium catalog entries, efforts and config migration work without breaking existing configs', (t) => {
+  const { configFile, env } = fixture(t);
+  assert.deepEqual(MODEL_POLICY[HELIUM], {
+    agent: 'antigravity',
+    model: 'gemini-helium',
+    pool: 'gemini',
+    efforts: ['low', 'medium', 'high'],
+    defaultEffort: 'high'
+  });
+  assert.deepEqual(MODEL_POLICY[CURSOR_HELIUM], {
+    agent: 'cursor',
+    model: 'gemini-helium',
+    pool: 'cursor',
+    efforts: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+    defaultEffort: 'high'
+  });
+
+  // Default overrides allow exact supported efforts and reject unsupported ones.
+  const defaults = defaultConfig();
+  assert.deepEqual(defaults.policy.allowlistedOverrides[HELIUM], ['low', 'medium', 'high']);
+  assert.deepEqual(defaults.policy.allowlistedOverrides[CURSOR_HELIUM], ['minimal', 'low', 'medium', 'high', 'xhigh']);
+  assert.equal(resolveOverride(HELIUM, defaults.policy.allowlistedOverrides).effort, 'high');
+  for (const effort of ['low', 'medium', 'high']) {
+    assert.equal(resolveOverride(`${HELIUM}:${effort}`, defaults.policy.allowlistedOverrides).effort, effort);
+  }
+  assert.equal(resolveOverride(`${HELIUM}:xhigh`, defaults.policy.allowlistedOverrides), null);
+  assert.equal(resolveOverride(CURSOR_HELIUM, defaults.policy.allowlistedOverrides).effort, 'high');
+  for (const effort of ['minimal', 'low', 'medium', 'high', 'xhigh']) {
+    assert.equal(resolveOverride(`${CURSOR_HELIUM}:${effort}`, defaults.policy.allowlistedOverrides).effort, effort);
+  }
+  assert.equal(resolveOverride(`${CURSOR_HELIUM}:max`, defaults.policy.allowlistedOverrides), null);
+
+  // Legacy saved config missing Helium entries automatically gains them on migration.
+  writeAtomicState(configFile, {
+    policy: {
+      allowlistedOverrides: { [OPUS]: ['medium', 'high'] }
+    }
+  });
+  const migrated = readConfig(env);
+  assert.deepEqual(migrated.policy.allowlistedOverrides[HELIUM], ['low', 'medium', 'high']);
+  assert.deepEqual(migrated.policy.allowlistedOverrides[CURSOR_HELIUM], ['minimal', 'low', 'medium', 'high', 'xhigh']);
+  assert.deepEqual(migrated.policy.allowlistedOverrides[OPUS], ['medium', 'high']);
+  assert.deepEqual(migrated.policy.modelConcurrencyCaps, { [FABLE]: 1, [ASTRA]: 1 });
+
+  // Explicit user override for Astra cap survives normalization.
+  const custom = normalizeConfig({ policy: { modelConcurrencyCaps: { [ASTRA]: 3 } } });
+  assert.deepEqual(custom.policy.modelConcurrencyCaps, { [FABLE]: 1, [ASTRA]: 3 });
+});
+
+test('Astra concurrency cap of 1 prevents parallel Astra launches and fails over to Fable', async (t) => {
+  const { deps } = fixture(t);
+  // Active Astra worker blocks a second Astra launch and fails over to Fable.
+  deps.readWorkers = () => [
+    { dispatchId: 'ctx_astra_live', taskId: 'task_astra', agent: 'codex', model: 'gpt-6.3-astra', state: 'running', workspace: '/other' }
+  ];
+  const fromWorker = (await governWorkers({ task: { needs3d: true } }, deps)).decision;
+  assert.equal(fromWorker.action, 'worker');
+  assert.equal(fromWorker.selected.id, FABLE);
+  assert.equal(fromWorker.selected.effort, 'max');
+  const astraCandidate = fromWorker.candidates.find((row) => row.id === ASTRA);
+  assert.equal(astraCandidate.eligible, false);
+  assert.equal(astraCandidate.reason, 'model_concurrency_cap');
+
+  // Active Astra lease also blocks a second Astra launch and fails over to Fable.
+  deps.readWorkers = () => [];
+  deps.leases = [{ id: 'lease_astra', dedupKey: 'other-job', modelId: ASTRA, host: 'local', expiresAt: deps.now() + 60_000 }];
+  const fromLease = (await governWorkers({ task: { needs3d: true } }, deps)).decision;
+  assert.equal(fromLease.action, 'worker');
+  assert.equal(fromLease.selected.id, FABLE);
+
+  // When both Fable and Astra are occupied, intensive 3D strictly defers.
+  deps.leases = [
+    { id: 'lease_astra', dedupKey: 'job-astra', modelId: ASTRA, host: 'local', expiresAt: deps.now() + 60_000 },
+    { id: 'lease_fable', dedupKey: 'job-fable', modelId: FABLE, host: 'local', expiresAt: deps.now() + 60_000 }
+  ];
+  const bothOccupied = (await governWorkers({ task: { needs3d: true } }, deps)).decision;
+  assert.equal(bothOccupied.action, 'deferred');
+  assert.equal(bothOccupied.selected, null);
+  assert.deepEqual(bothOccupied.deferral.requiredModels, [FABLE, ASTRA]);
+});
+
+test('QA origin and kind ignore --needs-3d escalation while non-QA needs3d still routes to fable_complex', async (t) => {
+  const { deps } = fixture(t);
+  // QA origin with needs3d=true does not escalate to fable_complex / Astra.
+  const qaOrigin = (
+    await governWorkers(
+      { origin: 'qa', task: { summary: 'Verify town lighting and screenshots', needs3d: true, fileCount: 5 } },
+      deps
+    )
+  ).decision;
+  assert.equal(qaOrigin.tier, 'gpt_routine');
+  assert.equal(qaOrigin.ignoredNeeds3dReason, 'qa_origin_ignored_needs_3d');
+  assert.notEqual(qaOrigin.selected.id, ASTRA);
+  assert.notEqual(qaOrigin.selected.id, FABLE);
+
+  // task.kind='qa' with needs3d=true also ignores needs3d escalation.
+  const qaKind = (
+    await governWorkers(
+      { origin: 'builder', task: { summary: 'Playtest build verification', kind: 'qa', needs3d: true, fileCount: 2 } },
+      deps
+    )
+  ).decision;
+  assert.equal(qaKind.tier, 'gpt_routine');
+  assert.equal(qaKind.ignoredNeeds3dReason, 'qa_origin_ignored_needs_3d');
+  assert.notEqual(qaKind.selected.id, ASTRA);
+  assert.notEqual(qaKind.selected.id, FABLE);
+
+  // Non-QA origin with needs3d=true continues to map to fable_complex.
+  const builder3d = (
+    await governWorkers(
+      { origin: 'builder', task: { summary: 'Sculpt custom hero viewmodel', needs3d: true } },
+      deps
+    )
+  ).decision;
+  assert.equal(builder3d.tier, 'fable_complex');
+  assert.equal(builder3d.ignoredNeeds3dReason, undefined);
+  assert.ok([FABLE, ASTRA].includes(builder3d.selected.id));
+});
+
+test('paidUsage weekly burn-pace damper demotes Codex behind flat-rate peers even with a 1.15x scorecard boost', async (t) => {
+  const { deps } = fixture(t);
+  const dayMs = 24 * 3_600_000;
+  const at = deps.now();
+  const makeBucket = (usedPercent, daysLeft) => ({ usedPercent, resetsAt: at + daysLeft * dayMs });
+
+  // Codex: 42% used, 6.5d left (~0.5d elapsed = 7.14% -> +34.86% ahead -> x0.419 damper)
+  const dampedRates = () => ({
+    codex: { extraUsage: { enabled: true }, session: makeBucket(10, 0.15), weekly: makeBucket(42, 6.5) },
+    claude: { session: makeBucket(15, 0.15), weekly: makeBucket(61, 3.3), fableWeekly: makeBucket(69, 3.3) },
+    antigravity: {
+      buckets: [
+        { id: 'gemini-5h', ...makeBucket(10, 0.15) },
+        { id: 'gemini-weekly', ...makeBucket(61, 2.1) }
+      ]
+    }
+  });
+
+  const evaluated = evaluateQuotas(dampedRates(), at);
+  assert.equal(evaluated.codex.eligible, true);
+  assert.equal(evaluated.codex.paceAheadPct, 34.86);
+  assert.equal(evaluated.codex.paceMultiplier, 0.419);
+  assert.match(evaluated.codex.reason, /burn-pace damper x0\.42/);
+  // Non-paidUsage pools keep neutral paceMultiplier=1.
+  assert.equal(evaluated.claude.paceMultiplier, 1);
+  assert.equal(evaluated.gemini.paceMultiplier, 1);
+
+  deps.readQuotas = dampedRates;
+  // Give Codex models the maximum 1.15x scorecard boost to verify damper outweighs it.
+  deps.scorecard = {
+    version: 1,
+    generatedAt: new Date(at).toISOString(),
+    minSamples: 5,
+    byTier: [],
+    byModel: [
+      { tier: 'code', modelId: SOL, effort: 'xhigh', commits: 15, qualityScore: 99, cleanFirstPassRatePct: 100, routingMultiplier: 1.15, routingSignal: 'boost' },
+      { tier: 'intensive_3d', modelId: ASTRA, effort: 'max', commits: 15, qualityScore: 99, cleanFirstPassRatePct: 100, routingMultiplier: 1.15, routingSignal: 'boost' }
+    ],
+    models: []
+  };
+
+  // Coding tier: Gemini (39% left / 2.1d) beats damped Codex -> selects Helium.
+  const codeWithGemini = (await governWorkers({ selectOnly: true, task: { summary: 'Implement parser', fileCount: 5 } }, deps)).decision;
+  assert.equal(codeWithGemini.selected.id, HELIUM);
+  assert.equal(codeWithGemini.selected.effort, 'high');
+
+  // Coding tier without Gemini: Claude (39% left / 3.3d) still beats damped + 1.15x boosted Codex -> selects Opus.
+  deps.readQuotas = () => {
+    const r = dampedRates();
+    delete r.antigravity;
+    return r;
+  };
+  const codeWithClaude = (await governWorkers({ selectOnly: true, task: { summary: 'Implement parser', fileCount: 5 } }, deps)).decision;
+  assert.equal(codeWithClaude.selected.id, OPUS);
+
+  // Intensive 3D tier: Fable (31% left / 3.3d) beats damped + 1.15x boosted Astra -> selects Fable.
+  deps.readQuotas = dampedRates;
+  const complex3d = (await governWorkers({ selectOnly: true, task: { summary: 'Sculpt hero model', needs3d: true } }, deps)).decision;
+  assert.equal(complex3d.selected.id, FABLE);
+  assert.equal(complex3d.selected.effort, 'max');
+
+  // Fallback: when all flat-rate peers are unavailable, damped Codex remains eligible!
+  deps.readQuotas = () => ({ codex: dampedRates().codex });
+  const fallback = (await governWorkers({ selectOnly: true, task: { summary: 'Implement parser', fileCount: 5 } }, deps)).decision;
+  assert.equal(fallback.action, 'worker');
+  assert.equal(fallback.selected.id, SOL);
 });

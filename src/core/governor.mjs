@@ -7,6 +7,8 @@ import { localCredentials, sanitizeTaskSummary, hasCredential } from './privacy.
 import {
   FABLE,
   ASTRA,
+  HELIUM,
+  CURSOR_HELIUM,
   NEON,
   HYDROGEN,
   SONNET,
@@ -65,14 +67,21 @@ const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
 const newTree = (request) => ['new-child', 'new-top-level'].includes(request.worktree);
 
 function preferences(tier, heavyCoding) {
-  const code = [tuple(OPUS, 'medium'), tuple(SOL, 'xhigh'), tuple(NEON, 'high')];
+  const code = [tuple(OPUS, 'medium'), tuple(SOL, 'xhigh'), tuple(HELIUM, 'high'), tuple(NEON, 'high')];
   const light = [tuple(SONNET, 'medium'), tuple(HYDROGEN, 'high')];
   const cursor = [tuple(CURSOR)];
   if (tier === 'fable_complex') return [[tuple(FABLE, 'max'), tuple(ASTRA, 'max')]];
-  if (tier === 'neon_coord') return [[tuple(NEON, 'high')], code.slice(0, 2), cursor];
+  if (tier === 'neon_coord') return [[tuple(NEON, 'high')], [tuple(HELIUM, 'high')], code.slice(0, 2), cursor];
   if (tier === 'fast_inference') return [[tuple(DEEPSEEK_FREE)], ...light.map((pick) => [pick]), [tuple(LUNA, 'medium')]];
   if (heavyCoding >= 0.6) {
-    return [code, [tuple(SONNET, 'high')], [tuple(HYDROGEN, 'high')], [tuple(LUNA, 'high')], cursor];
+    return [
+      code,
+      [tuple(SONNET, 'high')],
+      [tuple(HYDROGEN, 'high')],
+      [tuple(LUNA, 'high')],
+      [tuple(CURSOR_HELIUM, 'high')],
+      cursor
+    ];
   }
   return [light, code, [tuple(LUNA, 'medium')], cursor];
 }
@@ -120,7 +129,7 @@ function selectModels(
     allowScorecard && scorecard
       ? lookupScorecardMultiplier(scorecard, { tierGroup, modelId: row.id, effort: row.effort })
       : { multiplier: 1, row: null };
-  const runway = (row) => row.runwayPctPerDay / (1 + 0.1 * (used.get(row.pool) ?? 0));
+  const runway = (row) => (row.runwayPctPerDay * (row.paceMultiplier ?? 1)) / (1 + 0.1 * (used.get(row.pool) ?? 0));
   const poolRank = (row) => runway(row) * qualityFor(row).multiplier;
   for (let lane = 1; lane <= count; lane++) {
     const available = ordered.find((group) => group.some(canRun))?.filter(canRun);
@@ -212,7 +221,13 @@ export async function governWorkers(request = {}, dependencies = {}) {
   const credentials = localCredentials(env);
   const containsCredential = (value) => hasCredential(value, env);
   const { stateFile } = runtimePaths(request, env);
+  const isQaLaunch =
+    String(request.origin || '').trim().toLowerCase() === 'qa' ||
+    String(request.task?.kind || '').trim().toLowerCase() === 'qa';
+  const ignoredNeeds3d = isQaLaunch && request.task?.needs3d === true;
+  const effectiveNeeds3d = ignoredNeeds3d ? false : request.task?.needs3d === true;
   const cleared = { ...request.task };
+  if (ignoredNeeds3d) cleared.needs3d = false;
   if (Array.isArray(cleared.areas)) cleared.areas = cleared.areas.filter((value) => !containsCredential(value));
   for (const field of ['summary', 'title', 'kind']) {
     if (typeof cleared[field] === 'string') {
@@ -247,6 +262,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
       overrideReason: sanitizeOverrideReason(request.overrideReason, env)
     }),
     browser: request.task?.needsBrowser === true,
+    ...(ignoredNeeds3d ? { ignoredNeeds3dReason: 'qa_origin_ignored_needs_3d' } : {}),
     downgradeReason: null,
     selected: null,
     assignments: [],
@@ -455,7 +471,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
     : null;
   const jevQualityHint = buildJevQualityHint(scorecard, env);
   const explicitTier = request.task?.isScriptable === true ? 'script'
-    : request.task?.needs3d === true ? 'fable_complex'
+    : effectiveNeeds3d ? 'fable_complex'
       : request.tier === 'fast_inference' || request.fast === true ||
         request.task?.fast === true || request.task?.isFast === true ? 'fast_inference' : null;
   const jev = override || explicitTier === 'fast_inference'
@@ -636,7 +652,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
       decision: blocked(
         'quota_blocked',
         override
-          ? candidate.reason.startsWith('model_')
+          ? candidate.reason === 'cross_host_state_unavailable' || candidate.reason.startsWith('model_')
             ? candidate.reason
             : 'override_quota_ineligible'
           : 'no_eligible_quota',

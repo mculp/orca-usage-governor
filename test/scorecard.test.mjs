@@ -7,8 +7,10 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import {
   ASTRA,
+  CURSOR_HELIUM,
   DEEPSEEK_FREE,
   FABLE,
+  HELIUM,
   HYDROGEN,
   LUNA,
   NEON,
@@ -115,7 +117,13 @@ test('tier bucketing covers all five owner tiers and splits gpt_routine into cod
   assert.equal(classifyTierGroup('neon_coord', NEON), 'orchestrator');
   assert.equal(classifyTierGroup('gpt_routine', OPUS), 'code');
   assert.equal(classifyTierGroup('gpt_routine', SOL), 'code');
+  assert.equal(classifyTierGroup('gpt_routine', HELIUM), 'code');
+  assert.equal(classifyTierGroup('gpt_routine', CURSOR_HELIUM), 'code');
   assert.equal(classifyTierGroup('gpt_routine', NEON), 'code');
+  assert.equal(classifyTierGroup('antigravity/gemini-helium'), 'code');
+  assert.equal(classifyTierGroup('cursor/gemini-helium'), 'code');
+  assert.equal(classifyTierGroup(null, HELIUM), 'code');
+  assert.equal(classifyTierGroup(null, CURSOR_HELIUM), 'code');
   assert.equal(classifyTierGroup('gpt_routine', SONNET), 'light');
   assert.equal(classifyTierGroup('gpt_routine', HYDROGEN), 'light');
   assert.equal(classifyTierGroup('gpt_routine', LUNA), 'light');

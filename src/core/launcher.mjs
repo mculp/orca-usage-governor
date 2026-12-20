@@ -210,6 +210,7 @@ const telemetryFields = [
   'overrideRequested',
   'fallbackReason',
   'downgradeReason',
+  'ignoredNeeds3dReason',
   'reason',
   'orcaErrorCode',
   'tier',

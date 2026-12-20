@@ -62,7 +62,29 @@ function evaluatePool(
     reason = `missing ${requireWindow && windowLeft === null ? window : requireShort ? '5h' : 'live'} quota`;
   const eligible = reason === 'eligible';
   const capped = reason === capReason;
+  const rawDaysUntilReset =
+    window !== 'monthly' && Number.isFinite(windowBucket?.resetsAt) && windowBucket.resetsAt > now
+      ? (windowBucket.resetsAt - now) / 86_400_000
+      : null;
+  let paceAheadPct = null;
+  let paceMultiplier = 1;
+  if (
+    paidUsage &&
+    window !== 'monthly' &&
+    windowLeft !== null &&
+    rawDaysUntilReset !== null &&
+    rawDaysUntilReset > 0 &&
+    rawDaysUntilReset <= 7
+  ) {
+    const usedPct = 100 - windowLeft;
+    const elapsedPct = Math.max(0, Math.min(100, ((7 - rawDaysUntilReset) / 7) * 100));
+    paceAheadPct = Number((usedPct - elapsedPct).toFixed(2));
+    if (paceAheadPct >= 20) {
+      paceMultiplier = Math.max(0.25, Number((1 - paceAheadPct / 60).toFixed(4)));
+    }
+  }
   if (paidUsage) reason += `; paid overage enabled, weekly admission cap ${maxWindowUsed}%`;
+  if (eligible && paceMultiplier < 1) reason += `; burn-pace damper x${paceMultiplier.toFixed(2)}`;
 
   const shortHours = hoursUntil(shortBucket, now);
   let tier = 0;
@@ -74,6 +96,7 @@ function evaluatePool(
     tier = 1;
     score = windowLeft / 100 / Math.max(1, (hoursUntil(windowBucket, now) ?? 168) / 24);
   }
+  if (eligible && paceMultiplier < 1 && score > 0) score *= paceMultiplier;
   const shortCap = shortLeftPct === null ? Infinity : Math.floor((shortLeftPct - 10) / 15);
   const windowCap = windowLeft === null ? Infinity : Math.floor((windowLeft - (100 - maxWindowUsed)) / laneWindowCost);
   const effectiveLeftPct = Math.min(shortLeftPct ?? 100, windowLeft ?? 100);
@@ -89,6 +112,8 @@ function evaluatePool(
     monthlyLeftPct: window === 'monthly' ? windowLeft : null,
     effectiveLeftPct,
     runwayPctPerDay: eligible ? runway(effectiveLeftPct, windowBucket, window, now) : -1,
+    paceAheadPct,
+    paceMultiplier,
     shortReset: resetLabel(shortBucket, now),
     weeklyReset: resetLabel(window === 'monthly' ? null : windowBucket, now),
     monthlyReset: resetLabel(window === 'monthly' ? windowBucket : null, now),
@@ -156,6 +181,8 @@ export function evaluateQuotas(rateLimits = {}, now = Date.now(), { host = 'loca
       weeklyReset: 'n/a',
       monthlyReset: 'n/a',
       runwayPctPerDay: eligible ? runway(100, null, 'weekly', now) : -1,
+      paceAheadPct: null,
+      paceMultiplier: 1,
       safeParallelCapacity: eligible ? 4 : 0,
       reason: eligible ? 'eligible (free zero-retention pool)' : 'opencode unavailable on host'
     }

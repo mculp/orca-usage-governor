@@ -5,8 +5,10 @@ import { parseArgs, promisify } from 'node:util';
 import {
   ASTRA,
   CURSOR,
+  CURSOR_HELIUM,
   DEEPSEEK_FREE,
   FABLE,
+  HELIUM,
   HYDROGEN,
   LUNA,
   NEON,
@@ -103,6 +105,10 @@ export function normalizeModelId(row) {
 }
 
 export function classifyTierGroup(tier, modelId) {
+  if (modelId === undefined && typeof tier === 'string' && tier.includes('/')) {
+    modelId = tier;
+    tier = null;
+  }
   const normalizedTier = typeof tier === 'string' ? tier.trim().toLowerCase() : null;
   const normalizedModel = typeof modelId === 'string' ? canonicalModel(modelId) : '';
   if (normalizedTier === 'fable_complex' || normalizedTier === 'intensive_3d') return 'intensive_3d';
@@ -121,8 +127,8 @@ export function classifyTierGroup(tier, modelId) {
     return 'orchestrator';
   }
   if (
-    [OPUS, SOL, NEON].includes(normalizedModel) ||
-    /(?:^|[-/])(?:opus|sol|neon|carbon)(?:[-.]|$)/i.test(normalizedModel)
+    [OPUS, SOL, HELIUM, CURSOR_HELIUM, NEON].includes(normalizedModel) ||
+    /(?:^|[-/])(?:opus|sol|helium|neon|carbon)(?:[-.]|$)/i.test(normalizedModel)
   ) {
     return 'code';
   }

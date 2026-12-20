@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from '
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
-import { FABLE, MODEL_POLICY, routeModel, tuple } from './catalog.mjs';
+import { ASTRA, FABLE, MODEL_POLICY, routeModel, tuple } from './catalog.mjs';
 
 export const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const safeHost = (name) =>
@@ -65,7 +65,7 @@ export function defaultConfig() {
       pollIntervalSec: 30,
       modelRedirects: {},
       pausedModels: [],
-      modelConcurrencyCaps: { [FABLE]: 1 },
+      modelConcurrencyCaps: { [FABLE]: 1, [ASTRA]: 1 },
       localOffloadThreshold: 3,
       autoOffloadEnabled: false,
       defaultPairedHost: null,

@@ -5,6 +5,8 @@ export const OPUS = 'claude/claude-opus-5-5';
 export const SONNET = 'claude/claude-sonnet-5-5';
 export const LUNA = 'codex/gpt-6-luna';
 export const SOL = 'codex/gpt-6.2-sol';
+export const HELIUM = 'antigravity/gemini-helium';
+export const CURSOR_HELIUM = 'cursor/gemini-helium';
 export const NEON = 'antigravity/gemini-4-neon';
 export const HYDROGEN = 'antigravity/gemini-4-hydrogen';
 export const CURSOR = 'cursor/default';
@@ -40,7 +42,7 @@ add('codex', 'codex', 'low medium high xhigh max ultra', 'low', 'gpt-6.2-astra g
 add('codex', 'codex', 'low medium high xhigh max ultra', 'medium', 'gpt-6-astra gpt-6-sol');
 add('codex', 'codex', 'low medium high xhigh max', 'medium', 'gpt-6-luna gpt-5.6-luna');
 // Orca 1.4.312 worker-start rejects xhigh on Antigravity even though agent models lists it.
-add('antigravity', 'gemini', 'low medium high', 'high', 'gemini-4-neon gemini-4-hydrogen');
+add('antigravity', 'gemini', 'low medium high', 'high', 'gemini-helium gemini-4-neon gemini-4-hydrogen');
 add('antigravity', 'gemini', 'low medium high', 'high', 'gemini-4-carbon');
 add(
   'antigravity',
@@ -57,6 +59,7 @@ add(
   null,
   'default composer-2.5 claude-opus-4-5 gemini-3.1-pro claude-haiku-4-5 gemini-3-flash gemini-3.5-flash claude-sonnet-4 gemini-2.5-flash kimi-k2.7-code'
 );
+add('cursor', 'cursor', 'minimal low medium high xhigh', 'high', 'gemini-helium');
 add('cursor', 'cursor', 'low medium high xhigh', 'high', 'grok-4.7 grok-4.6 gemini-4-neon gemini-4-hydrogen');
 add('cursor', 'cursor', 'low medium high xhigh max', 'medium', 'claude-opus-5-5 gpt-6.1-sol gpt-6-astra');
 add(

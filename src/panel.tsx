@@ -45,6 +45,7 @@ const healthFields = [
 ] as const;
 const healthDraft = atom<Partial<Record<(typeof healthFields)[number][0], string>>>({});
 const fable = 'claude/claude-fable-5-2';
+const astra = 'codex/gpt-6.3-astra';
 const opus = 'claude/claude-opus-5-5';
 
 async function perform(operation: () => Promise<PanelState>) {
@@ -90,7 +91,7 @@ function quotaRow(name: string, quota: Quota | undefined) {
           {values.join(' · ') || 'Unavailable'}
         </Text>
       </Row>
-      {values.length > 0 && !quota?.eligible && (
+      {values.length > 0 && (!quota?.eligible || (quota?.paceMultiplier != null && quota.paceMultiplier < 1)) && (
         <Text size="xs" muted>
           {quota?.reason}
         </Text>
@@ -342,7 +343,7 @@ function modelRules(policy: Policy) {
               </Button>
               <Button
                 variant="outline"
-                disabled={from === fable || modelConcurrencyCaps[from] == null}
+                disabled={from === fable || from === astra || modelConcurrencyCaps[from] == null}
                 onPress={() => saveCap(true)}
               >
                 Clear limit

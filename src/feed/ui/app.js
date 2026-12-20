@@ -256,6 +256,7 @@
     if (STATUSES.includes(k) || k in HARNESS) return k;
     if (k.includes('codex') || k.includes('gpt') || k.includes('openai')) return 'codex';
     if (k.includes('claude') || k.includes('anthropic') || k.includes('opus') || k.includes('sonnet') || k.includes('haiku')) return 'claude';
+    if (k.startsWith('cursor')) return 'cursor';
     if (k.includes('antigravity') || k.includes('gemini')) return 'antigravity';
     if (k.includes('cursor')) return 'cursor';
     return 'other';

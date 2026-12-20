@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { ASTRA, DEEPSEEK_FREE, FABLE, HYDROGEN, NEON, OPUS, SOL, SONNET } from '../src/core/catalog.mjs';
+import { ASTRA, CURSOR_HELIUM, DEEPSEEK_FREE, FABLE, HELIUM, HYDROGEN, NEON, OPUS, SOL, SONNET } from '../src/core/catalog.mjs';
 import {
   createOrcaReaders,
   evaluateQuotas,
@@ -391,7 +391,7 @@ test('routing covers all tiers, heavy threshold and the legacy xhigh flag', asyn
 });
 
 test('Antigravity Gemini overrides cap effort at high and reject xhigh', () => {
-  for (const model of ['gemini-4-neon', 'gemini-4-hydrogen']) {
+  for (const model of ['gemini-helium', 'gemini-4-neon', 'gemini-4-hydrogen']) {
     const id = `antigravity/${model}`;
     assert.equal(resolveOverride(id).effort, 'high');
     for (const effort of ['low', 'medium', 'high']) assert.equal(resolveOverride(`${id}:${effort}`).effort, effort);
@@ -400,12 +400,55 @@ test('Antigravity Gemini overrides cap effort at high and reject xhigh', () => {
   }
 });
 
+test('Google Helium wins Gemini coding slots ahead of Neon, keeps Neon primary for neon_coord, and falls back to Cursor Helium', async () => {
+  const snapshot = quotas();
+  snapshot.antigravity.buckets.find(({ id }) => id === 'gemini-weekly').resetsAt = bucket(10, 12).resetsAt;
+  const coding = await select(undefined, { readQuotas: () => snapshot, fetch: respond('gpt_routine', 1, 0.6) });
+  assert.deepEqual(coding.selected, resolveOverride(HELIUM + ':high'));
+
+  // neon_coord keeps Neon primary, and falls back to Helium when Neon is paused.
+  const coord = await select(undefined, { readQuotas: () => snapshot, fetch: respond('neon_coord', 1, 0) });
+  assert.deepEqual(coord.selected, resolveOverride(NEON + ':high'));
+  const coordFallback = await select(undefined, {
+    config: { policy: { pausedModels: [NEON] } },
+    readQuotas: () => snapshot,
+    fetch: respond('neon_coord', 1, 0)
+  });
+  assert.deepEqual(coordFallback.selected, resolveOverride(HELIUM + ':high'));
+
+  // Heavy coding falls back to cursor/gemini-helium:high when flat-rate subscription pools are exhausted.
+  const cursorOnly = { cursor: snapshot.cursor };
+  const cursorCoding = await select(undefined, { readQuotas: () => cursorOnly, fetch: respond('gpt_routine', 1, 0.6) });
+  assert.deepEqual(cursorCoding.selected, resolveOverride(CURSOR_HELIUM + ':high'));
+});
+
+test('QA launches strip needs3d before Jev classification and record ignoredNeeds3dReason in telemetry', async (t) => {
+  const files = paths(t);
+  let seenState = '';
+  const { result } = await runLauncher(
+    launcherArgs(files, '--dry-run', '--origin', 'qa', '--needs-3d', '--summary', 'Run QA pass on shaders'),
+    launcherDeps({
+      fetch: async (_, options) => {
+        seenState = JSON.parse(options.body).state;
+        return { ok: true, json: async () => jev('gpt_routine', 0.9, 0.7) };
+      }
+    })
+  );
+  assert.match(seenState, /needs3d=false/);
+  assert.doesNotMatch(seenState, /needs3d=true/);
+  assert.equal(result.tier, 'gpt_routine');
+  assert.equal(result.ignoredNeeds3dReason, 'qa_origin_ignored_needs_3d');
+  assert.notEqual(result.selected.id, ASTRA);
+  assert.notEqual(result.selected.id, FABLE);
+  assert.equal(entries(files.log).at(-1).ignoredNeeds3dReason, 'qa_origin_ignored_needs_3d');
+});
+
 test('runway follows reset timing and spreads a multi-lane batch across comparable pools', async () => {
   const snapshot = quotas();
   const readQuotas = () => snapshot;
   const decide = (heavy, count = 1) => select(undefined, { readQuotas, fetch: respond('gpt_routine', 1, heavy) }, { count });
   assert.deepEqual((await decide(0.6, 3)).assignments.map(({ id, effort }) => [id, effort]),
-    [[OPUS, 'medium'], [SOL, 'xhigh'], [NEON, 'high']]);
+    [[OPUS, 'medium'], [SOL, 'xhigh'], [HELIUM, 'high']]);
   snapshot.antigravity.buckets.find(({ id }) => id === 'gemini-weekly').resetsAt = bucket(10, 12).resetsAt;
   assert.equal(evaluateQuotas(snapshot, now()).gemini.runwayPctPerDay, 180);
   assert.equal((await decide(0.59)).selected.id, HYDROGEN);
@@ -422,7 +465,7 @@ test('paid Codex with tight weekly quota yields to peers with at least 30% remai
   snapshot.antigravity.buckets.find(({ id }) => id === 'gemini-weekly').usedPercent = 71;
   const decide = () => select(undefined, { readQuotas: () => snapshot, fetch: respond('gpt_routine', 1, 0.6) });
   assert.equal(evaluateQuotas(snapshot, now()).codex.runwayPctPerDay, 76);
-  assert.equal((await decide()).selected.id, NEON);
+  assert.equal((await decide()).selected.id, HELIUM);
   snapshot.antigravity.buckets.find(({ id }) => id === 'gemini-weekly').resetsAt = bucket(71, 168).resetsAt;
   assert.equal((await decide()).selected.id, OPUS);
   snapshot.claude.weekly.usedPercent = 71;
@@ -497,7 +540,7 @@ test('paid Codex uses a 90% weekly cap and fails closed if weekly quota is missi
   assert.match(evaluateQuotas(snapshot, now()).codex.reason, /missing weekly quota/);
 });
 
-test('complex waves use Astra when an administrator redirects Fable outside the tier', async () => {
+test('complex waves use Astra up to its cap when an administrator redirects Fable outside the tier', async () => {
   const complex = await select(undefined, { fetch: respond('fable_complex') }, { count: 3 });
   assert.equal(complex.action, 'worker');
   assert.equal(complex.launchAllowed, true);
@@ -506,14 +549,31 @@ test('complex waves use Astra when an administrator redirects Fable outside the 
   assert.deepEqual(complex.selected, resolveOverride(ASTRA + ':max'));
   assert.deepEqual(
     complex.assignments.map(({ id, effort }) => [id, effort]),
-    Array(3).fill([ASTRA, 'max'])
+    [[ASTRA, 'max']]
   );
+  assert.equal(complex.deferredCount, 2);
+  assert.deepEqual(complex.deferral.requiredModels, [FABLE, ASTRA]);
   const fableCandidate = complex.candidates.find(({ id }) => id === 'claude/claude-fable-5-2');
   assert.deepEqual(
     [fableCandidate.eligible, fableCandidate.safeParallelCapacity, fableCandidate.reason],
     [false, 0, 'model_redirected']
   );
-  assert.equal(complex.deferral, undefined);
+  const uncapped = await select(
+    undefined,
+    {
+      config: {
+        ...config,
+        policy: { ...config.policy, modelConcurrencyCaps: { [ASTRA]: 3 } }
+      },
+      fetch: respond('fable_complex')
+    },
+    { count: 3 }
+  );
+  assert.deepEqual(
+    uncapped.assignments.map(({ id, effort }) => [id, effort]),
+    Array(3).fill([ASTRA, 'max'])
+  );
+  assert.equal(uncapped.deferral, undefined);
 });
 
 test('complex waves respect Fable capacity and defer when both intensive models are exhausted', async () => {

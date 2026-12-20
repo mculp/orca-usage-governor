@@ -33,6 +33,8 @@ export type Quota = {
   weeklyLeftPct: number | null;
   monthlyLeftPct: number | null;
   runwayPctPerDay: number;
+  paceAheadPct?: number | null;
+  paceMultiplier?: number;
   eligible: boolean;
   reason: string;
 };
