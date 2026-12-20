@@ -577,3 +577,157 @@ test('paidUsage weekly burn-pace damper demotes Codex behind flat-rate peers eve
   assert.equal(fallback.action, 'worker');
   assert.equal(fallback.selected.id, SOL);
 });
+
+test('Helium-first policy defaults, migration and validation work cleanly', (t) => {
+  const { configFile, env } = fixture(t);
+  const defaults = defaultConfig();
+  assert.equal(defaults.policy.preferHeliumWorkers, true);
+  assert.equal(defaults.policy.heliumMinLeftPct, 15);
+  assert.equal(defaults.policy.localOffloadThreshold, 3);
+
+  // Legacy saved config without Helium-first policy fields inherits defaults cleanly.
+  writeAtomicState(configFile, { policy: { hookMode: 'shadow' } });
+  const migrated = readConfig(env);
+  assert.equal(migrated.policy.preferHeliumWorkers, true);
+  assert.equal(migrated.policy.heliumMinLeftPct, 15);
+
+  // Boundary values 0 and 100 are valid; invalid values throw.
+  assert.equal(normalizeConfig({ policy: { preferHeliumWorkers: false, heliumMinLeftPct: 0 } }).policy.heliumMinLeftPct, 0);
+  assert.equal(normalizeConfig({ policy: { heliumMinLeftPct: 100 } }).policy.heliumMinLeftPct, 100);
+  for (const invalid of [
+    { preferHeliumWorkers: 'yes' },
+    { heliumMinLeftPct: -1 },
+    { heliumMinLeftPct: 101 },
+    { heliumMinLeftPct: NaN }
+  ]) {
+    assert.throws(() => normalizeConfig({ policy: invalid }));
+  }
+});
+
+test('Helium-first precedence beats Neon scorecard boost and higher peer runway across code, light and neon_coord while preserving strict failover and intensive 3D', async (t) => {
+  const { deps } = fixture(t);
+  const dayMs = 24 * 3_600_000;
+  const at = deps.now();
+  const makeBucket = (usedPercent, daysLeft) => ({ usedPercent, resetsAt: at + daysLeft * dayMs });
+
+  const healthyAll = (geminiUsed = 50, geminiDays = 7) => ({
+    codex: { session: makeBucket(5, 0.2), weekly: makeBucket(5, 1) },
+    claude: { session: makeBucket(5, 0.2), weekly: makeBucket(5, 1), fableWeekly: makeBucket(5, 1) },
+    antigravity: {
+      buckets: [
+        { id: 'gemini-5h', ...makeBucket(10, 0.2) },
+        { id: 'gemini-weekly', ...makeBucket(geminiUsed, geminiDays) }
+      ]
+    },
+    cursor: { status: 'ok', monthly: makeBucket(5, 30), buckets: [{ name: 'Cursor Models', ...makeBucket(5, 30) }] }
+  });
+  deps.readQuotas = () => healthyAll();
+  deps.scorecard = {
+    version: 1,
+    generatedAt: new Date(at).toISOString(),
+    minSamples: 5,
+    byTier: [],
+    byModel: [
+      { tier: 'code', modelId: NEON, effort: 'high', commits: 20, qualityScore: 99, cleanFirstPassRatePct: 100, routingMultiplier: 1.15, routingSignal: 'boost' },
+      { tier: 'code', modelId: OPUS, effort: 'medium', commits: 20, qualityScore: 99, cleanFirstPassRatePct: 100, routingMultiplier: 1.15, routingSignal: 'boost' },
+      { tier: 'orchestrator', modelId: NEON, effort: 'high', commits: 20, qualityScore: 99, cleanFirstPassRatePct: 100, routingMultiplier: 1.15, routingSignal: 'boost' }
+    ],
+    models: []
+  };
+
+  // 1. Heavy coding picks Helium high even with 1.15x Neon boost and much higher Claude/Codex runway.
+  const code = (await governWorkers({ selectOnly: true, task: { summary: 'Implement multi-file backend refactor', fileCount: 6 } }, deps)).decision;
+  assert.equal(code.reason, 'tier_and_quota');
+  assert.equal(code.selected.id, HELIUM);
+  assert.equal(code.selected.effort, 'high');
+  assert.equal(code.heliumPreferred, true);
+
+  // 2. Light coding / bugfix / QA picks Helium high ahead of Sonnet and Hydrogen.
+  const light = (await governWorkers({ selectOnly: true, task: { summary: 'Fix typo in docs', fileCount: 1 } }, deps)).decision;
+  assert.equal(light.reason, 'tier_and_quota');
+  assert.equal(light.selected.id, HELIUM);
+  assert.equal(light.selected.effort, 'high');
+  assert.equal(light.heliumPreferred, true);
+
+  // 3. Worker coordination / research / planning (neon_coord) picks Helium high ahead of Neon.
+  const coord = (await governWorkers({ selectOnly: true, task: { summary: 'Review multi-system architecture', isCoordination: true } }, deps)).decision;
+  assert.equal(coord.tier, 'neon_coord');
+  assert.equal(coord.reason, 'tier_and_quota');
+  assert.equal(coord.selected.id, HELIUM);
+  assert.equal(coord.selected.effort, 'high');
+  assert.equal(coord.heliumPreferred, true);
+
+  // 4. QA with --needs-3d ignores --needs-3d and routes to Helium high.
+  const qa3d = (await governWorkers({ selectOnly: true, origin: 'qa', task: { summary: 'Verify shader lighting', needs3d: true } }, deps)).decision;
+  assert.equal(qa3d.ignoredNeeds3dReason, 'qa_origin_ignored_needs_3d');
+  assert.equal(qa3d.selected.id, HELIUM);
+  assert.equal(qa3d.selected.effort, 'high');
+  assert.equal(qa3d.heliumPreferred, true);
+
+  // 5. Intensive 3D stays strictly on Fable / Astra (never Helium).
+  const complex3d = (await governWorkers({ selectOnly: true, origin: 'builder', task: { summary: 'Sculpt hero viewmodel', needs3d: true } }, deps)).decision;
+  assert.equal(complex3d.tier, 'fable_complex');
+  assert.ok([FABLE, ASTRA].includes(complex3d.selected.id));
+  assert.notEqual(complex3d.selected.id, HELIUM);
+  assert.equal(complex3d.heliumPreferred, false);
+
+  // 6. Fast inference stays on DeepSeek Free when OpenCode is eligible, falling back to Helium high when unavailable.
+  const fastFree = (await governWorkers({ selectOnly: true, task: { isFast: true } }, { ...deps, opencodeAvailable: true })).decision;
+  assert.equal(fastFree.selected.id, DEEPSEEK_FREE);
+  assert.equal(fastFree.heliumPreferred, false);
+  const fastFallback = (await governWorkers({ selectOnly: true, task: { isFast: true } }, { ...deps, opencodeAvailable: false })).decision;
+  assert.equal(fastFallback.selected.id, HELIUM);
+  assert.equal(fastFallback.selected.effort, 'high');
+  assert.equal(fastFallback.heliumPreferred, false);
+
+  // Exact boundary: 15% Gemini effectiveLeftPct still triggers Helium-first.
+  deps.readQuotas = () => healthyAll(85, 7);
+  const atBoundary = (await governWorkers({ selectOnly: true, task: { summary: 'Implement module', fileCount: 5 } }, deps)).decision;
+  assert.equal(atBoundary.selected.id, HELIUM);
+  assert.equal(atBoundary.heliumPreferred, true);
+
+  // 7a. Graceful failover below heliumMinLeftPct (14% left): Helium-first does not trigger.
+  deps.readQuotas = () => healthyAll(86, 7);
+  const lowGeminiCode = (await governWorkers({ selectOnly: true, task: { summary: 'Implement module', fileCount: 5 } }, deps)).decision;
+  assert.equal(lowGeminiCode.heliumPreferred, false);
+  assert.notEqual(lowGeminiCode.selected.id, HELIUM);
+  assert.equal(lowGeminiCode.selected.id, OPUS);
+
+  const lowGeminiLight = (await governWorkers({ selectOnly: true, task: { summary: 'Update docs', fileCount: 1 } }, deps)).decision;
+  assert.equal(lowGeminiLight.heliumPreferred, false);
+  assert.equal(lowGeminiLight.selected.id, SONNET);
+
+  const lowGeminiCoord = (await governWorkers({ selectOnly: true, task: { summary: 'Plan rollout', isCoordination: true } }, deps)).decision;
+  assert.equal(lowGeminiCoord.heliumPreferred, false);
+  assert.equal(lowGeminiCoord.selected.id, OPUS);
+
+  // 7b. Graceful failover when Gemini is unavailable (e.g. remote mini without Antigravity).
+  deps.readQuotas = () => {
+    const r = healthyAll();
+    delete r.antigravity;
+    return r;
+  };
+  const noGeminiCode = (await governWorkers({ selectOnly: true, task: { summary: 'Implement module', fileCount: 5 } }, deps)).decision;
+  assert.equal(noGeminiCode.heliumPreferred, false);
+  assert.equal(noGeminiCode.selected.id, OPUS);
+
+  // 7c. Graceful failover to Cursor Helium when only Cursor is available.
+  deps.readQuotas = () => ({ cursor: healthyAll().cursor });
+  const cursorOnly = (await governWorkers({ selectOnly: true, task: { summary: 'Implement module', fileCount: 5 } }, deps)).decision;
+  assert.equal(cursorOnly.heliumPreferred, false);
+  assert.equal(cursorOnly.selected.id, CURSOR_HELIUM);
+
+  // 8. preferHeliumWorkers: false restores pure runway + scorecard competition.
+  deps.readQuotas = () => healthyAll();
+  deps.config = { policy: { preferHeliumWorkers: false } };
+  const pureCompetition = (await governWorkers({ selectOnly: true, task: { summary: 'Implement module', fileCount: 5 } }, deps)).decision;
+  assert.equal(pureCompetition.heliumPreferred, false);
+  assert.equal(pureCompetition.selected.id, OPUS);
+
+  // Explicit --override still works and never sets heliumPreferred.
+  deps.config = { policy: { preferHeliumWorkers: true } };
+  const overridden = (await governWorkers({ selectOnly: true, override: NEON + ':high', overrideReason: 'Need Neon for test' }, deps)).decision;
+  assert.equal(overridden.reason, 'explicit_override');
+  assert.equal(overridden.selected.id, NEON);
+  assert.equal(overridden.heliumPreferred, false);
+});

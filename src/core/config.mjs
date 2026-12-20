@@ -62,6 +62,8 @@ export function defaultConfig() {
     policy: {
       hookMode: 'shadow',
       jevEnabled: true,
+      preferHeliumWorkers: true,
+      heliumMinLeftPct: 15,
       pollIntervalSec: 30,
       modelRedirects: {},
       pausedModels: [],
@@ -288,6 +290,7 @@ export function normalizeConfig(config = {}, { migrate = false } = {}) {
   for (const [key, valid] of Object.entries(HEALTH_LIMITS)) check(valid(policy[key]));
   check(['shadow', 'enforce', 'off'].includes(policy.hookMode));
   check(typeof policy.jevEnabled === 'boolean' && typeof policy.autoOffloadEnabled === 'boolean');
+  check(typeof policy.preferHeliumWorkers === 'boolean' && pct(policy.heliumMinLeftPct));
   check(integer(policy.localOffloadThreshold, 1, 20) && integer(policy.pollIntervalSec, 10, 300));
   check(
     policy.defaultPairedHost === null || (safeHost(policy.defaultPairedHost) && policy.defaultPairedHost !== 'local')

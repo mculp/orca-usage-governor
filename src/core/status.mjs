@@ -160,6 +160,8 @@ export async function status(dependencies = {}) {
     autoOffloadEnabled,
     defaultPairedHost,
     jevEnabled,
+    preferHeliumWorkers,
+    heliumMinLeftPct,
     localOffloadThreshold
   } = config.policy;
   return {
@@ -171,6 +173,8 @@ export async function status(dependencies = {}) {
     policy: {
       hookMode,
       jevEnabled,
+      preferHeliumWorkers,
+      heliumMinLeftPct,
       pausedModels,
       modelConcurrencyCaps,
       autoOffloadEnabled,

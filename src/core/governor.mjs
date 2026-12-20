@@ -67,29 +67,52 @@ const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
 const newTree = (request) => ['new-child', 'new-top-level'].includes(request.worktree);
 
 function preferences(tier, heavyCoding) {
-  const code = [tuple(OPUS, 'medium'), tuple(SOL, 'xhigh'), tuple(HELIUM, 'high'), tuple(NEON, 'high')];
-  const light = [tuple(SONNET, 'medium'), tuple(HYDROGEN, 'high')];
+  const code = [
+    tuple(HELIUM, 'high'),
+    tuple(OPUS, 'medium'),
+    tuple(SOL, 'xhigh'),
+    tuple(NEON, 'high'),
+    tuple(CURSOR_HELIUM, 'high')
+  ];
+  const light = [
+    tuple(HELIUM, 'high'),
+    tuple(SONNET, 'medium'),
+    tuple(HYDROGEN, 'high'),
+    tuple(CURSOR_HELIUM, 'high')
+  ];
   const cursor = [tuple(CURSOR)];
   if (tier === 'fable_complex') return [[tuple(FABLE, 'max'), tuple(ASTRA, 'max')]];
-  if (tier === 'neon_coord') return [[tuple(NEON, 'high')], [tuple(HELIUM, 'high')], code.slice(0, 2), cursor];
-  if (tier === 'fast_inference') return [[tuple(DEEPSEEK_FREE)], ...light.map((pick) => [pick]), [tuple(LUNA, 'medium')]];
+  if (tier === 'neon_coord') {
+    return [
+      [tuple(HELIUM, 'high'), tuple(NEON, 'high'), tuple(OPUS, 'medium'), tuple(SOL, 'xhigh'), tuple(CURSOR_HELIUM, 'high')],
+      cursor
+    ];
+  }
+  if (tier === 'fast_inference') {
+    return [
+      [tuple(DEEPSEEK_FREE)],
+      [tuple(HELIUM, 'high')],
+      [tuple(SONNET, 'medium')],
+      [tuple(HYDROGEN, 'high')],
+      [tuple(LUNA, 'medium')]
+    ];
+  }
   if (heavyCoding >= 0.6) {
     return [
       code,
       [tuple(SONNET, 'high')],
       [tuple(HYDROGEN, 'high')],
       [tuple(LUNA, 'high')],
-      [tuple(CURSOR_HELIUM, 'high')],
       cursor
     ];
   }
-  return [light, code, [tuple(LUNA, 'medium')], cursor];
+  return [light, code.slice(1), [tuple(LUNA, 'medium')], cursor];
 }
 
 function selectModels(
   quotas,
   groups,
-  { policy, counts, count, unavailable, scorecard = null, tierGroup = null, allowScorecard = true }
+  { policy, counts, count, unavailable, scorecard = null, tierGroup = null, allowScorecard = true, allowHeliumFirst = true }
 ) {
   const choices = groups.flat();
   const candidates = Object.entries(MODEL_POLICY)
@@ -129,6 +152,18 @@ function selectModels(
     allowScorecard && scorecard
       ? lookupScorecardMultiplier(scorecard, { tierGroup, modelId: row.id, effort: row.effort })
       : { multiplier: 1, row: null };
+  const preferHelium =
+    allowHeliumFirst &&
+    policy.preferHeliumWorkers !== false &&
+    ['code', 'light', 'orchestrator'].includes(tierGroup);
+  const heliumMinLeftPct = Number.isFinite(policy.heliumMinLeftPct) ? policy.heliumMinLeftPct : 15;
+  const isHeliumPreferred = (row) =>
+    preferHelium &&
+    row.id === HELIUM &&
+    row.effort === 'high' &&
+    row.eligible &&
+    Number.isFinite(row.effectiveLeftPct) &&
+    row.effectiveLeftPct >= heliumMinLeftPct;
   const runway = (row) => (row.runwayPctPerDay * (row.paceMultiplier ?? 1)) / (1 + 0.1 * (used.get(row.pool) ?? 0));
   const poolRank = (row) => runway(row) * qualityFor(row).multiplier;
   for (let lane = 1; lane <= count; lane++) {
@@ -137,10 +172,16 @@ function selectModels(
     const protectPaid = (row) =>
       row.paidUsage && row.weeklyLeftPct !== null && row.weeklyLeftPct < 20 &&
       available.some((peer) => peer.pool !== row.pool && peer.effectiveLeftPct >= 30);
-    const [pick] = available.sort((a, b) => Number(protectPaid(a)) - Number(protectPaid(b)) || poolRank(b) - poolRank(a));
+    const [pick] = available.sort(
+      (a, b) =>
+        Number(isHeliumPreferred(b)) - Number(isHeliumPreferred(a)) ||
+        Number(protectPaid(a)) - Number(protectPaid(b)) ||
+        poolRank(b) - poolRank(a)
+    );
     if (!pick) break;
     const { id, agent, model, effort, pool } = pick;
     const quality = qualityFor(pick);
+    const heliumPreferred = isHeliumPreferred(pick);
     used.set(pool, (used.get(pool) ?? 0) + 1);
     byModel.set(canonicalModel(id), (byModel.get(canonicalModel(id)) ?? 0) + 1);
     assignments.push({
@@ -149,6 +190,7 @@ function selectModels(
       agent,
       model,
       effort,
+      heliumPreferred,
       flags: '--agent ' + agent + ' --model ' + model + (effort ? ' --effort ' + effort : ''),
       ...(quality.multiplier !== 1 && quality.row
         ? {
@@ -264,6 +306,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
     browser: request.task?.needsBrowser === true,
     ...(ignoredNeeds3d ? { ignoredNeeds3dReason: 'qa_origin_ignored_needs_3d' } : {}),
     downgradeReason: null,
+    heliumPreferred: false,
     selected: null,
     assignments: [],
     candidates: [],
@@ -541,7 +584,8 @@ export async function governWorkers(request = {}, dependencies = {}) {
       unavailable: unavailableHosts,
       scorecard,
       tierGroup: targetTierGroup,
-      allowScorecard: !override
+      allowScorecard: !override,
+      allowHeliumFirst: !override
     });
     if (strict && fields.assignments.length < count) {
       const candidate = fields.candidates.find((row) => row.id === primary.id);
@@ -557,7 +601,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
     return fields;
   };
   const allowed = (target, targetRepo, fields) => {
-    const { id, agent, model, effort, scorecardAdjustment } = fields.assignments[0];
+    const { id, agent, model, effort, heliumPreferred, scorecardAdjustment } = fields.assignments[0];
     const picked = preferred.flat().find((choice) => {
       const routed = choiceFor(choice);
       return routed.id === id && routed.effort === effort;
@@ -580,6 +624,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
         host: target,
         action: 'worker',
         reason: override ? 'explicit_override' : 'tier_and_quota',
+        heliumPreferred: Boolean(heliumPreferred),
         selected: { id, agent, model, effort },
         launchAllowed: true
       }

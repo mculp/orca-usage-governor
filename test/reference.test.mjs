@@ -283,7 +283,8 @@ test('missing key, router model, completion URL, credential URL, and redirect ta
     });
     assert.equal(decision.jevCalled, false);
     assert.equal(decision.fallbackReason, fallbackReason);
-    assert.equal(decision.selected.id, SONNET);
+    assert.equal(decision.selected.id, HELIUM);
+    assert.equal(decision.heliumPreferred, true);
   }
   assert.equal(calls, 0);
 });
@@ -346,23 +347,27 @@ test('HTTP, network, malformed responses and low confidence fall back with safe 
     if (['jev_non_decision_response', 'jev_upstream_completion_cost'].includes(fallbackReason)) {
       assert.equal(decision.action, 'jev_rejected');
       assert.equal(decision.launchAllowed, false);
-    } else assert.equal(decision.selected.id, 'antigravity/gemini-4-neon');
+    } else {
+      assert.equal(decision.selected.id, HELIUM);
+      assert.equal(decision.heliumPreferred, true);
+    }
     assert.doesNotMatch(JSON.stringify(decision), /private|first_token/);
   }
 });
 
 test('routing covers all tiers, heavy threshold and the legacy xhigh flag', async () => {
-  for (const [tier, heavy, chosen, effort] of [
-    ['script', 0, null, null],
-    ['fast_inference', 0, DEEPSEEK_FREE, null],
-    ['gpt_routine', 0.59, SONNET, 'medium'],
-    ['gpt_routine', 0.6, OPUS, 'medium'],
-    ['neon_coord', 0, NEON, 'high'],
-    ['fable_complex', 0, ASTRA, 'max']
+  for (const [tier, heavy, chosen, effort, heliumPreferred] of [
+    ['script', 0, null, null, false],
+    ['fast_inference', 0, DEEPSEEK_FREE, null, false],
+    ['gpt_routine', 0.59, HELIUM, 'high', true],
+    ['gpt_routine', 0.6, HELIUM, 'high', true],
+    ['neon_coord', 0, HELIUM, 'high', true],
+    ['fable_complex', 0, ASTRA, 'max', false]
   ]) {
     const decision = await select(undefined, { fetch: respond(tier, 1, heavy) });
     assert.equal(decision.selected?.id ?? null, chosen);
     assert.equal(decision.selected?.effort ?? null, effort);
+    assert.equal(decision.heliumPreferred, heliumPreferred);
     if (!chosen)
       assert.deepEqual([decision.action, decision.reason, decision.launchAllowed], ['script', 'prefer_script', false]);
   }
@@ -385,9 +390,16 @@ test('routing covers all tiers, heavy threshold and the legacy xhigh flag', asyn
   assert.equal(legacy.values.xhigh, true);
   for (const inputs of [{}, legacy.request]) {
     const { selected } = await select(undefined, { readQuotas: () => snapshot }, inputs);
-    assert.equal(selected.id, SONNET);
-    assert.equal(selected.effort, 'medium');
+    assert.equal(selected.id, HELIUM);
+    assert.equal(selected.effort, 'high');
   }
+  const withoutHeliumFirst = await select(
+    undefined,
+    { config: { ...config, policy: { ...config.policy, preferHeliumWorkers: false } }, readQuotas: () => snapshot },
+    legacy.request
+  );
+  assert.equal(withoutHeliumFirst.selected.id, HELIUM);
+  assert.equal(withoutHeliumFirst.heliumPreferred, false);
 });
 
 test('Antigravity Gemini overrides cap effort at high and reject xhigh', () => {
@@ -400,26 +412,30 @@ test('Antigravity Gemini overrides cap effort at high and reject xhigh', () => {
   }
 });
 
-test('Google Helium wins Gemini coding slots ahead of Neon, keeps Neon primary for neon_coord, and falls back to Cursor Helium', async () => {
+test('Google Helium wins coding, light and neon_coord slots, falls back to Neon when paused and Cursor Helium when flat-rate pools are exhausted', async () => {
   const snapshot = quotas();
   snapshot.antigravity.buckets.find(({ id }) => id === 'gemini-weekly').resetsAt = bucket(10, 12).resetsAt;
   const coding = await select(undefined, { readQuotas: () => snapshot, fetch: respond('gpt_routine', 1, 0.6) });
   assert.deepEqual(coding.selected, resolveOverride(HELIUM + ':high'));
+  assert.equal(coding.heliumPreferred, true);
 
-  // neon_coord keeps Neon primary, and falls back to Helium when Neon is paused.
+  // neon_coord defaults to Helium high, and falls back to Neon high when Helium is paused.
   const coord = await select(undefined, { readQuotas: () => snapshot, fetch: respond('neon_coord', 1, 0) });
-  assert.deepEqual(coord.selected, resolveOverride(NEON + ':high'));
+  assert.deepEqual(coord.selected, resolveOverride(HELIUM + ':high'));
+  assert.equal(coord.heliumPreferred, true);
   const coordFallback = await select(undefined, {
-    config: { policy: { pausedModels: [NEON] } },
+    config: { policy: { pausedModels: [HELIUM] } },
     readQuotas: () => snapshot,
     fetch: respond('neon_coord', 1, 0)
   });
-  assert.deepEqual(coordFallback.selected, resolveOverride(HELIUM + ':high'));
+  assert.deepEqual(coordFallback.selected, resolveOverride(NEON + ':high'));
+  assert.equal(coordFallback.heliumPreferred, false);
 
   // Heavy coding falls back to cursor/gemini-helium:high when flat-rate subscription pools are exhausted.
   const cursorOnly = { cursor: snapshot.cursor };
   const cursorCoding = await select(undefined, { readQuotas: () => cursorOnly, fetch: respond('gpt_routine', 1, 0.6) });
   assert.deepEqual(cursorCoding.selected, resolveOverride(CURSOR_HELIUM + ':high'));
+  assert.equal(cursorCoding.heliumPreferred, false);
 });
 
 test('QA launches strip needs3d before Jev classification and record ignoredNeeds3dReason in telemetry', async (t) => {
@@ -446,24 +462,28 @@ test('QA launches strip needs3d before Jev classification and record ignoredNeed
 test('runway follows reset timing and spreads a multi-lane batch across comparable pools', async () => {
   const snapshot = quotas();
   const readQuotas = () => snapshot;
-  const decide = (heavy, count = 1) => select(undefined, { readQuotas, fetch: respond('gpt_routine', 1, heavy) }, { count });
+  const noHeliumFirst = { ...config, policy: { ...config.policy, preferHeliumWorkers: false } };
+  const decide = (heavy, count = 1) =>
+    select(undefined, { config: noHeliumFirst, readQuotas, fetch: respond('gpt_routine', 1, heavy) }, { count });
   assert.deepEqual((await decide(0.6, 3)).assignments.map(({ id, effort }) => [id, effort]),
-    [[OPUS, 'medium'], [SOL, 'xhigh'], [HELIUM, 'high']]);
+    [[HELIUM, 'high'], [OPUS, 'medium'], [SOL, 'xhigh']]);
   snapshot.antigravity.buckets.find(({ id }) => id === 'gemini-weekly').resetsAt = bucket(10, 12).resetsAt;
   assert.equal(evaluateQuotas(snapshot, now()).gemini.runwayPctPerDay, 180);
-  assert.equal((await decide(0.59)).selected.id, HYDROGEN);
+  assert.equal((await decide(0.59)).selected.id, HELIUM);
   snapshot.codex.weekly = bucket(10, 6);
   assert.equal((await decide(0.6)).selected.id, SOL);
-  assert.equal((await decide(0.59)).selected.id, HYDROGEN);
+  assert.equal((await decide(0.59)).selected.id, HELIUM);
 });
 
 test('paid Codex with tight weekly quota yields to peers with at least 30% remaining', async () => {
   const snapshot = quotas();
+  delete snapshot.cursor;
   snapshot.codex.extraUsage = { enabled: true };
   snapshot.codex.weekly = bucket(81, 1);
   snapshot.claude.weekly = bucket(70, 168);
   snapshot.antigravity.buckets.find(({ id }) => id === 'gemini-weekly').usedPercent = 71;
-  const decide = () => select(undefined, { readQuotas: () => snapshot, fetch: respond('gpt_routine', 1, 0.6) });
+  const noHeliumFirst = { ...config, policy: { ...config.policy, preferHeliumWorkers: false } };
+  const decide = () => select(undefined, { config: noHeliumFirst, readQuotas: () => snapshot, fetch: respond('gpt_routine', 1, 0.6) });
   assert.equal(evaluateQuotas(snapshot, now()).codex.runwayPctPerDay, 76);
   assert.equal((await decide()).selected.id, HELIUM);
   snapshot.antigravity.buckets.find(({ id }) => id === 'gemini-weekly').resetsAt = bucket(71, 168).resetsAt;
@@ -484,14 +504,16 @@ test('fast inference uses capacity independently of subscriptions and follows or
   const request = { task: { isFast: true } };
   const unmetered = (await governWorkers(request, deps({ fetch: assert.fail, readQuotas: () => null }))).decision;
   assert.equal(unmetered.selected.id, DEEPSEEK_FREE);
+  assert.equal(unmetered.heliumPreferred, false);
   const wave = (await governWorkers({ ...request, count: 5 }, deps({ fetch: assert.fail }))).decision;
-  assert.deepEqual(wave.assignments.map(({ id }) => id), [...Array(4).fill(DEEPSEEK_FREE), SONNET]);
+  assert.deepEqual(wave.assignments.map(({ id }) => id), [...Array(4).fill(DEEPSEEK_FREE), HELIUM]);
   const snapshot = quotas();
   const patch = { readQuotas: () => snapshot, fetch: assert.fail, opencodeAvailable: false };
-  const fallback = () => governWorkers(request, deps(patch)).then(({ decision }) => decision.selected);
-  assert.deepEqual(await fallback(), resolveOverride(SONNET + ':medium'));
+  const fallback = (extra = {}) => governWorkers(request, deps({ ...patch, ...extra })).then(({ decision }) => decision.selected);
+  assert.deepEqual(await fallback(), resolveOverride(HELIUM + ':high'));
+  assert.deepEqual(await fallback({ config: { ...config, policy: { ...config.policy, pausedModels: [HELIUM] } } }), resolveOverride(SONNET + ':medium'));
   snapshot.claude.weekly = bucket(95);
-  assert.deepEqual(await fallback(), resolveOverride(HYDROGEN + ':high'));
+  assert.deepEqual(await fallback({ config: { ...config, policy: { ...config.policy, pausedModels: [HELIUM] } } }), resolveOverride(HYDROGEN + ':high'));
   snapshot.antigravity.buckets.find(({ id }) => id === 'gemini-weekly').usedPercent = 95;
   assert.deepEqual(await fallback(), resolveOverride('codex/gpt-6-luna:medium'));
 });
@@ -611,7 +633,7 @@ test('routine waves follow policy fallbacks within shared capacity', async () =>
   const routine = await select(undefined, { readQuotas }, { count: 8 });
   assert.deepEqual(
     routine.assignments.map((entry) => entry.id),
-    [HYDROGEN, SONNET, SOL, 'cursor/default']
+    [HELIUM, CURSOR_HELIUM, SONNET, SOL]
   );
 });
 
@@ -648,7 +670,8 @@ test('explicit Codex Astra persistent override is allowed while routine routing 
     'quota_blocked'
   );
   const routine = await select(undefined, { fetch: respond('gpt_routine', 0.9, 0.3) });
-  assert.equal(routine.selected.id, SONNET);
+  assert.equal(routine.selected.id, HELIUM);
+  assert.equal(routine.heliumPreferred, true);
 });
 
 test('inventory paginates fleet rows unbound and fails closed on partial or malformed results', async () => {

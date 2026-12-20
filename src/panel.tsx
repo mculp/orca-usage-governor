@@ -289,6 +289,19 @@ function modelRules(policy: Policy) {
     <Card title="Model policy">
       <Stack gap="sm">
         <Switch
+          label="Prefer Helium for workers"
+          checked={policy.preferHeliumWorkers}
+          onChange={(checked) => change({ preferHeliumWorkers: checked })}
+        />
+        <Select
+          label="Helium min Gemini quota (%)"
+          value={String(policy.heliumMinLeftPct)}
+          options={[...new Set([0, 5, 10, 15, 20, 25, 30, 40, 50, policy.heliumMinLeftPct])]
+            .sort((a, b) => a - b)
+            .map((value) => ({ value: String(value), label: value + '%' }))}
+          onChange={(value) => change({ heliumMinLeftPct: Number(value) })}
+        />
+        <Switch
           label="Redirect Fable → Opus 5.5"
           checked={modelRedirects[fable]?.target === opus}
           onChange={(checked) =>

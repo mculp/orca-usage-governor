@@ -59,6 +59,8 @@ test('edits hook settings, model rules and paired host slots', async () => {
   try {
     await view.select({ label: 'Governor' }, 'policy');
     await view.select({ label: 'Launch hook' }, 'enforce');
+    await view.toggle({ label: 'Prefer Helium for workers' });
+    await view.select({ label: 'Helium min Gemini quota (%)' }, '25');
     await view.toggle({ label: 'Redirect Fable → Opus 5.5' });
     await view.toggle({ label: 'Edit model rules' });
     await view.type({ label: 'Concurrent sessions' }, '2', { replace: true });
@@ -67,6 +69,8 @@ test('edits hook settings, model rules and paired host slots', async () => {
     await view.press({ text: 'Save host' });
     const { policy, hosts } = await worker.request('state.get');
     assert.equal(policy.hookMode, 'enforce');
+    assert.equal(policy.preferHeliumWorkers, false);
+    assert.equal(policy.heliumMinLeftPct, 25);
     assert.equal(policy.modelRedirects['claude/claude-fable-5-2'].target, 'claude/claude-opus-5-5');
     assert.equal(policy.modelConcurrencyCaps['claude/claude-fable-5-2'], 2);
     assert.equal(hosts['paired-host'].maxConcurrent, 3);

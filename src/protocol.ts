@@ -10,6 +10,8 @@ export type HealthLimits = {
 export type Policy = HealthLimits & {
   hookMode: 'shadow' | 'enforce' | 'off';
   jevEnabled: boolean;
+  preferHeliumWorkers: boolean;
+  heliumMinLeftPct: number;
   modelRedirects: Record<string, Redirect>;
   pausedModels: string[];
   modelConcurrencyCaps: Record<string, number>;
