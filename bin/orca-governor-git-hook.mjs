@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { accessSync, constants, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { inflateSync } from 'node:zlib';
-import { recordCommitProvenance, recordRewriteProvenance } from '../src/provenance.js';
+import { isEphemeralRepoPath, recordCommitProvenance, recordRewriteProvenance } from '../src/provenance.js';
 
 const sha = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
@@ -63,10 +63,14 @@ function commitMetadata(head, commonDir) {
 
 function main([name, ...args]) {
   if (!['post-commit', 'post-rewrite'].includes(name)) return;
-  const input = name === 'post-rewrite' ? readFileSync(0) : undefined;
+  if (process.env.ORCA_GOVERNOR_DISABLE_HOOKS === '1') return;
   const worktreePath = process.cwd();
   const [gitDir, commonDir] = gitDirectories(worktreePath);
   if (process.env.ORCA_GOVERNOR_CHAIN_HOOK === join(commonDir, 'hooks', name)) return;
+  if (isEphemeralRepoPath(worktreePath, process.env) ||
+      isEphemeralRepoPath(commonDir, process.env) ||
+      isEphemeralRepoPath(gitDir, process.env)) return;
+  const input = name === 'post-rewrite' ? readFileSync(0) : undefined;
   const context = { repoRoot: commonDir, worktreePath, host: 'local' };
   try {
     if (name === 'post-commit') {

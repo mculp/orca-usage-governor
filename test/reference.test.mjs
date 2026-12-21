@@ -23,6 +23,8 @@ import {
   writeGovernorState
 } from '../src/core/governor.mjs';
 import { runLauncher } from '../src/core/launcher.mjs';
+import { status } from '../src/core/status.mjs';
+import { fixture } from './fixtures.mjs';
 
 const remoteHost = 'paired-host';
 const remoteId = 'remote-node';
@@ -806,6 +808,93 @@ test('chat lease pruning distinguishes a settled chat, active descendants and an
   assert.deepEqual(prune([], lease.expiresAt, 'working'), [lease]);
   assert.deepEqual(prune([], now(), 'inactive'), []);
   assert.deepEqual(prune([{ orcaSessionId }], now(), 'inactive'), [lease]);
+});
+
+test('expired browser leases are pruned when worker is ready, idle, or stale, and kept when working or unexpired', async (t) => {
+  const { deps, stateFile, config } = fixture(t);
+  const t0 = now();
+  const expiredBrowser = {
+    id: 'lease_00000000-0000-4000-8000-000000000010',
+    dedupKey: 'b'.repeat(64),
+    modelId: 'codex/gpt-6.3-astra',
+    fable: false,
+    browser: true,
+    host: 'local',
+    expiresAt: t0 - 9.5 * 60 * 60_000,
+    dispatchId: 'ctx_ready_stale',
+    terminalHash: null
+  };
+  const liveReadyWorker = { dispatchId: 'ctx_ready_stale', state: 'ready', liveness: 'live', terminal: 'running' };
+  const liveRunningNoWt = { dispatchId: 'ctx_ready_stale', state: 'running', liveness: 'live' };
+  const liveWorkingWorker = { dispatchId: 'ctx_ready_stale', state: 'working', liveness: 'live' };
+
+  // Expired lease backed only by ready/idle/missing worker is pruned.
+  assert.deepEqual(pruneLeases([expiredBrowser], [liveReadyWorker], t0), []);
+  assert.deepEqual(pruneLeases([expiredBrowser], [{ ...liveReadyWorker, state: 'idle' }], t0), []);
+  assert.deepEqual(pruneLeases([expiredBrowser], [], t0), []);
+
+  // Expired lease with 'running' worker past 2h grace is pruned.
+  assert.deepEqual(pruneLeases([expiredBrowser], [liveRunningNoWt], t0), []);
+  // Expired lease with 'running' worker inside a non-working worktree is pruned even within grace.
+  const recentlyExpired = { ...expiredBrowser, expiresAt: t0 - 5 * 60_000 };
+  const idleWorktree = {
+    worktreeId: 'repo::/qa',
+    host: 'local',
+    status: 'active',
+    agents: [{ orcaSessionId: '00000000-0000-4000-8000-000000000099', state: 'ready' }]
+  };
+  assert.deepEqual(
+    pruneLeases(
+      [{ ...recentlyExpired, worktreeId: idleWorktree.worktreeId }],
+      [liveRunningNoWt],
+      t0,
+      [idleWorktree]
+    ),
+    []
+  );
+
+  // Actively working worker or unexpired browser lease is retained.
+  assert.deepEqual(pruneLeases([expiredBrowser], [liveWorkingWorker], t0), [expiredBrowser]);
+  const workingWorktree = {
+    worktreeId: 'repo::/qa',
+    host: 'local',
+    status: 'working',
+    agents: [{ orcaSessionId: '00000000-0000-4000-8000-000000000099', state: 'working' }]
+  };
+  assert.deepEqual(
+    pruneLeases(
+      [{ ...expiredBrowser, worktreeId: workingWorktree.worktreeId }],
+      [liveReadyWorker],
+      t0,
+      [workingWorktree]
+    ).length,
+    1
+  );
+  const unexpired = { ...expiredBrowser, expiresAt: t0 + 60_000 };
+  assert.deepEqual(pruneLeases([unexpired], [liveReadyWorker], t0), [unexpired]);
+
+  // End-to-end status() reports 0 activeLeases and 0 activeBrowser for stale expired ready worker.
+  config.hosts.local = { maxConcurrent: 4, maxConcurrentBrowser: 1 };
+  writeGovernorState(stateFile, [expiredBrowser]);
+  const staleStatus = await status({
+    ...deps,
+    now: () => t0,
+    readWorkers: () => [liveReadyWorker],
+    readWorktreeChats: () => []
+  });
+  assert.equal(staleStatus.activeLeases, 0);
+  assert.equal(staleStatus.hosts.local.activeBrowser, 0);
+
+  // status() still counts an unexpired or actively working browser worker.
+  writeGovernorState(stateFile, [expiredBrowser]);
+  const workingStatus = await status({
+    ...deps,
+    now: () => t0,
+    readWorkers: () => [liveWorkingWorker],
+    readWorktreeChats: () => []
+  });
+  assert.equal(workingStatus.activeLeases, 1);
+  assert.equal(workingStatus.hosts.local.activeBrowser, 1);
 });
 
 test('structured Orca callers resolve a distinct session ID against the leased dispatch', async (t) => {

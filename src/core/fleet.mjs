@@ -9,6 +9,8 @@ import { probeCodexAuth, probeHealth, probeMemory, readLocalHealth } from './hea
 import { withoutCredentials } from './privacy.mjs';
 
 export const DEFAULT_LEASE_TTL_MS = 15 * 60_000;
+export const EXPIRED_RUNNING_GRACE_MS = 2 * 60 * 60_000;
+const EXPIRED_UNAVAILABLE_GRACE_MS = 2 * 60 * 60_000;
 export const PRIORITIES = ['express', 'normal', 'background'];
 const ACTIVE_STATES = new Set(['starting', 'ready', 'running', 'start_unknown']);
 const SETTLED_STATES = new Set(['done', 'completed', 'succeeded', 'stopped', 'failed', 'cancelled', 'abandoned']);
@@ -170,16 +172,47 @@ export function readGovernorState(file) {
   return state.leases.map((lease) => ({ host: 'local', ...lease }));
 }
 
-function leaseWorktree(lease, worktrees, canonicalHost) {
-  if (!lease.worktreeId && (lease.dispatchId || !lease.terminalHash)) return undefined;
+function workerHashes(worker) {
+  if (!worker) return [];
+  return [
+    ...new Set([
+      worker.handleHash,
+      worker.terminalHash,
+      ...worktreeAgentHashes(worker),
+      ...handleHashes(worker.agentTerminalHandle),
+      ...handleHashes(worker.sessionId)
+    ].filter(Boolean))
+  ];
+}
+
+function leaseWorktree(lease, worktrees, canonicalHost, worker) {
   const host = canonicalHost(lease.host ?? 'local');
-  return worktrees.find(
-    (row) =>
-      canonicalHost(row.host ?? row.hostId ?? host) === host &&
-      (lease.worktreeId
-        ? (row.worktreeId ?? row.id) === lease.worktreeId
-        : row.agents?.some((agent) => worktreeAgentHashes(agent).includes(lease.terminalHash)))
-  );
+  const onHost = (row) => canonicalHost(row.host ?? row.hostId ?? host) === host;
+  if (lease.worktreeId) {
+    return worktrees.find((row) => onHost(row) && (row.worktreeId ?? row.id) === lease.worktreeId);
+  }
+  if (!lease.dispatchId && lease.terminalHash) {
+    return worktrees.find((row) => onHost(row) &&
+      row.agents?.some((agent) => worktreeAgentHashes(agent).includes(lease.terminalHash)));
+  }
+  if (worker) {
+    const hashes = workerHashes(worker);
+    const workerKeys = workspaceKeys(
+      worker.worktreeId, worker.workspace?.id, worker.workspace?.path, worker.workspace, worker.worktree
+    );
+    return worktrees.find((row) => {
+      if (!onHost(row)) return false;
+      if (hashes.length && row.agents?.some((agent) => worktreeAgentHashes(agent).some((h) => hashes.includes(h)))) {
+        return true;
+      }
+      if (workerKeys.length) {
+        const rowKeys = workspaceKeys(row.worktreeId, row.id, row.path);
+        return rowKeys.some((key) => workerKeys.includes(key));
+      }
+      return false;
+    });
+  }
+  return undefined;
 }
 
 export function pruneLeases(
@@ -192,34 +225,51 @@ export function pruneLeases(
 ) {
   const byDispatch = new Map(workers.map((worker) => [worker.dispatchId, worker]));
   return leases.filter((lease) => {
-    const worker = byDispatch.get(lease.dispatchId);
+    const worker = lease.dispatchId ? byDispatch.get(lease.dispatchId) : undefined;
     if (
       worker &&
       (worker.liveness === 'exited' || SETTLED_STATES.has(worker.outcome) || SETTLED_STATES.has(worker.state))
     )
       return false;
-    const status = worktreeLeaseStatus(lease, worktrees, canonicalHost);
+    const status = worktreeLeaseStatus(lease, worktrees, canonicalHost, worker);
     if (status === 'idle') return false;
-    // Keep confirmed bindings while Orca sees the worker, even after the race lease expires.
-    return (
-      lease.expiresAt > now ||
-      (worker && isActiveWorker(worker)) ||
-      status === 'working' ||
-      ((lease.dispatchId || lease.worktreeId || lease.terminalHash) &&
-        unavailableHosts.includes(canonicalHost(lease.host ?? 'local')))
+    if (lease.expiresAt > now) return true;
+
+    // Lease has expired (expiresAt <= now). Keep it only while backed by an
+    // actively working agent/worker — never for an idle, ready, or live terminal.
+    if (status === 'working') return true;
+    if (worker) {
+      if (worker.state === 'working') return true;
+      if (
+        worker.state === 'running' &&
+        status === null &&
+        !leaseWorktree(lease, worktrees, canonicalHost, worker) &&
+        now - lease.expiresAt <= EXPIRED_RUNNING_GRACE_MS
+      ) {
+        return true;
+      }
+      return false;
+    }
+    return Boolean(
+      (lease.dispatchId || lease.worktreeId || lease.terminalHash) &&
+      unavailableHosts.includes(canonicalHost(lease.host ?? 'local')) &&
+      now - lease.expiresAt <= EXPIRED_UNAVAILABLE_GRACE_MS
     );
   });
 }
 
-function worktreeLeaseStatus(lease, worktrees, canonicalHost) {
-  const row = leaseWorktree(lease, worktrees, canonicalHost);
+function worktreeLeaseStatus(lease, worktrees, canonicalHost, worker) {
+  const row = leaseWorktree(lease, worktrees, canonicalHost, worker);
   if (!row) return null;
-  const agent = (row.agents ?? []).find((candidate) => worktreeAgentHashes(candidate).includes(lease.terminalHash));
+  const candidateHashes = [lease.terminalHash, ...workerHashes(worker)].filter(Boolean);
+  const agent = (row.agents ?? []).find((candidate) =>
+    worktreeAgentHashes(candidate).some((hash) => candidateHashes.includes(hash))
+  );
   if (agent) {
-    if (isActiveChatAgent(agent)) return 'working';
+    if (isWorkingChatAgent(agent)) return 'working';
     return isSettledChat(chatStatus(agent)) ? 'idle' : null;
   }
-  if (isActiveChat(row.status)) return 'working';
+  if (row.status === 'working') return 'working';
   // An open setup shell can make the worktree active before its chat is visible.
   return isSettledChat(row.status) ? 'idle' : null;
 }
@@ -235,6 +285,13 @@ export function isActiveChatAgent(agent, statusOf = chatStatus) {
   return (
     isActiveChat(statusOf(agent)) ||
     (Array.isArray(agent?.children) && agent.children.some((child) => isActiveChatAgent(child, statusOf)))
+  );
+}
+
+export function isWorkingChatAgent(agent, statusOf = chatStatus) {
+  return (
+    statusOf(agent) === 'working' ||
+    (Array.isArray(agent?.children) && agent.children.some((child) => isWorkingChatAgent(child, statusOf)))
   );
 }
 

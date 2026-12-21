@@ -426,7 +426,7 @@ test('primary resolves pruned squash constituents from paired ledger and Orca fa
     INSERT INTO messages VALUES
       ('worker_done','{"dispatchId":"reported-worker"}','Committed ${reported}','fixture report body','2026-01-03T05:10:00Z');`);
   const row = recordCommitProvenance({ commitSha: pruned, worktreePath: repo, committedAt: date,
-    env: { ORCA_AGENT_SESSION_ID: 'pruned-session' } }, { env: remoteEnv });
+    env: { ORCA_AGENT_SESSION_ID: 'pruned-session' } }, { env: remoteEnv, allowEphemeral: true });
   assert.equal(row.provenanceStatus, 'ungoverned_agent');
   await mkdir(primaryEnv.ORCA_GOVERNOR_STATE_DIR);
   const decisions = [
@@ -548,7 +548,7 @@ test('collector authenticates all routes and bridges remote-only details, duplic
   const observed = recordCommitProvenance({
     commitSha: remoteOnly, worktreePath: remoteRepo, host: 'local', committedAt: trackedAt,
     env: { ORCA_DISPATCH_ID: 'remote-dispatch', ORCA_AGENT_SESSION_ID: 'orca_session_id:remote-session' }
-  }, { env: collectorEnv });
+  }, { env: collectorEnv, allowEphemeral: true });
   assert.equal(observed.provenanceStatus, 'ungoverned_agent');
   assert.equal(observed.observedSessionId, 'remote-session');
   assert(!JSON.stringify(observed).includes(remoteRepo));

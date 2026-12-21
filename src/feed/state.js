@@ -7,7 +7,7 @@ import { handleHashes } from '../core/fleet.mjs';
 import { readLocalHealth } from '../core/health.mjs';
 import { hostRef } from '../core/privacy.mjs';
 import { capacity } from '../core/status.mjs';
-import { indexOrcaProvenance, loadProvenanceLaunches, loadProvenanceStore, resolveCommitProvenance, rollupMergeProvenance } from '../provenance.js';
+import { compactProvenanceFile, indexOrcaProvenance, loadProvenanceLaunches, loadProvenanceStore, resolveCommitProvenance, rollupMergeProvenance } from '../provenance.js';
 import { byRecency, commitsInWindow, commitSha40, day as DAY, getCommitDetails, hour as HOUR, indexCommitTimes, isCheckpointSubject,
   recentShaLimit, scanRepo, watchFeed } from './git-scanner.js';
 import { githubSha } from './github-sync.js';
@@ -75,7 +75,10 @@ export function createLocalFeed(config, { env, now, onUpdate, collector, readHea
   let refreshAt = -Infinity;
   let healthAt = -Infinity;
   let capacityAt = -Infinity;
-  let provenanceSig;
+  let compactAt = -Infinity;
+  let storeSig;
+  let launchesSig;
+  let bindingsSig;
   let health = {};
   let fleetHosts = {};
   let closed = false;
@@ -120,21 +123,44 @@ export function createLocalFeed(config, { env, now, onUpdate, collector, readHea
       }
     }
 
-    const files = ['commit-provenance.jsonl', 'provenance-meta.json', 'launch-bindings.jsonl', 'decisions.jsonl'];
-    const signature = (await Promise.all(files.map(async (file) => {
+    const fileSig = async (file) => {
       const info = await stat(join(dir, file)).catch(() => null);
       return info ? [info.ino, info.size, info.mtimeMs, info.ctimeMs].join(':') : '';
-    }))).join('|');
-    if (signature !== provenanceSig || forceDiscovery) {
+    };
+    const [commitsInfo, metaInfo, decisionsInfo, bindingsInfo] = await Promise.all([
+      stat(join(dir, 'commit-provenance.jsonl')).catch(() => null),
+      fileSig('provenance-meta.json'),
+      fileSig('decisions.jsonl'),
+      fileSig('launch-bindings.jsonl')
+    ]);
+    const commitsInfoSig = commitsInfo ? [commitsInfo.ino, commitsInfo.size, commitsInfo.mtimeMs, commitsInfo.ctimeMs].join(':') : '';
+    const nextStoreSig = commitsInfoSig + '|' + metaInfo;
+    const nextLaunchesSig = decisionsInfo + '|' + bindingsInfo;
+    const nextBindingsSig = bindingsInfo;
+    if (now() >= compactAt && commitsInfo) {
+      try {
+        const compacted = compactProvenanceFile({ stateDir: dir, env, now });
+        if (compacted?.compacted) storeSig = undefined;
+      } catch {}
+      compactAt = now() + 60 * 60_000;
+    }
+    if (nextStoreSig !== storeSig || forceDiscovery) {
       // A partially written tracking marker should not take the feed offline.
       try {
         store = loadProvenanceStore({ stateDir: dir, env });
-        provenanceSig = signature;
+        const afterSig = await fileSig('commit-provenance.jsonl');
+        storeSig = afterSig + '|' + metaInfo;
       } catch {}
+    }
+    if (nextLaunchesSig !== launchesSig || forceDiscovery) {
       try {
         launchDecisions = loadProvenanceLaunches({ stateDir: dir, env });
+        launchesSig = nextLaunchesSig;
       } catch {}
+    }
+    if (nextBindingsSig !== bindingsSig || forceDiscovery) {
       bindings = await loadLaunchBindings(join(dir, 'launch-bindings.jsonl'));
+      bindingsSig = nextBindingsSig;
     }
     const facts = await readOrcaFacts();
     if (facts !== lastOrcaFacts || [...nextScans].some(([path, result]) => scans.get(path) !== result)) {

@@ -73,9 +73,25 @@ export function runGitHooks(argv, options = {}) {
       return { exitCode: 1, ...(values.json ? { result: { installed: false, error } } : { line: error }) };
     }
     mkdirSync(paths.hooks, { recursive: true, mode: 0o700 });
+    const ephemeralGuard = [
+      'if [ "${ORCA_GOVERNOR_DISABLE_HOOKS:-}" = "1" ]; then exit 0; fi',
+      '_og_p="$(pwd -P 2>/dev/null || printf \'%s\' "${PWD:-}")"',
+      'case "$_og_p/" in',
+      '  /tmp/*|/private/tmp/*|/var/folders/*|/private/var/folders/*|*/.giraffe/runs/*|*/tmp/*|*/.tmp/*|*/.pytest_cache/*|*/node_modules/*) exit 0 ;;',
+      'esac',
+      'if [ -n "${TMPDIR:-}" ]; then',
+      '  _og_t="${TMPDIR%/}"',
+      '  if [ -n "$_og_t" ]; then',
+      '    case "$_og_p/" in',
+      '      "$_og_t"/*) exit 0 ;;',
+      '    esac',
+      '  fi',
+      'fi'
+    ].join('\n') + '\n';
     for (const hook of hooks) {
       const args = [process.execPath, entry, hook.slice(paths.hooks.length + 1)];
-      writePrivate(hook, '#!/bin/sh\n' + marker + '\nORCA_GOVERNOR_STATE_DIR=' +
+      writePrivate(hook, '#!/bin/sh\n' + marker + '\n' + ephemeralGuard +
+        'ORCA_GOVERNOR_STATE_DIR=' +
         shellQuote(dirname(paths.meta)) + '\nexport ORCA_GOVERNOR_STATE_DIR\nexec ' +
         args.map(shellQuote).join(' ') + ' "$@"\n');
       chmodSync(hook, 0o700);

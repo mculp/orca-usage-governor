@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { runLauncher } from '../src/core/launcher.mjs';
@@ -10,7 +11,8 @@ import { createOrcaDbReader } from '../src/feed/orca-db.js';
 import { collectorOrcaFacts } from '../src/feed/remote-collector.js';
 import { callTool } from '../src/mcp/server.mjs';
 import {
-  formatDecisionReason, generateDecisionId, indexOrcaProvenance, loadProvenanceLaunches, loadProvenanceStore, normalizeSessionId,
+  compactProvenanceFile, formatDecisionReason, generateDecisionId, indexOrcaProvenance, isEphemeralRepoPath,
+  loadProvenanceLaunches, loadProvenanceStore, normalizeSessionId, provenancePaths,
   recordCommitProvenance, recordLaunchBinding, recordRewriteProvenance, resolveCommitProvenance, startProvenanceTracking
 } from '../src/provenance.js';
 import { fixture, peer, session, success } from './fixtures.mjs';
@@ -445,7 +447,10 @@ test('paired worker fallback uses the exact dispatch and keeps raw launch detail
 
 test('git install, commit and amend chain existing hooks and preserve configuration on uninstall', (t) => {
   const { options, cwd, env } = setup(t);
-  const repo = join(cwd, 'repo');
+  // Use a non-ephemeral workspace subdirectory so the real-repo hook path is exercised.
+  const realBase = mkdtempSync(join(process.cwd(), '.git-hook-test-'));
+  t.after(() => rmSync(realBase, { recursive: true, force: true }));
+  const repo = join(realBase, 'repo');
   mkdirSync(repo);
   const gitEnv = { ...process.env, ...env, GIT_CONFIG_GLOBAL: join(cwd, 'global-gitconfig'), GIT_CONFIG_NOSYSTEM: '1' };
   for (const name of ['ORCA_AGENT_SESSION_ID', 'ORCA_TERMINAL_HANDLE', 'ORCA_DISPATCH_ID']) delete gitEnv[name];
@@ -478,8 +483,93 @@ test('git install, commit and amend chain existing hooks and preserve configurat
   assert.deepEqual(readFileSync(join(repo, 'chained-rewrite'), 'utf8').trim().split('\n'), [
     'amend', old + ' ' + sha
   ]);
+
+  // Installed hooks skip ephemeral temp repos silently (zero lines appended).
+  const tempRepo = join(cwd, 'temp-repo');
+  mkdirSync(tempRepo);
+  const commitsFile = provenancePaths(options).commits;
+  const beforeLines = readFileSync(commitsFile, 'utf8').trim().split('\n').length;
+  execFileSync('git', ['init', '-q'], { cwd: tempRepo, env: gitEnv });
+  execFileSync('git', ['config', 'user.name', 'Fixture'], { cwd: tempRepo, env: gitEnv });
+  execFileSync('git', ['config', 'user.email', 'fixture@example.invalid'], { cwd: tempRepo, env: gitEnv });
+  execFileSync('git', ['commit', '-qm', 'synthetic', '--allow-empty'], { cwd: tempRepo, env: gitEnv });
+  execFileSync('git', ['commit', '--amend', '-qm', 'synthetic-amend', '--allow-empty'], { cwd: tempRepo, env: gitEnv });
+  const afterLines = readFileSync(commitsFile, 'utf8').trim().split('\n').length;
+  assert.equal(afterLines, beforeLines);
+
+  // Back-to-back identical provenance writes are deduplicated.
+  recordCommitProvenance({ commitSha: sha, worktreePath: repo, env: {}, committedAt: originTime }, options);
+  recordCommitProvenance({ commitSha: sha, worktreePath: repo, env: {}, committedAt: originTime }, options);
+  assert.equal(readFileSync(commitsFile, 'utf8').trim().split('\n').length, beforeLines);
+  const dupSha = 'd'.repeat(40);
+  recordCommitProvenance({ commitSha: dupSha, worktreePath: repo, env: {}, committedAt: originTime }, options);
+  recordCommitProvenance({ commitSha: dupSha, worktreePath: repo, env: {}, committedAt: originTime }, options);
+  assert.equal(readFileSync(commitsFile, 'utf8').trim().split('\n').length, beforeLines + 1);
+
   assert.equal(runGitHooks(['uninstall', '--json'], gitOpts).result.installed, false);
   assert.equal(git('config', '--global', '--get', 'core.hooksPath'), legacyPath);
   const failed = spawnSync(process.execPath, [new URL('../bin/orca-governor-git-hook.mjs', import.meta.url).pathname, 'post-commit'], { cwd });
   assert.equal(failed.status, 0);
+});
+
+test('isEphemeralRepoPath skips temp and nested run paths and allows real repos', () => {
+  assert.equal(isEphemeralRepoPath('/tmp/synthetic-repo', {}), true);
+  assert.equal(isEphemeralRepoPath('/private/tmp/synthetic-repo', {}), true);
+  assert.equal(isEphemeralRepoPath('/var/folders/ab/cd/T/test-repo', {}), true);
+  assert.equal(isEphemeralRepoPath('/private/var/folders/ab/cd/T/test-repo', {}), true);
+  assert.equal(isEphemeralRepoPath(join(tmpdir(), 'nested-repo'), {}), true);
+  assert.equal(isEphemeralRepoPath('/srv/work/.giraffe/runs/run-123/worktree', {}), true);
+  assert.equal(isEphemeralRepoPath('/srv/work/.tmp/repo', {}), true);
+  assert.equal(isEphemeralRepoPath('/srv/work/.pytest_cache/repo', {}), true);
+  assert.equal(isEphemeralRepoPath('/srv/work/node_modules/pkg', {}), true);
+  assert.equal(isEphemeralRepoPath('/srv/repos/real-project', { ORCA_GOVERNOR_DISABLE_HOOKS: '1' }), true);
+
+  assert.equal(isEphemeralRepoPath('/srv/repos/project-a', {}), false);
+  assert.equal(isEphemeralRepoPath('/srv/workspace/project-b', {}), false);
+  assert.equal(isEphemeralRepoPath('/opt/workspace/project-c', {}), false);
+  assert.equal(isEphemeralRepoPath('/srv/repos/tmp-helper', {}), false);
+});
+
+test('loadProvenanceStore reads incrementally and compactProvenanceFile deduplicates safely with 0600 mode', (t) => {
+  const { options } = setup(t);
+  const paths = provenancePaths(options);
+  mkdirSync(options.stateDir, { recursive: true, mode: 0o700 });
+  const recentTs = new Date(now() - 24 * 60 * 60_000).toISOString();
+  const expiredTs = new Date(now() - 60 * 24 * 60 * 60_000).toISOString();
+  const shaA = 'a'.repeat(40);
+  const shaB = 'b'.repeat(40);
+  const shaOld = 'c'.repeat(40);
+  const rows = [
+    { commitSha: shaA, provenanceStatus: 'manual', committedAt: recentTs },
+    { commitSha: shaA, provenanceStatus: 'governed', decisionId: 'dec_1', dispatchId: 'ctx_1', committedAt: recentTs },
+    { commitSha: shaA, provenanceStatus: 'manual', committedAt: recentTs },
+    { commitSha: shaOld, provenanceStatus: 'manual', committedAt: expiredTs },
+    ...Array.from({ length: 120 }, () => ({ commitSha: shaA, provenanceStatus: 'manual', committedAt: recentTs }))
+  ];
+  writeFileSync(paths.commits, rows.map((row) => JSON.stringify(row)).join('\n') + '\n', { mode: 0o644 });
+
+  const first = loadProvenanceStore(options);
+  assert.equal(first.commits.get(shaA).provenanceStatus, 'governed');
+  assert.equal(first.commits.get(shaA).decisionId, 'dec_1');
+  assert.equal(first.commits.has(shaOld), true);
+
+  // Append a new commit and verify incremental read picks it up.
+  const appended = JSON.stringify({ commitSha: shaB, provenanceStatus: 'ungoverned_agent', committedAt: recentTs }) + '\n';
+  writeFileSync(paths.commits, appended, { flag: 'a' });
+  const second = loadProvenanceStore(options);
+  assert.equal(second.commits.get(shaB).provenanceStatus, 'ungoverned_agent');
+  assert.equal(second.commits.get(shaA).provenanceStatus, 'governed');
+
+  // Trigger compaction on duplicate ratio, keeping governed row and dropping expired row.
+  const result = compactProvenanceFile({ ...options, minLines: 10, maxDupRatio: 2 });
+  assert.equal(result.compacted, true);
+  assert.equal(result.droppedExpired, 1);
+  assert.equal(result.uniqueShas, 2);
+  assert.equal(statSync(paths.commits).mode & 0o777, 0o600);
+  assert.equal(existsSync(paths.commits), true);
+  const reloaded = loadProvenanceStore(options);
+  assert.equal(reloaded.commits.size, 2);
+  assert.equal(reloaded.commits.get(shaA).provenanceStatus, 'governed');
+  assert.equal(reloaded.commits.get(shaB).provenanceStatus, 'ungoverned_agent');
+  assert.equal(reloaded.commits.has(shaOld), false);
 });

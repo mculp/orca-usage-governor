@@ -133,13 +133,22 @@ export function collectorConstituentLookup(commits, activeShas) {
   return lookup;
 }
 
-export function createEventStream(heartbeatData = () => ({})) {
+export function createEventStream(heartbeatData = () => ({}), { maxClients = 64 } = {}) {
   const clients = new Set();
 
+  function drop(res) {
+    clients.delete(res);
+  }
   function write(res, message) {
     // A stalled reader can reconnect and get the current snapshot.
-    if (res.writableLength > 1024 * 1024) res.destroy();
-    else if (!res.destroyed && !res.writableEnded) res.write(message);
+    if (res.writableLength > 1024 * 1024) {
+      drop(res);
+      res.destroy();
+    } else if (!res.destroyed && !res.writableEnded) {
+      res.write(message);
+    } else {
+      drop(res);
+    }
   }
   const frame = (event, data) => 'event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n';
   const publish = (event, data) => {
@@ -148,15 +157,25 @@ export function createEventStream(heartbeatData = () => ({})) {
     for (const res of clients) write(res, message);
   };
   const heartbeat = setInterval(() => publish('heartbeat', { at: new Date().toISOString(), ...heartbeatData() }), 15000);
+  heartbeat.unref?.();
   return {
     add(res, initialEvents) {
+      if (clients.size >= maxClients) {
+        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ error: 'Too many event stream clients' }));
+        return;
+      }
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-store, no-transform',
         'X-Accel-Buffering': 'no'
       });
       clients.add(res);
-      res.on('close', () => clients.delete(res));
+      res.on('close', () => drop(res));
+      res.on('error', () => {
+        drop(res);
+        res.destroy();
+      });
       for (const [name, data] of initialEvents) write(res, frame(name, data));
     },
     publish,

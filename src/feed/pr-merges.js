@@ -87,7 +87,18 @@ export function createPrMergeCache({ stateDir, env = process.env, now = Date.now
           constituentShas: normalizedShas((data.commits ?? []).map((commit) => commit?.oid), mergeCommitSha) }
         : { ...details, verified: false, reason: 'merge_commit_mismatch' };
     } catch {
-      if (!signal?.aborted) cooldown.set(key, now() + 300_000);
+      if (!signal?.aborted) {
+        const current = now();
+        cooldown.set(key, current + 300_000);
+        if (cooldown.size > 500) {
+          for (const [entryKey, expiry] of cooldown) {
+            if (expiry <= current) cooldown.delete(entryKey);
+          }
+          while (cooldown.size > 500) {
+            cooldown.delete(cooldown.keys().next().value);
+          }
+        }
+      }
       return null;
     }
     cooldown.delete(key);

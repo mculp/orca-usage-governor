@@ -1,15 +1,70 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   appendFileSync, closeSync, constants, fchmodSync, fstatSync, linkSync, mkdirSync, openSync,
-  readFileSync, unlinkSync, writeFileSync
+  readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { FABLE } from './core/catalog.mjs';
 import { hasCredential, redactSecrets } from './core/privacy.mjs';
 
 const WORKTREE_MAX_AGE_MS = 24 * 60 * 60_000;
 const CLOCK_SKEW_MS = 5 * 60_000;
+const DAY_MS = 24 * 60 * 60_000;
+const CHUNK_BYTES = 1024 * 1024;
+const TAIL_DEDUP_BYTES = 64 * 1024;
+const MAX_STORE_CACHE_ENTRIES = 16;
+export const DEFAULT_PROVENANCE_MAX_COMMITS = 20_000;
+export const DEFAULT_PROVENANCE_RETENTION_DAYS = 45;
+export const DEFAULT_PROVENANCE_COMPACT_BYTES = 10 * 1024 * 1024;
+export const DEFAULT_PROVENANCE_COMPACT_DUP_RATIO = 2;
+const DEFAULT_COMPACT_MIN_LINES = 100;
+const EPHEMERAL_SEGMENTS = ['/.giraffe/runs/', '/tmp/', '/.tmp/', '/.pytest_cache/', '/node_modules/'];
+const STATIC_TEMP_PREFIXES = ['/tmp/', '/private/tmp/', '/var/folders/', '/private/var/folders/'];
+const provenanceStoreCache = new Map();
+const trackingMetaCache = new Map();
+
+function normalizeSlashPath(value) {
+  return value.replaceAll('\\', '/').replace(/\/+$/, '') + '/';
+}
+
+function safeRealpath(target) {
+  try {
+    return realpathSync(target);
+  } catch {
+    return resolve(target);
+  }
+}
+
+function tempPrefixes(env = process.env) {
+  const prefixes = new Set(STATIC_TEMP_PREFIXES);
+  const candidates = [tmpdir(), env?.TMPDIR].filter((value) => typeof value === 'string' && value.trim());
+  for (const candidate of candidates) {
+    const resolved = resolve(candidate);
+    const real = safeRealpath(candidate);
+    for (const dir of [resolved, real]) {
+      const normalized = normalizeSlashPath(dir);
+      if (normalized !== '/') prefixes.add(normalized);
+    }
+  }
+  return prefixes;
+}
+
+export function isEphemeralRepoPath(repoPath, env = process.env) {
+  if (env?.ORCA_GOVERNOR_DISABLE_HOOKS === '1') return true;
+  if (typeof repoPath !== 'string' || !repoPath.trim()) return false;
+  const candidates = new Set([normalizeSlashPath(resolve(repoPath)), normalizeSlashPath(safeRealpath(repoPath))]);
+  const prefixes = tempPrefixes(env);
+  for (const normalized of candidates) {
+    for (const prefix of prefixes) {
+      if (normalized.startsWith(prefix)) return true;
+    }
+    for (const segment of EPHEMERAL_SEGMENTS) {
+      if (normalized.includes(segment)) return true;
+    }
+  }
+  return false;
+}
 const harnessLabels = { codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity', cursor: 'Cursor' };
 const origins = {
   builder: 'Builder launch', qa: 'QA launch', automation: 'Scheduled job launch', worker: 'Worker launch',
@@ -222,9 +277,199 @@ function *rows(file) {
   }
 }
 
+function readTailRows(file, maxBytes = TAIL_DEDUP_BYTES) {
+  let fd;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0) return [];
+    const length = Math.min(stat.size, maxBytes);
+    const buffer = Buffer.allocUnsafe(length);
+    const bytesRead = readSync(fd, buffer, 0, length, stat.size - length);
+    const textChunk = buffer.subarray(0, bytesRead).toString('utf8');
+    const lines = textChunk.split('\n');
+    if (stat.size > length) lines.shift();
+    const out = [];
+    for (const line of lines) {
+      if (!line) continue;
+      try {
+        const row = JSON.parse(line);
+        if (row && typeof row === 'object' && !Array.isArray(row)) out.push(row);
+      } catch {
+        // Ignore partial or malformed lines.
+      }
+    }
+    return out;
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    return [];
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function sameCommitRecord(a, b) {
+  return (
+    a?.commitSha === b?.commitSha &&
+    (a?.bindingId ?? null) === (b?.bindingId ?? null) &&
+    a?.provenanceStatus === b?.provenanceStatus &&
+    (a?.matchSource ?? null) === (b?.matchSource ?? null) &&
+    (a?.rewrittenFrom ?? null) === (b?.rewrittenFrom ?? null)
+  );
+}
+
+const provenanceRankOrder = { governed: 3, ungoverned_agent: 2, manual: 1 };
+function commitRowRank(row) {
+  return provenanceRankOrder[row?.provenanceStatus] ?? 0;
+}
+
+function commitRowRichness(row) {
+  return (
+    Number(Boolean(row?.decisionId)) +
+    Number(Boolean(row?.dispatchId)) +
+    Number(Boolean(row?.bindingId)) +
+    Number(Boolean(row?.overrideReason)) +
+    Number(Boolean(row?.rewrittenFrom))
+  );
+}
+
+function shouldReplaceCommitRow(existing, incoming) {
+  if (!existing) return true;
+  const existingRank = commitRowRank(existing);
+  const incomingRank = commitRowRank(incoming);
+  if (incomingRank !== existingRank) return incomingRank > existingRank;
+  const existingRich = commitRowRichness(existing);
+  const incomingRich = commitRowRichness(incoming);
+  if (incomingRich !== existingRich) return incomingRich > existingRich;
+  const existingTime = time(existing.committedAt);
+  const incomingTime = time(incoming.committedAt);
+  if (Number.isFinite(existingTime) && Number.isFinite(incomingTime) && incomingTime !== existingTime) {
+    return incomingTime > existingTime;
+  }
+  return true;
+}
+
+function enforceCommitCap(commits, maxCommits) {
+  if (!(maxCommits > 0) || commits.size <= maxCommits) return 0;
+  let dropped = 0;
+  // First evict oldest non-governed entries, then oldest remaining entries.
+  const entries = [...commits.entries()];
+  const ranked = entries
+    .map(([sha, row], index) => ({
+      sha,
+      governed: row?.provenanceStatus === 'governed' ? 1 : 0,
+      ts: Number.isFinite(time(row?.committedAt)) ? time(row.committedAt) : 0,
+      index
+    }))
+    .sort((a, b) => a.governed - b.governed || a.ts - b.ts || a.index - b.index);
+  const toDrop = commits.size - maxCommits;
+  for (let i = 0; i < toDrop; i++) {
+    commits.delete(ranked[i].sha);
+    dropped++;
+  }
+  return dropped;
+}
+
+function scanJsonlIncremental(file, startOffset, onRow) {
+  let fd;
+  let offset = startOffset;
+  let size = 0;
+  let ino = 0;
+  let mtimeMs = 0;
+  let lines = 0;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error('Expected a private provenance file');
+    size = stat.size;
+    ino = stat.ino;
+    mtimeMs = stat.mtimeMs;
+    if (offset > size) offset = 0;
+    const buffer = Buffer.allocUnsafe(CHUNK_BYTES);
+    let carry = Buffer.alloc(0);
+    let pos = offset;
+    let lastCompleteOffset = offset;
+    while (pos < size) {
+      const toRead = Math.min(CHUNK_BYTES, size - pos);
+      const bytesRead = readSync(fd, buffer, 0, toRead, pos);
+      if (bytesRead <= 0) break;
+      const chunk = carry.length ? Buffer.concat([carry, buffer.subarray(0, bytesRead)]) : buffer.subarray(0, bytesRead);
+      const lastNewline = chunk.lastIndexOf(0x0a);
+      if (lastNewline === -1) {
+        carry = Buffer.from(chunk);
+        pos += bytesRead;
+        continue;
+      }
+      const complete = chunk.subarray(0, lastNewline);
+      const textChunk = complete.toString('utf8');
+      for (const line of textChunk.split('\n')) {
+        if (!line) continue;
+        lines++;
+        try {
+          const row = JSON.parse(line);
+          if (row && typeof row === 'object' && !Array.isArray(row)) onRow(row);
+        } catch {
+          // A partially written line carries no attribution.
+        }
+      }
+      const leftover = chunk.subarray(lastNewline + 1);
+      carry = leftover.length ? Buffer.from(leftover) : Buffer.alloc(0);
+      lastCompleteOffset = pos + bytesRead - carry.length;
+      pos += bytesRead;
+    }
+    // Parse trailing line without newline for immediate visibility, without advancing
+    // lastCompleteOffset so a still-being-written line is re-read cleanly next tick.
+    if (carry.length) {
+      const line = carry.toString('utf8');
+      if (line) {
+        try {
+          const row = JSON.parse(line);
+          if (row && typeof row === 'object' && !Array.isArray(row)) {
+            lines++;
+            onRow(row);
+          }
+        } catch {
+          // Partial line; will be retried once newline arrives.
+        }
+      }
+    }
+    return { exists: true, ino, size, mtimeMs, offset: lastCompleteOffset, lines };
+  } catch (error) {
+    if (error.code === 'ENOENT') return { exists: false, ino: 0, size: 0, mtimeMs: 0, offset: 0, lines: 0 };
+    throw error;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function setBoundedCache(cache, key, value) {
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > MAX_STORE_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    cache.delete(oldestKey);
+  }
+}
+
 function trackingStart(file) {
+  let stat;
+  try {
+    stat = statSync(file);
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      trackingMetaCache.delete(file);
+      return null;
+    }
+    throw error;
+  }
+  const cached = trackingMetaCache.get(file);
+  if (cached && cached.ino === stat.ino && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+    return cached.value;
+  }
   const raw = read(file);
-  return raw ? JSON.parse(raw).trackingStartedAt ?? null : null;
+  const value = raw ? JSON.parse(raw).trackingStartedAt ?? null : null;
+  setBoundedCache(trackingMetaCache, file, { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, value });
+  return value;
 }
 
 export function startProvenanceTracking(options = {}) {
@@ -281,9 +526,12 @@ export function recordLaunchBinding(binding, options = {}) {
 }
 
 export function recordCommitProvenance({
-  commitSha, projectId, worktreePath, branch, host, env = process.env, committedAt
+  commitSha, projectId, worktreePath, repoRoot, branch, host, env = process.env, committedAt
 }, options = {}) {
   if (!text(commitSha)) throw new Error('Expected a commit SHA');
+  if (!options.allowEphemeral && (isEphemeralRepoPath(worktreePath, env) || isEphemeralRepoPath(repoRoot, env))) {
+    return null;
+  }
   const paths = provenancePaths(options);
   const commitTime = time(committedAt ?? (options.now ?? Date.now)());
   const dispatchId = env.ORCA_DISPATCH_ID;
@@ -335,18 +583,152 @@ export function recordCommitProvenance({
     reasonFactors: binding?.reasonFactors ?? []
   };
   startProvenanceTracking(options);
+  if (readTailRows(paths.commits).some((existing) => sameCommitRecord(existing, row))) {
+    return row;
+  }
   appendPrivate(paths.commits, [row]);
   return row;
 }
 
 export function loadProvenanceStore(options = {}) {
   const paths = provenancePaths(options);
-  const commits = new Map();
-  for (const row of rows(paths.commits)) {
-    if (row.commitSha && (row.provenanceStatus === 'governed' ||
-      commits.get(row.commitSha)?.provenanceStatus !== 'governed')) commits.set(row.commitSha, row);
+  const maxCommits = options.maxCommits ?? DEFAULT_PROVENANCE_MAX_COMMITS;
+  const file = paths.commits;
+  let stat;
+  try {
+    stat = statSync(file);
+    if (!stat.isFile()) throw new Error('Expected a private provenance file');
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      provenanceStoreCache.delete(file);
+      return { trackingStartedAt: trackingStart(paths.meta), commits: new Map() };
+    }
+    throw error;
   }
-  return { trackingStartedAt: trackingStart(paths.meta), commits };
+  const cached = provenanceStoreCache.get(file);
+  let entry;
+  if (cached && cached.ino === stat.ino && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs &&
+      cached.maxCommits === maxCommits) {
+    entry = cached;
+  } else if (cached && cached.ino === stat.ino && stat.size > cached.size && cached.maxCommits === maxCommits &&
+      cached.offset <= cached.size) {
+    const commits = cached.commits;
+    const scan = scanJsonlIncremental(file, cached.offset, (row) => {
+      if (row.commitSha && shouldReplaceCommitRow(commits.get(row.commitSha), row)) {
+        commits.set(row.commitSha, row);
+      }
+    });
+    enforceCommitCap(commits, maxCommits);
+    entry = {
+      ino: scan.ino,
+      size: scan.size,
+      mtimeMs: scan.mtimeMs,
+      offset: scan.offset,
+      lines: cached.lines + scan.lines,
+      maxCommits,
+      commits
+    };
+    setBoundedCache(provenanceStoreCache, file, entry);
+  } else {
+    const commits = new Map();
+    const scan = scanJsonlIncremental(file, 0, (row) => {
+      if (row.commitSha && shouldReplaceCommitRow(commits.get(row.commitSha), row)) {
+        commits.set(row.commitSha, row);
+      }
+    });
+    enforceCommitCap(commits, maxCommits);
+    entry = {
+      ino: scan.ino,
+      size: scan.size,
+      mtimeMs: scan.mtimeMs,
+      offset: scan.offset,
+      lines: scan.lines,
+      maxCommits,
+      commits
+    };
+    setBoundedCache(provenanceStoreCache, file, entry);
+  }
+  return { trackingStartedAt: trackingStart(paths.meta), commits: new Map(entry.commits) };
+}
+
+export function compactProvenanceFile(options = {}) {
+  const paths = provenancePaths(options);
+  const file = paths.commits;
+  const maxBytes = options.maxBytes ?? DEFAULT_PROVENANCE_COMPACT_BYTES;
+  const maxDupRatio = options.maxDupRatio ?? DEFAULT_PROVENANCE_COMPACT_DUP_RATIO;
+  const minLines = options.minLines ?? DEFAULT_COMPACT_MIN_LINES;
+  const retentionDays = options.retentionDays ?? DEFAULT_PROVENANCE_RETENTION_DAYS;
+  const maxCommits = options.maxCommits ?? DEFAULT_PROVENANCE_MAX_COMMITS;
+  const nowMs = (options.now ?? Date.now)();
+  const cutoffMs = retentionDays > 0 ? nowMs - retentionDays * DAY_MS : -Infinity;
+  let stat;
+  try {
+    stat = statSync(file);
+    if (!stat.isFile()) return { compacted: false, reason: 'not_file' };
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      provenanceStoreCache.delete(file);
+      return { compacted: false, reason: 'missing' };
+    }
+    throw error;
+  }
+  const beforeBytes = stat.size;
+  const commits = new Map();
+  let droppedExpired = 0;
+  const scan = scanJsonlIncremental(file, 0, (row) => {
+    if (!row.commitSha) return;
+    const committedMs = time(row.committedAt);
+    if (retentionDays > 0 && Number.isFinite(committedMs) && committedMs < cutoffMs) {
+      droppedExpired++;
+      return;
+    }
+    if (shouldReplaceCommitRow(commits.get(row.commitSha), row)) {
+      commits.set(row.commitSha, row);
+    }
+  });
+  const droppedCap = enforceCommitCap(commits, maxCommits);
+  const beforeLines = scan.lines;
+  const uniqueShas = commits.size;
+  const bloatedBySize = beforeBytes > maxBytes;
+  const bloatedByDupes = beforeLines >= minLines && beforeLines > Math.max(1, uniqueShas) * maxDupRatio;
+  if (!options.force && !bloatedBySize && !bloatedByDupes) {
+    return {
+      compacted: false,
+      reason: 'below_threshold',
+      beforeBytes,
+      afterBytes: beforeBytes,
+      beforeLines,
+      afterLines: beforeLines,
+      uniqueShas,
+      droppedExpired,
+      droppedCap
+    };
+  }
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const temp = file + '.' + randomUUID() + '.tmp';
+  const payload = [...commits.values()].map((row) => JSON.stringify(row) + '\n').join('');
+  try {
+    writeFileSync(temp, payload, { flag: 'wx', mode: 0o600 });
+    renameSync(temp, file);
+  } finally {
+    try {
+      unlinkSync(temp);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+  provenanceStoreCache.delete(file);
+  const afterBytes = Buffer.byteLength(payload, 'utf8');
+  return {
+    compacted: true,
+    beforeBytes,
+    afterBytes,
+    beforeLines,
+    afterLines: uniqueShas,
+    uniqueShas,
+    droppedExpired,
+    droppedCap
+  };
 }
 
 export function loadProvenanceLaunches(options = {}) {
@@ -510,18 +892,26 @@ function resolveOrcaDecision(commit, row, facts, sourceHost, verifiedConstituent
   return decision && { decision, matchSource: 'orca_worktree_dispatch' };
 }
 
-export function recordRewriteProvenance(pairs, _context = {}, options = {}) {
+export function recordRewriteProvenance(pairs, context = {}, options = {}) {
+  const env = context.env ?? options.env ?? process.env;
+  if (!options.allowEphemeral && (isEphemeralRepoPath(context.worktreePath, env) || isEphemeralRepoPath(context.repoRoot, env))) {
+    return [];
+  }
+  const paths = provenancePaths(options);
   const { commits } = loadProvenanceStore(options);
+  const tail = readTailRows(paths.commits);
   const rewritten = [];
   for (const { oldSha, newSha } of pairs) {
     if (!oldSha || !newSha || oldSha === newSha) continue;
     const prior = commits.get(oldSha);
     if (!prior) continue;
     const row = { ...prior, commitSha: newSha, rewrittenFrom: oldSha, matchSource: 'rewrite_chain' };
+    if (tail.some((existing) => sameCommitRecord(existing, row))) continue;
     rewritten.push(row);
+    tail.push(row);
     commits.set(newSha, row);
   }
-  if (rewritten.length) appendPrivate(provenancePaths(options).commits, rewritten);
+  if (rewritten.length) appendPrivate(paths.commits, rewritten);
   return rewritten;
 }
 
