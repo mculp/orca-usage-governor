@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { statSync, readFileSync } from 'node:fs';
 import { defaultConfig, normalizeConfig, readConfig, saveConfig, writeAtomicState } from '../src/core/config.mjs';
-import { ASTRA, CURSOR_HELIUM, DEEPSEEK_FREE, FABLE, HELIUM, HYDROGEN, NEON, OPUS, SONNET, SOL, LUNA, MODEL_POLICY } from '../src/core/catalog.mjs';
+import { ASTRA, CURSOR_HELIUM, DEEPSEEK_FREE, FABLE, HELIUM, HYDROGEN, NEON, OPUS, OPUS_5_6, SONNET, SONNET_5_6, SOL, LUNA, MODEL_POLICY } from '../src/core/catalog.mjs';
 import { governWorkers, resolveOverride, evaluateQuotas, activeHostCount, modelCounts } from '../src/core/governor.mjs';
 import { evaluateLaunchHook } from '../src/core/launch-hook.mjs';
 import { fixture, session, peer, rates } from './fixtures.mjs';
@@ -153,7 +153,7 @@ test('complex deferral needs an authoritative cross-host cap count', async (t) =
     (await governWorkers({ override: ASTRA + ':max' }, deps)).decision.reason,
     'cross_host_state_unavailable'
   );
-  assert.equal((await governWorkers({}, deps)).decision.selected.id, SONNET);
+  assert.equal((await governWorkers({}, deps)).decision.selected.id, SONNET_5_6);
 });
 
 test('metered accounts, malformed buckets, missing weekly data and stale sources cannot launch', () => {
@@ -289,8 +289,8 @@ test('a pinned host applies the routine model groups to its own quota', async (t
   const { deps } = fixture(t);
   deps.readQuotas = () => ({ claude: rates().claude });
   const request = { selectOnly: true, on: peer, task: { summary: 'Add tests' } };
-  assert.equal((await governWorkers(request, deps)).decision.selected.id, SONNET);
-  assert.equal((await governWorkers({ ...request, preferRemote: true }, deps)).decision.selected.id, SONNET);
+  assert.equal((await governWorkers(request, deps)).decision.selected.id, SONNET_5_6);
+  assert.equal((await governWorkers({ ...request, preferRemote: true }, deps)).decision.selected.id, SONNET_5_6);
 });
 
 test('quality-aware routing gently prefers higher-quality peers without breaking caps, paid brake or overrides', async (t) => {
@@ -563,7 +563,7 @@ test('paidUsage weekly burn-pace damper demotes Codex behind flat-rate peers eve
     return r;
   };
   const codeWithClaude = (await governWorkers({ selectOnly: true, task: { summary: 'Implement parser', fileCount: 5 } }, deps)).decision;
-  assert.equal(codeWithClaude.selected.id, OPUS);
+  assert.equal(codeWithClaude.selected.id, OPUS_5_6);
 
   // Intensive 3D tier: Fable (31% left / 3.3d) beats damped + 1.15x boosted Astra -> selects Fable.
   deps.readQuotas = dampedRates;
@@ -686,7 +686,8 @@ test('Helium-first precedence beats Neon scorecard boost and higher peer runway 
   assert.equal(atBoundary.selected.id, HELIUM);
   assert.equal(atBoundary.heliumPreferred, true);
 
-  // 7a. Graceful failover below heliumMinLeftPct (14% left): Helium-first does not trigger.
+  // 7a. Graceful failover below heliumMinLeftPct (14% left): Helium-first does not trigger;
+  // OPUS (5.5) carries a 1.15x scorecard boost in this fixture so it outranks OPUS_5_6 (1.0x).
   deps.readQuotas = () => healthyAll(86, 7);
   const lowGeminiCode = (await governWorkers({ selectOnly: true, task: { summary: 'Implement module', fileCount: 5 } }, deps)).decision;
   assert.equal(lowGeminiCode.heliumPreferred, false);
@@ -695,11 +696,11 @@ test('Helium-first precedence beats Neon scorecard boost and higher peer runway 
 
   const lowGeminiLight = (await governWorkers({ selectOnly: true, task: { summary: 'Update docs', fileCount: 1 } }, deps)).decision;
   assert.equal(lowGeminiLight.heliumPreferred, false);
-  assert.equal(lowGeminiLight.selected.id, SONNET);
+  assert.equal(lowGeminiLight.selected.id, SONNET_5_6);
 
   const lowGeminiCoord = (await governWorkers({ selectOnly: true, task: { summary: 'Plan rollout', isCoordination: true } }, deps)).decision;
   assert.equal(lowGeminiCoord.heliumPreferred, false);
-  assert.equal(lowGeminiCoord.selected.id, OPUS);
+  assert.equal(lowGeminiCoord.selected.id, OPUS_5_6);
 
   // 7b. Graceful failover when Gemini is unavailable (e.g. remote mini without Antigravity).
   deps.readQuotas = () => {
@@ -730,4 +731,49 @@ test('Helium-first precedence beats Neon scorecard boost and higher peer runway 
   assert.equal(overridden.reason, 'explicit_override');
   assert.equal(overridden.selected.id, NEON);
   assert.equal(overridden.heliumPreferred, false);
+});
+
+test('Claude Opus 5.6 and Sonnet 5.6 catalog entries, cursor variants, allowlists and 5.5 fallbacks work cleanly', async (t) => {
+  const { deps, configFile, env } = fixture(t);
+  assert.equal(OPUS_5_6, 'claude/claude-opus-5-6');
+  assert.equal(SONNET_5_6, 'claude/claude-sonnet-5-6');
+  assert.equal(OPUS, 'claude/claude-opus-5-5');
+  assert.equal(SONNET, 'claude/claude-sonnet-5-5');
+
+  const expectedEfforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+  assert.deepEqual(MODEL_POLICY[OPUS_5_6], {
+    agent: 'claude', model: 'claude-opus-5-6', pool: 'claude', efforts: expectedEfforts, defaultEffort: 'high'
+  });
+  assert.deepEqual(MODEL_POLICY[SONNET_5_6], {
+    agent: 'claude', model: 'claude-sonnet-5-6', pool: 'claude', efforts: expectedEfforts, defaultEffort: 'medium'
+  });
+  assert.deepEqual(MODEL_POLICY['cursor/claude-opus-5-6'], {
+    agent: 'cursor', model: 'claude-opus-5-6', pool: 'cursor', efforts: expectedEfforts, defaultEffort: 'high'
+  });
+  assert.deepEqual(MODEL_POLICY['cursor/claude-sonnet-5-6'], {
+    agent: 'cursor', model: 'claude-sonnet-5-6', pool: 'cursor', efforts: expectedEfforts, defaultEffort: 'high'
+  });
+
+  const defaults = defaultConfig();
+  for (const id of [OPUS_5_6, SONNET_5_6, 'cursor/claude-opus-5-6', 'cursor/claude-sonnet-5-6']) {
+    assert.deepEqual(defaults.policy.allowlistedOverrides[id], expectedEfforts);
+    assert.equal(resolveOverride(id, defaults.policy.allowlistedOverrides).id, id);
+  }
+
+  writeAtomicState(configFile, { policy: { allowlistedOverrides: { [OPUS]: ['medium', 'high'] } } });
+  const migrated = readConfig(env);
+  for (const id of [OPUS_5_6, SONNET_5_6, 'cursor/claude-opus-5-6', 'cursor/claude-sonnet-5-6']) {
+    assert.deepEqual(migrated.policy.allowlistedOverrides[id], expectedEfforts);
+  }
+  assert.deepEqual(migrated.policy.allowlistedOverrides[OPUS], ['medium', 'high']);
+
+  // Fallback from 5.6 to 5.5 when 5.6 is paused.
+  deps.readQuotas = () => ({ claude: rates().claude });
+  deps.config = { policy: { pausedModels: [OPUS_5_6, SONNET_5_6] } };
+  const codeFallback = (await governWorkers({ selectOnly: true, task: { summary: 'Implement module', fileCount: 5 } }, deps)).decision;
+  assert.equal(codeFallback.selected.id, OPUS);
+  assert.equal(codeFallback.selected.effort, 'medium');
+  const lightFallback = (await governWorkers({ selectOnly: true, task: { summary: 'Small doc fix', fileCount: 1 } }, deps)).decision;
+  assert.equal(lightFallback.selected.id, SONNET);
+  assert.equal(lightFallback.selected.effort, 'medium');
 });

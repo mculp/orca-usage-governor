@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { ASTRA, FABLE, HELIUM, OPUS, SOL } from '../src/core/catalog.mjs';
+import { ASTRA, DEEPSEEK_FREE, FABLE, HELIUM, OPUS, OPUS_5_6, SOL, SONNET_5_6 } from '../src/core/catalog.mjs';
 import { abTestDefaults, defaultConfig, normalizeConfig } from '../src/core/config.mjs';
 import { governWorkers } from '../src/core/governor.mjs';
 import { runLauncher } from '../src/core/launcher.mjs';
@@ -711,4 +711,312 @@ test('abLanes alternate 50/50 unskewed by lane_primary launches while QA and cod
   assert.equal(normal.selected.effort, 'high');
   assert.equal(normal.heliumPreferred, true);
   assert.equal(normal.abExperiment, undefined);
+});
+
+function multiAbConfig() {
+  return {
+    policy: {
+      jevEnabled: false,
+      preferHeliumWorkers: true,
+      heliumMinLeftPct: 15,
+      modelConcurrencyCaps: { [FABLE]: 1, [ASTRA]: 1, [OPUS_5_6]: 1 },
+      abTest: { ...abTestDefaults, arms: [...abTestDefaults.arms], tiers: [...abTestDefaults.tiers], enabled: false },
+      abExperiments: [
+        {
+          enabled: true,
+          id: 'opus56-vs-astra-v1',
+          arms: [`${OPUS_5_6}:high`, `${ASTRA}:max`],
+          tiers: ['gpt_routine'],
+          abLanes: ['high-craft', 'architecture', 'visual', 'diorama'],
+          maxCodexWeeklyUsedPct: 80,
+          minClaudeWeeklyLeftPct: 20
+        },
+        {
+          enabled: true,
+          id: 'sonnet56-vs-helium-v1',
+          arms: [`${SONNET_5_6}:medium`, `${HELIUM}:high`],
+          tiers: ['gpt_routine'],
+          autoApplyTiers: ['gpt_routine'],
+          abLanes: ['coding', 'code', 'standard-coding', 'feature', 'bugfix'],
+          minClaudeWeeklyLeftPct: 25,
+          minGeminiWeeklyLeftPct: 15
+        },
+        {
+          enabled: true,
+          id: 'fable-vs-astra-v1',
+          arms: [`${ASTRA}:max`, `${FABLE}:max`],
+          tiers: ['fable_complex'],
+          lanePrimaryArms: { '3d': `${ASTRA}:max`, fighter: `${ASTRA}:max`, meshy: `${ASTRA}:max`, prop: `${ASTRA}:max` },
+          abLanes: ['shader'],
+          defaultArm: `${ASTRA}:max`,
+          maxCodexWeeklyUsedPct: 80,
+          minFableWeeklyLeftPct: 5
+        }
+      ]
+    }
+  };
+}
+
+function multiRates(at, { codexWeeklyUsed = 40, claudeWeeklyUsed = 40, fableWeeklyUsed = 40, geminiWeeklyUsed = 30, includeGemini = true } = {}) {
+  const rates = {
+    codex: {
+      extraUsage: { enabled: true },
+      session: makeBucket(at, 10, 0.15),
+      weekly: makeBucket(at, codexWeeklyUsed, 6.5)
+    },
+    claude: {
+      session: makeBucket(at, 10, 0.15),
+      weekly: makeBucket(at, claudeWeeklyUsed, 3.3),
+      fableWeekly: makeBucket(at, fableWeeklyUsed, 3.3)
+    }
+  };
+  if (includeGemini) {
+    rates.antigravity = {
+      buckets: [
+        { id: 'gemini-5h', ...makeBucket(at, 10, 0.15) },
+        { id: 'gemini-weekly', ...makeBucket(at, geminiWeeklyUsed, 3.0) }
+      ]
+    };
+  }
+  return rates;
+}
+
+test('policy.abExperiments validates multi-experiment configs and strips them from public snapshots', () => {
+  assert.deepEqual(defaultConfig().policy.abExperiments, []);
+  const normalized = normalizeConfig(multiAbConfig());
+  assert.equal(normalized.policy.abExperiments.length, 3);
+  assert.deepEqual(normalized.policy.abExperiments[1].excludeOrigins, ['qa']);
+  assert.equal(normalized.policy.abExperiments[0].minClaudeWeeklyLeftPct, 20);
+  assert.equal(normalized.policy.abExperiments[1].minGeminiWeeklyLeftPct, 15);
+
+  for (const invalid of [
+    'not-an-array',
+    [{ id: 'dup-exp', arms: [`${OPUS_5_6}:high`, `${ASTRA}:max`] }, { id: 'dup-exp', arms: [`${SONNET_5_6}:medium`, `${HELIUM}:high`] }],
+    [{ id: 'bad-claude', minClaudeWeeklyLeftPct: 101 }],
+    [{ id: 'bad-gemini', minGeminiWeeklyLeftPct: -1 }],
+    [{ id: 'bad-auto', autoApplyTiers: ['unknown'] }],
+    [{ id: 'bad-origin', excludeOrigins: ['bad origin'] }]
+  ]) {
+    assert.throws(() => normalizeConfig({ policy: { abExperiments: invalid } }), /Invalid governor configuration/);
+  }
+
+  const safeSnap = sanitizePublicSnapshot(
+    {
+      generatedAt: '2026-01-03T12:00:00Z',
+      revision: 1,
+      abExperiments: normalized.policy.abExperiments,
+      hosts: [{ id: 'local', label: 'primary', online: true }],
+      projects: [],
+      commits: []
+    },
+    { publicProjects: ['github:example/public-app'], now: Date.parse('2026-01-03T12:00:00Z') }
+  );
+  const text = JSON.stringify(safeSnap);
+  assert.ok(!text.includes('abExperiments'));
+  assert.ok(!text.includes('opus56-vs-astra-v1'));
+  assert.ok(!text.includes('sonnet56-vs-helium-v1'));
+});
+
+test('opus56-vs-astra-v1 alternates 50/50 on high-craft lanes and enforces caps and quota floors', async (t) => {
+  const { deps, env } = fixture(t);
+  const at = deps.now();
+  deps.config = multiAbConfig();
+  deps.readQuotas = () => multiRates(at);
+
+  // Match all 4 lanes to opus56-vs-astra-v1 even without --ab-test.
+  for (const lane of ['high-craft', 'architecture', 'visual', 'diorama']) {
+    const d = (await governWorkers({ selectOnly: true, abLane: lane, task: { summary: `Work on ${lane}`, fileCount: 5 } }, deps)).decision;
+    assert.equal(d.abExperiment.id, 'opus56-vs-astra-v1');
+    assert.equal(d.selected.id, OPUS_5_6);
+    assert.equal(d.selected.effort, 'high');
+    assert.equal(d.heliumPreferred, false);
+  }
+
+  // Alternate 50/50: Opus 5.6 -> Astra -> Opus 5.6
+  recordAbLaunch({ timestamp: '2026-01-03T01:00:00Z', experimentId: 'opus56-vs-astra-v1', arm: `${OPUS_5_6}:high`, lane: 'high-craft' }, { env, now: deps.now });
+  const second = (await governWorkers({ selectOnly: true, abLane: 'architecture', task: { summary: 'System design', fileCount: 6 } }, deps)).decision;
+  assert.equal(second.abExperiment.id, 'opus56-vs-astra-v1');
+  assert.equal(second.selected.id, ASTRA);
+  assert.equal(second.selected.effort, 'max');
+  assert.equal(second.abExperiment.fallbackReason, null);
+
+  // Concurrency cap 1 on Astra fails over to Opus 5.6.
+  deps.readWorkers = () => [
+    { dispatchId: 'ctx_astra_busy', taskId: 'task_a', agent: 'codex', model: 'gpt-6.3-astra', state: 'running', workspace: '/other' }
+  ];
+  const astraCapped = (await governWorkers({ selectOnly: true, abLane: 'visual', task: { summary: 'Visual pass', fileCount: 4 } }, deps)).decision;
+  assert.equal(astraCapped.selected.id, OPUS_5_6);
+  assert.equal(astraCapped.abExperiment.fallbackReason, 'arm_concurrency_capped');
+
+  // Concurrency cap 1 on Opus 5.6 fails over to Astra.
+  recordAbLaunch({ timestamp: '2026-01-03T02:00:00Z', experimentId: 'opus56-vs-astra-v1', arm: `${ASTRA}:max`, lane: 'architecture' }, { env, now: deps.now });
+  deps.readWorkers = () => [
+    { dispatchId: 'ctx_opus_busy', taskId: 'task_o', agent: 'claude', model: 'claude-opus-5-6', state: 'running', workspace: '/other' }
+  ];
+  const opusCapped = (await governWorkers({ selectOnly: true, abLane: 'diorama', task: { summary: 'Diorama scene', fileCount: 5 } }, deps)).decision;
+  assert.equal(opusCapped.selected.id, ASTRA);
+  assert.equal(opusCapped.abExperiment.fallbackReason, 'arm_concurrency_capped');
+
+  // Codex > 80% used blocks Astra and fails over to Opus 5.6.
+  deps.readWorkers = () => [];
+  deps.readQuotas = () => multiRates(at, { codexWeeklyUsed: 81, claudeWeeklyUsed: 50 });
+  const codexGuarded = (
+    await governWorkers({ selectOnly: true, abLane: 'high-craft', task: { summary: 'High craft task', fileCount: 5 } }, {
+      ...deps,
+      abLaunches: [{ type: 'launch', timestamp: '2026-01-03T01:00:00Z', experimentId: 'opus56-vs-astra-v1', arm: `${OPUS_5_6}:high`, lane: 'high-craft' }]
+    })
+  ).decision;
+  assert.equal(codexGuarded.selected.id, OPUS_5_6);
+  assert.equal(codexGuarded.abExperiment.fallbackReason, 'arm_quota_guard');
+
+  // Claude weeklyLeftPct < 20% (81% used -> 19% left) blocks Opus 5.6 and fails over to Astra.
+  deps.readQuotas = () => multiRates(at, { codexWeeklyUsed: 40, claudeWeeklyUsed: 81 });
+  const claudeGuarded = (
+    await governWorkers({ selectOnly: true, abLane: 'high-craft', task: { summary: 'High craft task', fileCount: 5 } }, { ...deps, abLaunches: [] })
+  ).decision;
+  assert.equal(claudeGuarded.selected.id, ASTRA);
+  assert.equal(claudeGuarded.abExperiment.fallbackReason, 'arm_quota_guard');
+
+  // Both blocked -> strictly defers.
+  deps.readQuotas = () => multiRates(at, { codexWeeklyUsed: 85, claudeWeeklyUsed: 85 });
+  const deferred = (await governWorkers({ selectOnly: true, abLane: 'high-craft', task: { summary: 'High craft task', fileCount: 5 } }, deps)).decision;
+  assert.equal(deferred.action, 'deferred');
+  assert.equal(deferred.deferral.substituteAllowed, false);
+});
+
+test('sonnet56-vs-helium-v1 auto-applies to coding, beats preferHeliumWorkers, enforces floors and isolates counts', async (t) => {
+  const { deps, env } = fixture(t);
+  const at = deps.now();
+  deps.config = multiAbConfig();
+  deps.readQuotas = () => multiRates(at);
+
+  // Seed unrelated launches in other experiments + a legacy row with no experimentId.
+  recordAbLaunch({ timestamp: '2026-01-03T01:00:00Z', experimentId: 'opus56-vs-astra-v1', arm: `${OPUS_5_6}:high`, lane: 'high-craft' }, { env, now: deps.now });
+  recordAbLaunch({ timestamp: '2026-01-03T01:10:00Z', experimentId: 'fable-vs-astra-v1', arm: `${ASTRA}:max`, lane: 'shader' }, { env, now: deps.now });
+
+  // Unlabeled gpt_routine coding auto-applies sonnet56-vs-helium-v1 and selects Sonnet 5.6 despite preferHeliumWorkers=true!
+  const first = (await governWorkers({ selectOnly: true, task: { summary: 'Implement feature parser', fileCount: 3 } }, deps)).decision;
+  assert.equal(first.abExperiment.id, 'sonnet56-vs-helium-v1');
+  assert.equal(first.selected.id, SONNET_5_6);
+  assert.equal(first.selected.effort, 'medium');
+  assert.equal(first.heliumPreferred, false);
+  assert.deepEqual(first.abExperiment.counts, { [`${SONNET_5_6}:medium`]: 0, [`${HELIUM}:high`]: 0 });
+
+  // Persist first launch and verify second alternates to Helium high.
+  recordAbLaunch({ timestamp: '2026-01-03T02:00:00Z', experimentId: 'sonnet56-vs-helium-v1', decisionId: 'dec_s1', dispatchId: 'ctx_s1', arm: `${SONNET_5_6}:medium`, lane: 'coding' }, { env, now: deps.now });
+  const second = (await governWorkers({ selectOnly: true, abLane: 'coding', task: { summary: 'Fix bug in parser', fileCount: 2 } }, deps)).decision;
+  assert.equal(second.abExperiment.id, 'sonnet56-vs-helium-v1');
+  assert.equal(second.selected.id, HELIUM);
+  assert.equal(second.selected.effort, 'high');
+
+  // Claude weeklyLeftPct < 25% (76% used -> 24% left) blocks Sonnet 5.6 -> falls back to Helium!
+  deps.readQuotas = () => multiRates(at, { claudeWeeklyUsed: 76, geminiWeeklyUsed: 30 });
+  const lowClaude = (
+    await governWorkers({ selectOnly: true, task: { summary: 'Implement module', fileCount: 3 } }, { ...deps, abLaunches: [] })
+  ).decision;
+  assert.equal(lowClaude.abExperiment.id, 'sonnet56-vs-helium-v1');
+  assert.equal(lowClaude.selected.id, HELIUM);
+  assert.equal(lowClaude.abExperiment.fallbackReason, 'arm_quota_guard');
+
+  // Gemini effectiveLeftPct < 15% (86% used -> 14% left) blocks Helium -> falls back to Sonnet 5.6!
+  deps.readQuotas = () => multiRates(at, { claudeWeeklyUsed: 30, geminiWeeklyUsed: 86 });
+  const lowGemini = (
+    await governWorkers({ selectOnly: true, task: { summary: 'Implement module', fileCount: 3 } }, deps)
+  ).decision;
+  assert.equal(lowGemini.abExperiment.id, 'sonnet56-vs-helium-v1');
+  assert.equal(lowGemini.selected.id, SONNET_5_6);
+  assert.equal(lowGemini.abExperiment.fallbackReason, 'arm_quota_guard');
+
+  // Host without Gemini (e.g. mini) fails over to Sonnet 5.6 with arm_unavailable.
+  deps.readQuotas = () => multiRates(at, { claudeWeeklyUsed: 30, includeGemini: false });
+  const noGemini = (
+    await governWorkers({ selectOnly: true, task: { summary: 'Implement module', fileCount: 3 } }, deps)
+  ).decision;
+  assert.equal(noGemini.abExperiment.id, 'sonnet56-vs-helium-v1');
+  assert.equal(noGemini.selected.id, SONNET_5_6);
+  assert.equal(noGemini.abExperiment.fallbackReason, 'arm_unavailable');
+
+  // Guardrails: QA origin/kind NEVER enter any experiment or fable_complex!
+  deps.readQuotas = () => multiRates(at);
+  for (const qaReq of [
+    { selectOnly: true, origin: 'qa', task: { summary: 'Run QA checks', fileCount: 2 } },
+    { selectOnly: true, origin: 'qa', abTest: true, abLane: 'high-craft', task: { summary: 'QA check', needs3d: true } },
+    { selectOnly: true, origin: 'qa', abExperimentId: 'opus56-vs-astra-v1', task: { summary: 'QA check', fileCount: 2 } },
+    { selectOnly: true, origin: 'builder', task: { summary: 'QA playtest', kind: 'qa', fileCount: 2 } }
+  ]) {
+    const qaDecision = (await governWorkers(qaReq, deps)).decision;
+    assert.equal(qaDecision.selected.id, HELIUM);
+    assert.equal(qaDecision.abExperiment, undefined);
+  }
+
+  // --fast stays on $0 DeepSeek Free.
+  const fastDecision = (
+    await governWorkers({ selectOnly: true, fast: true, task: { summary: 'Quick blurb' } }, { ...deps, opencodeAvailable: true })
+  ).decision;
+  assert.equal(fastDecision.selected.id, DEEPSEEK_FREE);
+  assert.equal(fastDecision.abExperiment, undefined);
+
+  // Unlabeled --needs-3d and --ab-lane 3d stay Astra-primary via fable-vs-astra-v1; shader alternates.
+  const unlabeled3d = (await governWorkers({ selectOnly: true, task: { summary: 'Build mesh', needs3d: true } }, deps)).decision;
+  assert.equal(unlabeled3d.abExperiment.id, 'fable-vs-astra-v1');
+  assert.equal(unlabeled3d.abExperiment.mode, 'default_primary');
+  assert.equal(unlabeled3d.selected.id, ASTRA);
+
+  const lane3d = (await governWorkers({ selectOnly: true, abLane: '3d', task: { summary: 'Build mesh', needs3d: true } }, deps)).decision;
+  assert.equal(lane3d.abExperiment.id, 'fable-vs-astra-v1');
+  assert.equal(lane3d.abExperiment.mode, 'lane_primary');
+  assert.equal(lane3d.selected.id, ASTRA);
+
+  const laneShader = (await governWorkers({ selectOnly: true, abLane: 'shader', task: { summary: 'Tune shader', needs3d: true } }, deps)).decision;
+  assert.equal(laneShader.abExperiment.id, 'fable-vs-astra-v1');
+  assert.equal(laneShader.selected.id, FABLE); // 1 Astra shader launch seeded above!
+
+  // Explicit --experiment targets exact experiment regardless of lane.
+  const explicitExp = (await governWorkers({ selectOnly: true, abExperimentId: 'opus56-vs-astra-v1', task: { summary: 'Targeted task', fileCount: 2 } }, deps)).decision;
+  assert.equal(explicitExp.abExperiment.id, 'opus56-vs-astra-v1');
+  assert.equal(explicitExp.selected.id, ASTRA); // 1 Opus 5.6 launch seeded above!
+
+  // --no-ab-test opts out cleanly.
+  const optedOut = (await governWorkers({ selectOnly: true, noAbTest: true, task: { summary: 'Regular coding', fileCount: 3 } }, deps)).decision;
+  assert.equal(optedOut.abExperiment, undefined);
+  assert.equal(optedOut.selected.id, HELIUM);
+  assert.equal(optedOut.heliumPreferred, true);
+
+  // CLI: ab record infers experimentId from matching launch row; ab status & ab report support multi-experiment & --all.
+  const recOut = await runAb(['record', '--dispatch', 'ctx_s1', '--verdict', 'pass', '--quality', '5', '--first-pass', 'true', '--json'], { env, config: deps.config });
+  assert.equal(recOut.exitCode, 0);
+  assert.equal(recOut.result.experimentId, 'sonnet56-vs-helium-v1');
+  assert.equal(recOut.result.arm, `${SONNET_5_6}:medium`);
+
+  const multiStatus = await runAb(['status', '--json'], { env, config: deps.config });
+  assert.equal(multiStatus.exitCode, 0);
+  assert.equal(multiStatus.result.experiments.length, 3);
+  assert.deepEqual(
+    multiStatus.result.experiments.map((e) => e.id),
+    ['opus56-vs-astra-v1', 'sonnet56-vs-helium-v1', 'fable-vs-astra-v1']
+  );
+  const multiStatusText = await runAb(['status'], { env, config: deps.config });
+  assert.match(multiStatusText.line, /opus56-vs-astra-v1/);
+  assert.match(multiStatusText.line, /sonnet56-vs-helium-v1/);
+  assert.match(multiStatusText.line, /Claude >= 25% left, Gemini >= 15% left/);
+  assert.match(multiStatusText.line, /Auto-apply tiers: gpt_routine/);
+
+  const multiReport = await runAb(['report', '--all', '--json'], { env, config: deps.config });
+  assert.equal(multiReport.exitCode, 0);
+  assert.equal(multiReport.result.experiments.length, 3);
+
+  const singleReport = await runAb(['report', '--experiment', 'sonnet56-vs-helium-v1', '--json'], { env, config: deps.config });
+  assert.equal(singleReport.result.experimentId, 'sonnet56-vs-helium-v1');
+  assert.equal(singleReport.result.totalOutcomes, 1);
+
+  // Local feed GET /api/ab returns multi-experiment reports when >1 enabled, and supports ?experiment= filter.
+  const feed = await startFeedServer({ ...deps.config }, { port: 0, env, readHealth: () => ({ freeDiskGib: 50, memoryFreePct: 50, swapUsedGib: 0 }) });
+  t.after(() => feed.close());
+  const baseUrl = `http://${feed.address.address}:${feed.address.port}`;
+  const abRes = await (await fetch(`${baseUrl}/api/ab`)).json();
+  assert.equal(abRes.experiments.length, 3);
+  const filteredAb = await (await fetch(`${baseUrl}/api/ab?experiment=sonnet56-vs-helium-v1`)).json();
+  assert.equal(filteredAb.experimentId, 'sonnet56-vs-helium-v1');
+  const snapRes = await (await fetch(`${baseUrl}/api/snapshot`)).json();
+  assert.equal(snapRes.abExperiments, undefined);
 });

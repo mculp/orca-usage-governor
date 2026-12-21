@@ -13,8 +13,10 @@ import {
   LUNA,
   NEON,
   OPUS,
+  OPUS_5_6,
   SOL,
   SONNET,
+  SONNET_5_6,
   canonicalModel
 } from './catalog.mjs';
 import { normalizeConfig, readConfig, record, runtimePaths, scorecardDefaults, writePrivate } from './config.mjs';
@@ -127,13 +129,13 @@ export function classifyTierGroup(tier, modelId) {
     return 'orchestrator';
   }
   if (
-    [OPUS, SOL, HELIUM, CURSOR_HELIUM, NEON].includes(normalizedModel) ||
+    [OPUS, OPUS_5_6, 'cursor/claude-opus-5-6', SOL, HELIUM, CURSOR_HELIUM, NEON].includes(normalizedModel) ||
     /(?:^|[-/])(?:opus|sol|helium|neon|carbon)(?:[-.]|$)/i.test(normalizedModel)
   ) {
     return 'code';
   }
   if (
-    [SONNET, HYDROGEN, LUNA, CURSOR].includes(normalizedModel) ||
+    [SONNET, SONNET_5_6, 'cursor/claude-sonnet-5-6', HYDROGEN, LUNA, CURSOR].includes(normalizedModel) ||
     /(?:^|[-/])(?:sonnet|hydrogen|luna|haiku|terra|cursor|default)(?:[-.]|$)/i.test(normalizedModel)
   ) {
     return 'light';

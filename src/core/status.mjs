@@ -13,7 +13,7 @@ import {
   readGovernorState
 } from './fleet.mjs';
 import { healthReason, healthWarning, hostLimits } from './health.mjs';
-import { getAbStatus } from './ab-test.mjs';
+import { getAbStatus, getAllAbStatuses } from './ab-test.mjs';
 import { hasCredential, hostRef } from './privacy.mjs';
 import { evaluateQuotas } from './quotas.mjs';
 
@@ -164,10 +164,12 @@ export async function status(dependencies = {}) {
     preferHeliumWorkers,
     heliumMinLeftPct,
     localOffloadThreshold,
-    abTest
+    abTest,
+    abExperiments
   } = config.policy;
   const env = dependencies.env ?? process.env;
   const abSummary = getAbStatus({ config, env });
+  const abExperimentSummaries = getAllAbStatuses({ config, env });
   return {
     refreshedAt,
     hosts,
@@ -190,8 +192,13 @@ export async function status(dependencies = {}) {
       lastArm: abSummary.lastArm,
       nextArm: abSummary.nextArm,
       maxCodexWeeklyUsedPct: abSummary.maxCodexWeeklyUsedPct,
-      minFableWeeklyLeftPct: abSummary.minFableWeeklyLeftPct
+      minFableWeeklyLeftPct: abSummary.minFableWeeklyLeftPct,
+      minClaudeWeeklyLeftPct: abSummary.minClaudeWeeklyLeftPct,
+      minGeminiWeeklyLeftPct: abSummary.minGeminiWeeklyLeftPct,
+      autoApplyTiers: abSummary.autoApplyTiers,
+      excludeOrigins: abSummary.excludeOrigins
     },
+    ...(abExperiments.length ? { abExperiments: abExperimentSummaries } : {}),
     policy: {
       hookMode,
       jevEnabled,
@@ -203,6 +210,7 @@ export async function status(dependencies = {}) {
       defaultPairedHost,
       localOffloadThreshold,
       abTest,
+      abExperiments,
       modelRedirects: Object.fromEntries(
         Object.entries(modelRedirects).map(([id, { target, effort }]) => [id, effort ? { target, effort } : { target }])
       )

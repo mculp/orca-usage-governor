@@ -15,8 +15,10 @@ import {
   LUNA,
   NEON,
   OPUS,
+  OPUS_5_6,
   SOL,
-  SONNET
+  SONNET,
+  SONNET_5_6
 } from '../src/core/catalog.mjs';
 import { defaultConfig, normalizeConfig, runtimePaths, saveConfig } from '../src/core/config.mjs';
 import { askJev, governWorkers } from '../src/core/governor.mjs';
@@ -116,6 +118,9 @@ test('tier bucketing covers all five owner tiers and splits gpt_routine into cod
   assert.equal(classifyTierGroup(null, ASTRA), 'intensive_3d');
   assert.equal(classifyTierGroup('neon_coord', NEON), 'orchestrator');
   assert.equal(classifyTierGroup('gpt_routine', OPUS), 'code');
+  assert.equal(classifyTierGroup('gpt_routine', OPUS_5_6), 'code');
+  assert.equal(classifyTierGroup(null, OPUS_5_6), 'code');
+  assert.equal(classifyTierGroup(null, 'cursor/claude-opus-5-6'), 'code');
   assert.equal(classifyTierGroup('gpt_routine', SOL), 'code');
   assert.equal(classifyTierGroup('gpt_routine', HELIUM), 'code');
   assert.equal(classifyTierGroup('gpt_routine', CURSOR_HELIUM), 'code');
@@ -125,6 +130,9 @@ test('tier bucketing covers all five owner tiers and splits gpt_routine into cod
   assert.equal(classifyTierGroup(null, HELIUM), 'code');
   assert.equal(classifyTierGroup(null, CURSOR_HELIUM), 'code');
   assert.equal(classifyTierGroup('gpt_routine', SONNET), 'light');
+  assert.equal(classifyTierGroup('gpt_routine', SONNET_5_6), 'light');
+  assert.equal(classifyTierGroup(null, SONNET_5_6), 'light');
+  assert.equal(classifyTierGroup(null, 'cursor/claude-sonnet-5-6'), 'light');
   assert.equal(classifyTierGroup('gpt_routine', HYDROGEN), 'light');
   assert.equal(classifyTierGroup('gpt_routine', LUNA), 'light');
   assert.equal(classifyTierGroup('fast_inference', DEEPSEEK_FREE), 'fast_inference');

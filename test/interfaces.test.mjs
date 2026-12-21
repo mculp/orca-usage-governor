@@ -170,7 +170,7 @@ test('MCP select checks the target account and never launches', async (t) => {
   };
   const decision = await callTool('governor_select', { summary: 'Routine edits', on: peer }, deps);
   assert.equal(decision.host, peer);
-  assert.equal(decision.selected.id, 'claude/claude-sonnet-5-5');
+  assert.equal(decision.selected.id, 'claude/claude-sonnet-5-6');
   assert.deepEqual(seen, [peer]);
   assert(!launches.length);
 });

@@ -12,9 +12,11 @@ import {
   NEON,
   HYDROGEN,
   SONNET,
+  SONNET_5_6,
   DEEPSEEK_FREE,
   SOL,
   OPUS,
+  OPUS_5_6,
   CURSOR,
   LUNA,
   MODEL_POLICY,
@@ -28,7 +30,7 @@ import {
 import { askJev, NO_JEV, localTier, isUnsafeJevResponse } from './jev.mjs';
 import { healthReason, healthWarning, hostLimits } from './health.mjs';
 import { evaluateQuotas } from './quotas.mjs';
-import { chooseAbArm, sanitizeAbSlug } from './ab-test.mjs';
+import { chooseAbArm, resolveAbExperiment, sanitizeAbSlug } from './ab-test.mjs';
 import { buildJevQualityHint, lookupScorecardMultiplier, readScorecardCache } from './scorecard.mjs';
 import { resolveLaunchCaller } from '../feed/orca-db.js';
 import { sanitizeOverrideReason } from '../provenance.js';
@@ -70,6 +72,7 @@ const newTree = (request) => ['new-child', 'new-top-level'].includes(request.wor
 function preferences(tier, heavyCoding) {
   const code = [
     tuple(HELIUM, 'high'),
+    tuple(OPUS_5_6, 'medium'),
     tuple(OPUS, 'medium'),
     tuple(SOL, 'xhigh'),
     tuple(NEON, 'high'),
@@ -77,6 +80,7 @@ function preferences(tier, heavyCoding) {
   ];
   const light = [
     tuple(HELIUM, 'high'),
+    tuple(SONNET_5_6, 'medium'),
     tuple(SONNET, 'medium'),
     tuple(HYDROGEN, 'high'),
     tuple(CURSOR_HELIUM, 'high')
@@ -85,7 +89,14 @@ function preferences(tier, heavyCoding) {
   if (tier === 'fable_complex') return [[tuple(FABLE, 'max'), tuple(ASTRA, 'max')]];
   if (tier === 'neon_coord') {
     return [
-      [tuple(HELIUM, 'high'), tuple(NEON, 'high'), tuple(OPUS, 'medium'), tuple(SOL, 'xhigh'), tuple(CURSOR_HELIUM, 'high')],
+      [
+        tuple(HELIUM, 'high'),
+        tuple(NEON, 'high'),
+        tuple(OPUS_5_6, 'medium'),
+        tuple(OPUS, 'medium'),
+        tuple(SOL, 'xhigh'),
+        tuple(CURSOR_HELIUM, 'high')
+      ],
       cursor
     ];
   }
@@ -93,7 +104,7 @@ function preferences(tier, heavyCoding) {
     return [
       [tuple(DEEPSEEK_FREE)],
       [tuple(HELIUM, 'high')],
-      [tuple(SONNET, 'medium')],
+      [tuple(SONNET_5_6, 'medium'), tuple(SONNET, 'medium')],
       [tuple(HYDROGEN, 'high')],
       [tuple(LUNA, 'medium')]
     ];
@@ -101,7 +112,7 @@ function preferences(tier, heavyCoding) {
   if (heavyCoding >= 0.6) {
     return [
       code,
-      [tuple(SONNET, 'high')],
+      [tuple(SONNET_5_6, 'high'), tuple(SONNET, 'high')],
       [tuple(HYDROGEN, 'high')],
       [tuple(LUNA, 'high')],
       cursor
@@ -268,7 +279,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
     String(request.origin || '').trim().toLowerCase() === 'qa' ||
     String(request.task?.kind || '').trim().toLowerCase() === 'qa';
   const ignoredNeeds3d = isQaLaunch && request.task?.needs3d === true;
-  const ignoredAbTest = isQaLaunch && request.abTest === true;
+  const ignoredAbTest = isQaLaunch && (request.abTest === true || Boolean(request.abExperimentId));
   const effectiveNeeds3d = ignoredNeeds3d ? false : request.task?.needs3d === true;
   const cleared = { ...request.task };
   if (ignoredNeeds3d) cleared.needs3d = false;
@@ -532,10 +543,20 @@ export async function governWorkers(request = {}, dependencies = {}) {
   if (isUnsafeJevResponse(jev.fallbackReason)) return { leases, decision: blocked('jev_rejected', jev.fallbackReason) };
   if (tier === 'script') return { leases, decision: blocked('script', 'prefer_script') };
   const heavy = jev.fallbackReason ? Number(request.task?.fileCount >= 4) : jev.heavyCoding;
-  const abConfig = policy.abTest;
-  const abArms = abConfig?.arms?.map((spec) => resolveOverride(spec)).filter(Boolean) ?? [];
   const abExplicit = !isQaLaunch && request.abTest === true;
   const safeAbLane = sanitizeAbSlug(request.abLane, 48, env);
+  const abConfig = resolveAbExperiment(policy, {
+    tier,
+    origin: request.origin,
+    isQaLaunch,
+    abExplicit,
+    abLane: safeAbLane,
+    abExperimentId: request.abExperimentId,
+    override,
+    noAbTest: request.noAbTest === true,
+    env
+  });
+  const abArms = abConfig?.arms?.map((spec) => resolveOverride(spec)).filter(Boolean) ?? [];
   const lanePrimarySpec =
     safeAbLane && Object.hasOwn(abConfig?.lanePrimaryArms ?? {}, safeAbLane)
       ? abConfig.lanePrimaryArms[safeAbLane]
@@ -550,17 +571,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
     effectivePrimary && !abArms.some((arm) => arm.id === effectivePrimary.id && arm.effort === effectivePrimary.effort)
       ? [effectivePrimary, ...abArms]
       : abArms;
-  const abTierMatch =
-    Boolean(abConfig?.enabled) &&
-    !isQaLaunch &&
-    Array.isArray(abConfig?.tiers) &&
-    abConfig.tiers.includes(tier);
-  const abActive =
-    !override &&
-    !isQaLaunch &&
-    request.noAbTest !== true &&
-    effectiveAbArms.length >= 2 &&
-    (abExplicit || abTierMatch);
+  const abActive = Boolean(abConfig && effectiveAbArms.length >= 2);
   const targetTierGroup =
     tier === 'fable_complex'
       ? 'intensive_3d'
@@ -833,7 +844,8 @@ const commonOptions = {
   'ab-test': { type: 'boolean' },
   'no-ab-test': { type: 'boolean' },
   'ab-lane': { type: 'string' },
-  'ab-pair': { type: 'string' }
+  'ab-pair': { type: 'string' },
+  experiment: { type: 'string' }
 };
 
 export function parseGovernorArgs(argv, extraOptions = {}, { selectOnly = false } = {}) {
@@ -883,6 +895,7 @@ export function parseGovernorArgs(argv, extraOptions = {}, { selectOnly = false 
     noAbTest: values['no-ab-test'] === true ? true : undefined,
     abLane: values['ab-lane'],
     abPair: values['ab-pair'],
+    abExperimentId: values.experiment,
     task: {
       summary: values.summary,
       title: values.title,

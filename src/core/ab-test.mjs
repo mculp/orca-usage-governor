@@ -30,6 +30,116 @@ const ROUND2 = (value) => Math.round(value * 100) / 100;
 export const abExperimentsFile = (options = {}, env = process.env) =>
   resolve(runtimePaths(options, env).abFile);
 
+const hasValidExperimentArms = (exp) =>
+  Array.isArray(exp?.arms) && exp.arms.map((spec) => resolveOverride(spec)).filter(Boolean).length >= 2;
+
+export function allConfiguredExperiments(policy) {
+  const seen = new Set();
+  const result = [];
+  for (const exp of [...(Array.isArray(policy?.abExperiments) ? policy.abExperiments : []), ...(policy?.abTest ? [policy.abTest] : [])]) {
+    if (!exp || !exp.id || seen.has(exp.id)) continue;
+    seen.add(exp.id);
+    result.push(exp);
+  }
+  return result;
+}
+
+export function enabledAbExperiments(policy) {
+  return allConfiguredExperiments(policy).filter((exp) => exp.enabled === true);
+}
+
+export function findAbExperimentConfig(policy, experimentId) {
+  if (experimentId) {
+    const match = allConfiguredExperiments(policy).find((exp) => exp.id === experimentId);
+    if (match) return match;
+  }
+  return policy?.abTest ?? abTestDefaults;
+}
+
+export function resolveAbExperiment(
+  policy,
+  {
+    tier = null,
+    origin = null,
+    isQaLaunch = false,
+    abExplicit = false,
+    abLane = null,
+    abExperimentId = null,
+    override = null,
+    noAbTest = false,
+    env = process.env
+  } = {}
+) {
+  if (override || isQaLaunch || noAbTest) return null;
+  const enabled = enabledAbExperiments(policy);
+  const all = allConfiguredExperiments(policy);
+  const safeId = sanitizeAbSlug(abExperimentId, 80, env);
+  const safeLane = sanitizeAbSlug(abLane, 48, env);
+  const normOrigin = typeof origin === 'string' ? origin.trim().toLowerCase() : '';
+  const isExcludedOrigin = (exp) => {
+    const excluded = Array.isArray(exp?.excludeOrigins)
+      ? exp.excludeOrigins.map((v) => String(v).trim().toLowerCase())
+      : [];
+    return Boolean(normOrigin && excluded.includes(normOrigin));
+  };
+
+  // 1. Explicit --experiment <id>
+  if (safeId) {
+    const exact = enabled.find((exp) => exp.id === safeId) ?? all.find((exp) => exp.id === safeId) ?? null;
+    return exact && hasValidExperimentArms(exact) ? exact : null;
+  }
+  if (abExperimentId !== undefined && abExperimentId !== null && String(abExperimentId).trim() !== '') {
+    return null;
+  }
+
+  // 2. --ab-lane <lane> matches the first enabled experiment whose abLanes OR lanePrimaryArms includes <lane>.
+  if (safeLane) {
+    const byLane = enabled.find(
+      (exp) =>
+        hasValidExperimentArms(exp) &&
+        ((Array.isArray(exp.abLanes) && exp.abLanes.includes(safeLane)) ||
+          (record(exp.lanePrimaryArms) && Object.hasOwn(exp.lanePrimaryArms, safeLane)))
+    );
+    if (byLane) return byLane;
+  }
+
+  // 3. Explicit --ab-test without a matching lane: match first enabled experiment whose tiers includes tier,
+  //    or first enabled experiment, or fall back to policy.abTest (legacy explicit opt-in with enabled=false).
+  if (abExplicit) {
+    const byTier = tier
+      ? enabled.find((exp) => hasValidExperimentArms(exp) && Array.isArray(exp.tiers) && exp.tiers.includes(tier))
+      : null;
+    return byTier ?? enabled.find(hasValidExperimentArms) ?? (hasValidExperimentArms(policy?.abTest) ? policy.abTest : null);
+  }
+
+  // 4. Never auto-apply on fast_inference or script.
+  if (tier === 'fast_inference' || tier === 'script') return null;
+
+  // 5. Unlabeled fable_complex (--needs-3d non-QA): match first enabled experiment whose tiers includes 'fable_complex'.
+  if (tier === 'fable_complex') {
+    return (
+      enabled.find(
+        (exp) => hasValidExperimentArms(exp) && Array.isArray(exp.tiers) && exp.tiers.includes('fable_complex')
+      ) ?? null
+    );
+  }
+
+  // 6. Auto-apply for gpt_routine (non-QA, not excluded by excludeOrigins).
+  if (tier === 'gpt_routine') {
+    return (
+      enabled.find(
+        (exp) =>
+          hasValidExperimentArms(exp) &&
+          Array.isArray(exp.autoApplyTiers) &&
+          exp.autoApplyTiers.includes('gpt_routine') &&
+          !isExcludedOrigin(exp)
+      ) ?? null
+    );
+  }
+
+  return null;
+}
+
 export function canonicalArmSpec(choice) {
   if (!choice) return null;
   if (typeof choice === 'string') {
@@ -73,12 +183,13 @@ const usedPctFromLeft = (leftPct) =>
 
 export function quotaBeforeSnapshot(quotas) {
   if (!record(quotas)) {
-    return { codexWeeklyUsedPct: null, fableWeeklyUsedPct: null, claudeWeeklyUsedPct: null };
+    return { codexWeeklyUsedPct: null, fableWeeklyUsedPct: null, claudeWeeklyUsedPct: null, geminiWeeklyUsedPct: null };
   }
   return {
     codexWeeklyUsedPct: usedPctFromLeft(quotas.codex?.weeklyLeftPct),
     fableWeeklyUsedPct: usedPctFromLeft(quotas.fable?.weeklyLeftPct),
-    claudeWeeklyUsedPct: usedPctFromLeft(quotas.claude?.weeklyLeftPct)
+    claudeWeeklyUsedPct: usedPctFromLeft(quotas.claude?.weeklyLeftPct),
+    geminiWeeklyUsedPct: usedPctFromLeft(quotas.gemini?.weeklyLeftPct)
   };
 }
 
@@ -173,7 +284,8 @@ export function recordAbLaunch(entry, { stateDir, env = process.env, now = Date.
     quotaBefore: {
       codexWeeklyUsedPct: finiteOrNull(qb?.codexWeeklyUsedPct, { min: 0, max: 100 }),
       fableWeeklyUsedPct: finiteOrNull(qb?.fableWeeklyUsedPct, { min: 0, max: 100 }),
-      claudeWeeklyUsedPct: finiteOrNull(qb?.claudeWeeklyUsedPct, { min: 0, max: 100 })
+      claudeWeeklyUsedPct: finiteOrNull(qb?.claudeWeeklyUsedPct, { min: 0, max: 100 }),
+      geminiWeeklyUsedPct: finiteOrNull(qb?.geminiWeeklyUsedPct, { min: 0, max: 100 })
     }
   };
   return appendAbRecord(row, { stateDir, env });
@@ -220,7 +332,10 @@ function resolveFromAuxLogs({ dispatchId, decisionId, stateDir, env, decisionsPa
   return null;
 }
 
-export function recordAbOutcome(input, { stateDir, env = process.env, now = Date.now, decisionsPath, bindingsPath } = {}) {
+export function recordAbOutcome(
+  input,
+  { stateDir, env = process.env, now = Date.now, decisionsPath, bindingsPath, defaultExperimentId } = {}
+) {
   if (!record(input)) throw new Error('Invalid A/B outcome input');
   if (!AB_VERDICTS.includes(input.verdict)) throw new Error('Invalid --verdict (expected pass, rework, or fail)');
   const quality = input.quality === undefined || input.quality === null
@@ -285,7 +400,9 @@ export function recordAbOutcome(input, { stateDir, env = process.env, now = Date
           ? matchedLaunch.quotaBefore.fableWeeklyUsedPct
           : pool === 'claude'
             ? matchedLaunch.quotaBefore.claudeWeeklyUsedPct
-            : null;
+            : pool === 'gemini'
+              ? matchedLaunch.quotaBefore.geminiWeeklyUsedPct
+              : null;
     if (before !== null && quotaAfter >= before) quotaDeltaPct = ROUND2(quotaAfter - before);
   }
 
@@ -301,7 +418,7 @@ export function recordAbOutcome(input, { stateDir, env = process.env, now = Date
     timestamp: new Date(
       input.timestamp && Number.isFinite(Date.parse(input.timestamp)) ? Date.parse(input.timestamp) : now()
     ).toISOString(),
-    experimentId: experimentId ?? abTestDefaults.id,
+    experimentId: experimentId ?? defaultExperimentId ?? abTestDefaults.id,
     dispatchId: dispatchId ?? matchedLaunch?.dispatchId ?? null,
     decisionId: decisionId ?? matchedLaunch?.decisionId ?? null,
     arm: armSpec,
@@ -355,8 +472,10 @@ function armEligibility(armSpec, { candidates, quotas, abTest }) {
   if (!resolved) return { eligible: false, reason: 'invalid_arm', deferReason: 'required_model_quota_unavailable' };
   const candidate = candidates?.find((row) => row.id === resolved.id);
   if (!candidate) {
-    return { eligible: false, reason: 'arm_quota_guard', deferReason: 'required_model_quota_unavailable' };
+    return { eligible: false, reason: 'arm_unavailable', deferReason: 'required_model_quota_unavailable' };
   }
+  const poolName = MODEL_POLICY[resolved.id].pool;
+  const pool = quotas?.[poolName];
   if (!candidate.eligible) {
     if (candidate.reason === 'model_concurrency_cap') {
       return { eligible: false, reason: 'arm_concurrency_capped', deferReason: 'model_concurrency_cap' };
@@ -367,12 +486,21 @@ function armEligibility(armSpec, { candidates, quotas, abTest }) {
     if (candidate.reason === 'model_paused' || candidate.reason === 'model_redirected') {
       return { eligible: false, reason: 'arm_paused_or_redirected', deferReason: candidate.reason };
     }
+    if (
+      (typeof candidate.reason === 'string' && candidate.reason.startsWith('quota provider unavailable')) ||
+      (typeof pool?.reason === 'string' && pool.reason.startsWith('quota provider unavailable'))
+    ) {
+      return { eligible: false, reason: 'arm_unavailable', deferReason: 'required_model_quota_unavailable' };
+    }
     return { eligible: false, reason: 'arm_quota_guard', deferReason: 'required_model_quota_unavailable' };
   }
-  const poolName = MODEL_POLICY[resolved.id].pool;
-  const pool = quotas?.[poolName];
   if (!pool || pool.eligible !== true) {
-    return { eligible: false, reason: 'arm_quota_guard', deferReason: 'required_model_quota_unavailable' };
+    const unavailable = typeof pool?.reason === 'string' && pool.reason.startsWith('quota provider unavailable');
+    return {
+      eligible: false,
+      reason: unavailable ? 'arm_unavailable' : 'arm_quota_guard',
+      deferReason: 'required_model_quota_unavailable'
+    };
   }
   if (poolName === 'codex') {
     const maxCodexUsed = Math.min(90, abTest.maxCodexWeeklyUsedPct ?? abTestDefaults.maxCodexWeeklyUsedPct);
@@ -383,6 +511,20 @@ function armEligibility(armSpec, { candidates, quotas, abTest }) {
   } else if (poolName === 'fable') {
     const minFableLeft = abTest.minFableWeeklyLeftPct ?? abTestDefaults.minFableWeeklyLeftPct;
     if (pool.weeklyLeftPct === null || pool.weeklyLeftPct === undefined || pool.weeklyLeftPct < minFableLeft) {
+      return { eligible: false, reason: 'arm_quota_guard', deferReason: 'required_model_quota_unavailable' };
+    }
+  } else if (poolName === 'claude') {
+    const minClaudeLeft = abTest.minClaudeWeeklyLeftPct ?? 0;
+    if (
+      minClaudeLeft > 0 &&
+      (pool.weeklyLeftPct === null || pool.weeklyLeftPct === undefined || pool.weeklyLeftPct < minClaudeLeft)
+    ) {
+      return { eligible: false, reason: 'arm_quota_guard', deferReason: 'required_model_quota_unavailable' };
+    }
+  } else if (poolName === 'gemini') {
+    const minGeminiLeft = abTest.minGeminiWeeklyLeftPct ?? 0;
+    const geminiLeft = pool.effectiveLeftPct ?? pool.weeklyLeftPct;
+    if (minGeminiLeft > 0 && (geminiLeft === null || geminiLeft === undefined || geminiLeft < minGeminiLeft)) {
       return { eligible: false, reason: 'arm_quota_guard', deferReason: 'required_model_quota_unavailable' };
     }
   }
@@ -419,7 +561,9 @@ export function chooseAbArm({
   const isExplicit = Boolean(explicitAb || mode === 'explicit');
 
   const launches = Array.isArray(existingLaunches)
-    ? existingLaunches.filter((row) => row.type === 'launch' && (!row.experimentId || row.experimentId === experimentId))
+    ? existingLaunches.filter(
+        (row) => row.type === 'launch' && (row.experimentId ? row.experimentId === experimentId : experimentId === abTestDefaults.id)
+      )
     : readAbRecords({ stateDir, env, experimentId }).filter((row) => row.type === 'launch');
 
   const lanePrimaryArm =
@@ -495,8 +639,9 @@ export function chooseAbArm({
 
 export function getAbStatus({ config, stateDir, env = process.env, experimentId } = {}) {
   const effectiveConfig = config ? normalizeConfig(config) : readConfig(env);
-  const abTest = effectiveConfig.policy.abTest;
-  const id = sanitizeAbSlug(experimentId, 80, env) ?? abTest.id;
+  const requestedId = sanitizeAbSlug(experimentId, 80, env);
+  const abTest = findAbExperimentConfig(effectiveConfig.policy, requestedId ?? enabledAbExperiments(effectiveConfig.policy)[0]?.id);
+  const id = requestedId ?? abTest.id;
   const arms = abTest.arms.map(canonicalArmSpec).filter(Boolean);
   const rows = readAbRecords({ stateDir, env, experimentId: id });
   const launches = rows.filter((row) => row.type === 'launch');
@@ -513,6 +658,10 @@ export function getAbStatus({ config, stateDir, env = process.env, experimentId 
     strategy: abTest.strategy,
     maxCodexWeeklyUsedPct: abTest.maxCodexWeeklyUsedPct,
     minFableWeeklyLeftPct: abTest.minFableWeeklyLeftPct,
+    minClaudeWeeklyLeftPct: abTest.minClaudeWeeklyLeftPct ?? 0,
+    minGeminiWeeklyLeftPct: abTest.minGeminiWeeklyLeftPct ?? 0,
+    autoApplyTiers: [...(abTest.autoApplyTiers ?? [])],
+    excludeOrigins: [...(abTest.excludeOrigins ?? [])],
     lanePrimaryArms: { ...abTest.lanePrimaryArms },
     abLanes: [...abTest.abLanes],
     defaultArm: abTest.defaultArm,
@@ -533,6 +682,13 @@ export function getAbStatus({ config, stateDir, env = process.env, experimentId 
   };
 }
 
+export function getAllAbStatuses({ config, stateDir, env = process.env } = {}) {
+  const effectiveConfig = config ? normalizeConfig(config) : readConfig(env);
+  const enabled = enabledAbExperiments(effectiveConfig.policy);
+  const targets = enabled.length ? enabled : [effectiveConfig.policy.abTest];
+  return targets.map((exp) => getAbStatus({ config: effectiveConfig, stateDir, env, experimentId: exp.id }));
+}
+
 function median(values) {
   if (!values.length) return null;
   const sorted = [...values].sort((a, b) => a - b);
@@ -550,6 +706,7 @@ function poolQuotaKey(modelId) {
   if (pool === 'codex') return 'codexWeeklyUsedPct';
   if (pool === 'fable') return 'fableWeeklyUsedPct';
   if (pool === 'claude') return 'claudeWeeklyUsedPct';
+  if (pool === 'gemini') return 'geminiWeeklyUsedPct';
   return null;
 }
 
@@ -577,8 +734,9 @@ export function buildAbReport({
   provenancePath
 } = {}) {
   const effectiveConfig = config ? normalizeConfig(config) : readConfig(env);
-  const abTest = effectiveConfig.policy.abTest;
-  const id = sanitizeAbSlug(experimentId, 80, env) ?? abTest.id;
+  const requestedId = sanitizeAbSlug(experimentId, 80, env);
+  const abTest = findAbExperimentConfig(effectiveConfig.policy, requestedId ?? enabledAbExperiments(effectiveConfig.policy)[0]?.id);
+  const id = requestedId ?? abTest.id;
   const targetLane = lane ? sanitizeAbSlug(lane, 48, env) : null;
   const records = readAbRecords({ stateDir, env, experimentId: id, lane: targetLane });
   const launches = records
@@ -791,27 +949,41 @@ export function buildAbReport({
       };
     });
 
-  const astraArm = arms.find((row) => canonicalModel(row.modelId) === ASTRA) ?? arms[0] ?? null;
-  const fableArm = arms.find((row) => canonicalModel(row.modelId) === FABLE) ?? arms[1] ?? null;
+  const isAstraVsFable =
+    arms.some((row) => canonicalModel(row.modelId) === ASTRA) &&
+    arms.some((row) => canonicalModel(row.modelId) === FABLE);
+  const armA = isAstraVsFable ? arms.find((row) => canonicalModel(row.modelId) === ASTRA) : (arms[0] ?? null);
+  const armB = isAstraVsFable ? arms.find((row) => canonicalModel(row.modelId) === FABLE) : (arms[1] ?? null);
   let recommendation = 'insufficient_samples';
   let recommendationReason = 'Need at least 3 recorded outcomes for each arm before drawing a conclusion.';
-  if (astraArm && fableArm && astraArm.outcomesRecorded >= 3 && fableArm.outcomesRecorded >= 3) {
-    const hasQuality = astraArm.avgQuality !== null && fableArm.avgQuality !== null;
-    const qualityOk = !hasQuality || astraArm.avgQuality >= fableArm.avgQuality - 0.25;
-    const firstPassOk = (astraArm.firstPassRatePct ?? 0) >= (fableArm.firstPassRatePct ?? 0) - 5;
-    const fableLeadsQuality = hasQuality && fableArm.avgQuality > astraArm.avgQuality + 0.25;
-    const fableLeadsFirstPass = (fableArm.firstPassRatePct ?? 0) > (astraArm.firstPassRatePct ?? 0) + 5;
-    const astraLeadsQuality = hasQuality && astraArm.avgQuality > fableArm.avgQuality + 0.25;
-    const astraLeadsFirstPass = (astraArm.firstPassRatePct ?? 0) > (fableArm.firstPassRatePct ?? 0) + 5;
-    if (qualityOk && firstPassOk) {
-      recommendation = 'astra_holds_up';
-      recommendationReason = 'Astra matches or beats Fable on first-pass rate and quality within conservative margins.';
-    } else if ((fableLeadsQuality && !astraLeadsFirstPass) || (fableLeadsFirstPass && !astraLeadsQuality)) {
-      recommendation = 'fable_leads';
-      recommendationReason = 'Fable materially outperforms Astra on first-pass rate or quality.';
+  if (armA && armB && armA.outcomesRecorded >= 3 && armB.outcomesRecorded >= 3) {
+    const hasQuality = armA.avgQuality !== null && armB.avgQuality !== null;
+    const qualityOk = !hasQuality || armA.avgQuality >= armB.avgQuality - 0.25;
+    const firstPassOk = (armA.firstPassRatePct ?? 0) >= (armB.firstPassRatePct ?? 0) - 5;
+    const bLeadsQuality = hasQuality && armB.avgQuality > armA.avgQuality + 0.25;
+    const bLeadsFirstPass = (armB.firstPassRatePct ?? 0) > (armA.firstPassRatePct ?? 0) + 5;
+    const aLeadsQuality = hasQuality && armA.avgQuality > armB.avgQuality + 0.25;
+    const aLeadsFirstPass = (armA.firstPassRatePct ?? 0) > (armB.firstPassRatePct ?? 0) + 5;
+    if (isAstraVsFable) {
+      if (qualityOk && firstPassOk) {
+        recommendation = 'astra_holds_up';
+        recommendationReason = 'Astra matches or beats Fable on first-pass rate and quality within conservative margins.';
+      } else if ((bLeadsQuality && !aLeadsFirstPass) || (bLeadsFirstPass && !aLeadsQuality)) {
+        recommendation = 'fable_leads';
+        recommendationReason = 'Fable materially outperforms Astra on first-pass rate or quality.';
+      } else {
+        recommendation = 'mixed';
+        recommendationReason = 'Results are split between Astra and Fable across quality and first-pass rate.';
+      }
+    } else if (qualityOk && firstPassOk) {
+      recommendation = 'arm_a_holds_up';
+      recommendationReason = `${armA.arm} matches or beats ${armB.arm} on first-pass rate and quality within conservative margins.`;
+    } else if ((bLeadsQuality && !aLeadsFirstPass) || (bLeadsFirstPass && !aLeadsQuality)) {
+      recommendation = 'arm_b_leads';
+      recommendationReason = `${armB.arm} materially outperforms ${armA.arm} on first-pass rate or quality.`;
     } else {
       recommendation = 'mixed';
-      recommendationReason = 'Results are split between Astra and Fable across quality and first-pass rate.';
+      recommendationReason = `Results are split between ${armA.arm} and ${armB.arm} across quality and first-pass rate.`;
     }
   }
 
@@ -822,6 +994,10 @@ export function buildAbReport({
     strategy: abTest.strategy,
     maxCodexWeeklyUsedPct: abTest.maxCodexWeeklyUsedPct,
     minFableWeeklyLeftPct: abTest.minFableWeeklyLeftPct,
+    minClaudeWeeklyLeftPct: abTest.minClaudeWeeklyLeftPct ?? 0,
+    minGeminiWeeklyLeftPct: abTest.minGeminiWeeklyLeftPct ?? 0,
+    autoApplyTiers: [...(abTest.autoApplyTiers ?? [])],
+    excludeOrigins: [...(abTest.excludeOrigins ?? [])],
     totalLaunches: launches.length,
     totalOutcomes: outcomes.length,
     scorecardAvailable: Boolean(scorecard),
@@ -832,11 +1008,63 @@ export function buildAbReport({
   };
 }
 
+export function buildAllAbReports({
+  stateDir,
+  env = process.env,
+  lane,
+  config,
+  scorecard = null,
+  includeRecorded = false
+} = {}) {
+  const effectiveConfig = config ? normalizeConfig(config) : readConfig(env);
+  const enabled = enabledAbExperiments(effectiveConfig.policy);
+  const ids = new Set(enabled.length ? enabled.map((exp) => exp.id) : [effectiveConfig.policy.abTest.id]);
+  if (includeRecorded) {
+    for (const row of readAbRecords({ stateDir, env })) {
+      if (row.experimentId) ids.add(row.experimentId);
+    }
+  }
+  return [...ids].map((id) =>
+    buildAbReport({ stateDir, env, config: effectiveConfig, experimentId: id, lane, scorecard })
+  );
+}
+
+function formatGuardrails(exp) {
+  const parts = [`Codex <= ${exp.maxCodexWeeklyUsedPct}% used`, `Fable >= ${exp.minFableWeeklyLeftPct}% left`];
+  if ((exp.minClaudeWeeklyLeftPct ?? 0) > 0) parts.push(`Claude >= ${exp.minClaudeWeeklyLeftPct}% left`);
+  if ((exp.minGeminiWeeklyLeftPct ?? 0) > 0) parts.push(`Gemini >= ${exp.minGeminiWeeklyLeftPct}% left`);
+  return parts.join(', ');
+}
+
+function formatAbStatus(result) {
+  const counts = Object.entries(result.counts).map(([arm, n]) => `${arm}=${n}`).join(', ');
+  const lines = [
+    `A/B Experiment: ${result.id} (${result.enabled ? 'enabled' : 'disabled'})`,
+    `Arms: ${counts}`,
+    `Next arm: ${result.nextArm ?? '—'} (last: ${result.lastArm ?? 'none'})`
+  ];
+  if (result.defaultArm) {
+    lines.push(`Default arm: ${result.defaultArm}`);
+  }
+  const primaryEntries = Object.entries(result.lanePrimaryArms ?? {});
+  if (primaryEntries.length) {
+    lines.push(`Lane primary arms: ${primaryEntries.map(([lane, arm]) => `${lane}=${arm}`).join(', ')}`);
+  }
+  if (result.abLanes?.length) {
+    lines.push(`A/B lanes: ${result.abLanes.join(', ')}`);
+  }
+  if (result.autoApplyTiers?.length) {
+    lines.push(`Auto-apply tiers: ${result.autoApplyTiers.join(', ')}`);
+  }
+  lines.push(`Guardrails: ${formatGuardrails(result)}`);
+  return lines.join('\n');
+}
+
 export function formatAbReport(report) {
   const fmt = (value, suffix = '') => (value === null || value === undefined ? '—' : `${value}${suffix}`);
   const lines = [
     `A/B Experiment: ${report.experimentId}${report.lane ? ` (lane: ${report.lane})` : ''}`,
-    `Status: ${report.enabled ? 'enabled' : 'disabled'} · Strategy: ${report.strategy} · Guardrails: Codex <= ${report.maxCodexWeeklyUsedPct}% used, Fable >= ${report.minFableWeeklyLeftPct}% left`,
+    `Status: ${report.enabled ? 'enabled' : 'disabled'} · Strategy: ${report.strategy} · Guardrails: ${formatGuardrails(report)}`,
     `Totals: ${report.totalLaunches} launches · ${report.totalOutcomes} outcomes recorded`,
     '',
     '| Arm | Launches | Outcomes | Commits | P/R/F | First-Pass | Quality | Med/Avg Wall | Uncached In | Out | Quota Δ |',
@@ -871,7 +1099,7 @@ const abHelp = `Usage: orca-governor ab SUBCOMMAND [options]
           [--lane SLUG] [--pair SLUG] [--wall-ms N] [--tokens-in N]
           [--tokens-uncached N] [--tokens-out N] [--quota-delta-pct N]
           [--experiment ID] [--note TEXT] [--json]
-  report  [--experiment ID] [--lane SLUG] [--json]`;
+  report  [--experiment ID] [--lane SLUG] [--all] [--json]`;
 
 export async function runAb(argv, dependencies = {}) {
   const { env = process.env, now = Date.now } = dependencies;
@@ -886,26 +1114,15 @@ export async function runAb(argv, dependencies = {}) {
       args: rest,
       options: { experiment: { type: 'string' }, json: { type: 'boolean' } }
     });
+    const hasMulti = !values.experiment && config.policy.abExperiments?.some((exp) => exp.enabled);
+    if (hasMulti && enabledAbExperiments(config.policy).length > 1) {
+      const experiments = getAllAbStatuses({ config, stateDir, env });
+      if (values.json) return { result: { experiments }, exitCode: 0 };
+      return { line: experiments.map(formatAbStatus).join('\n\n'), exitCode: 0 };
+    }
     const result = getAbStatus({ config, stateDir, env, experimentId: values.experiment });
     if (values.json) return { result, exitCode: 0 };
-    const counts = Object.entries(result.counts).map(([arm, n]) => `${arm}=${n}`).join(', ');
-    const lines = [
-      `A/B Experiment: ${result.id} (${result.enabled ? 'enabled' : 'disabled'})`,
-      `Arms: ${counts}`,
-      `Next arm: ${result.nextArm ?? '—'} (last: ${result.lastArm ?? 'none'})`
-    ];
-    if (result.defaultArm) {
-      lines.push(`Default arm: ${result.defaultArm}`);
-    }
-    const primaryEntries = Object.entries(result.lanePrimaryArms ?? {});
-    if (primaryEntries.length) {
-      lines.push(`Lane primary arms: ${primaryEntries.map(([lane, arm]) => `${lane}=${arm}`).join(', ')}`);
-    }
-    if (result.abLanes?.length) {
-      lines.push(`A/B lanes: ${result.abLanes.join(', ')}`);
-    }
-    lines.push(`Guardrails: Codex <= ${result.maxCodexWeeklyUsedPct}% used, Fable >= ${result.minFableWeeklyLeftPct}% left`);
-    return { line: lines.join('\n'), exitCode: 0 };
+    return { line: formatAbStatus(result), exitCode: 0 };
   }
   if (sub === 'record') {
     const { values } = parseArgs({
@@ -952,10 +1169,10 @@ export async function runAb(argv, dependencies = {}) {
         tokensOut: values['tokens-out'],
         quotaDeltaPct: values['quota-delta-pct'],
         quotaAfter: values['quota-after'],
-        experimentId: values.experiment ?? config.policy.abTest.id,
+        experimentId: values.experiment,
         note: values.note
       },
-      { stateDir, env, now }
+      { stateDir, env, now, defaultExperimentId: config.policy.abTest.id }
     );
     if (values.json) return { result: row, exitCode: 0 };
     return { line: `Recorded ${row.verdict} outcome for ${row.arm} in ${row.experimentId}.`, exitCode: 0 };
@@ -963,8 +1180,19 @@ export async function runAb(argv, dependencies = {}) {
   if (sub === 'report') {
     const { values } = parseArgs({
       args: rest,
-      options: { experiment: { type: 'string' }, lane: { type: 'string' }, json: { type: 'boolean' } }
+      options: { experiment: { type: 'string' }, lane: { type: 'string' }, all: { type: 'boolean' }, json: { type: 'boolean' } }
     });
+    if (!values.experiment && (values.all || enabledAbExperiments(config.policy).length > 1)) {
+      const experiments = buildAllAbReports({
+        config,
+        stateDir,
+        env,
+        lane: values.lane,
+        includeRecorded: values.all === true
+      });
+      if (values.json) return { result: { experiments }, exitCode: 0 };
+      return { line: experiments.map(formatAbReport).join('\n\n---\n\n'), exitCode: 0 };
+    }
     const report = buildAbReport({ config, stateDir, env, experimentId: values.experiment, lane: values.lane });
     if (values.json) return { result: report, exitCode: 0 };
     return { line: formatAbReport(report), exitCode: 0 };

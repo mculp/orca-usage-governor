@@ -76,6 +76,13 @@ export const abTestDefaults = Object.freeze({
   defaultArm: null
 });
 
+export const abExperimentExtraDefaults = Object.freeze({
+  minClaudeWeeklyLeftPct: 0,
+  minGeminiWeeklyLeftPct: 0,
+  autoApplyTiers: Object.freeze([]),
+  excludeOrigins: Object.freeze([])
+});
+
 export function defaultConfig() {
   return {
     hosts: {},
@@ -106,6 +113,7 @@ export function defaultConfig() {
         abLanes: [],
         defaultArm: null
       },
+      abExperiments: [],
       allowlistedOverrides: Object.fromEntries(
         Object.entries(MODEL_POLICY).map(([id, spec]) => [id, [...spec.efforts]])
       )
@@ -298,8 +306,10 @@ function normalizeScorecard(scorecard) {
   return normalized;
 }
 
-function normalizeAbTest(abTest) {
-  keys(abTest, Object.keys(abTestDefaults));
+function normalizeAbTest(abTest, { includeExtras = false } = {}) {
+  const extraKeys = Object.keys(abExperimentExtraDefaults);
+  keys(abTest, [...Object.keys(abTestDefaults), ...extraKeys]);
+  const hasExplicitExtra = includeExtras || extraKeys.some((key) => Object.hasOwn(abTest, key));
   const normalized = {
     ...abTestDefaults,
     arms: [...abTestDefaults.arms],
@@ -307,6 +317,14 @@ function normalizeAbTest(abTest) {
     lanePrimaryArms: {},
     abLanes: [],
     defaultArm: null,
+    ...(hasExplicitExtra
+      ? {
+          minClaudeWeeklyLeftPct: 0,
+          minGeminiWeeklyLeftPct: 0,
+          autoApplyTiers: [],
+          excludeOrigins: undefined
+        }
+      : {}),
     ...abTest
   };
   const canonicalArm = (spec) => {
@@ -370,6 +388,40 @@ function normalizeAbTest(abTest) {
   if (normalized.defaultArm !== null) {
     normalized.defaultArm = canonicalArm(normalized.defaultArm);
   }
+  if (hasExplicitExtra) {
+    check(
+      Number.isFinite(normalized.minClaudeWeeklyLeftPct) &&
+        normalized.minClaudeWeeklyLeftPct >= 0 &&
+        normalized.minClaudeWeeklyLeftPct <= 100
+    );
+    check(
+      Number.isFinite(normalized.minGeminiWeeklyLeftPct) &&
+        normalized.minGeminiWeeklyLeftPct >= 0 &&
+        normalized.minGeminiWeeklyLeftPct <= 100
+    );
+    check(Array.isArray(normalized.autoApplyTiers));
+    const seenAutoTiers = new Set();
+    normalized.autoApplyTiers = normalized.autoApplyTiers.map((tier) => {
+      check(typeof tier === 'string' && KNOWN_AB_TIERS.includes(tier) && !seenAutoTiers.has(tier));
+      seenAutoTiers.add(tier);
+      return tier;
+    });
+    if (normalized.excludeOrigins === undefined) {
+      normalized.excludeOrigins = normalized.autoApplyTiers.length > 0 ? ['qa'] : [];
+    } else {
+      check(Array.isArray(normalized.excludeOrigins));
+      const seenOrigins = new Set();
+      normalized.excludeOrigins = normalized.excludeOrigins.map((origin) => {
+        check(typeof origin === 'string');
+        const trimmed = origin.trim();
+        check(trimmed.length >= 1 && trimmed.length <= 32 && /^[a-z\d][a-z\d_-]*$/i.test(trimmed));
+        const lower = trimmed.toLowerCase();
+        check(!seenOrigins.has(lower));
+        seenOrigins.add(lower);
+        return lower;
+      });
+    }
+  }
   return normalized;
 }
 
@@ -402,6 +454,14 @@ export function normalizeConfig(config = {}, { migrate = false } = {}) {
   check(Array.isArray(policy.pausedModels) && policy.pausedModels.every(model));
   check(record(policy.modelRedirects) && record(policy.modelConcurrencyCaps) && record(policy.allowlistedOverrides));
   policy.abTest = normalizeAbTest(policy.abTest);
+  check(Array.isArray(policy.abExperiments));
+  const seenAbIds = new Set();
+  policy.abExperiments = policy.abExperiments.map((entry) => {
+    const normalizedEntry = normalizeAbTest(entry, { includeExtras: true });
+    check(!seenAbIds.has(normalizedEntry.id));
+    seenAbIds.add(normalizedEntry.id);
+    return normalizedEntry;
+  });
   policy.modelConcurrencyCaps = { ...defaults.policy.modelConcurrencyCaps, ...policy.modelConcurrencyCaps };
   for (const [id, cap] of Object.entries(policy.modelConcurrencyCaps))
     check(model(id) && integer(cap, 0, id === FABLE ? 10 : 10000));

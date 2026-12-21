@@ -15,6 +15,10 @@ export type AbTestPolicy = {
   strategy: 'alternate';
   maxCodexWeeklyUsedPct: number;
   minFableWeeklyLeftPct: number;
+  minClaudeWeeklyLeftPct?: number;
+  minGeminiWeeklyLeftPct?: number;
+  autoApplyTiers?: string[];
+  excludeOrigins?: string[];
   lanePrimaryArms: Record<string, string>;
   abLanes: string[];
   defaultArm: string | null;
@@ -36,6 +40,10 @@ export type AbTestStatusSummary = {
   nextArm: string | null;
   maxCodexWeeklyUsedPct: number;
   minFableWeeklyLeftPct: number;
+  minClaudeWeeklyLeftPct?: number;
+  minGeminiWeeklyLeftPct?: number;
+  autoApplyTiers?: string[];
+  excludeOrigins?: string[];
 };
 export type Policy = HealthLimits & {
   hookMode: 'shadow' | 'enforce' | 'off';
@@ -50,6 +58,7 @@ export type Policy = HealthLimits & {
   defaultPairedHost: string | null;
   pollIntervalSec: number;
   abTest: AbTestPolicy;
+  abExperiments?: AbTestPolicy[];
   allowlistedOverrides: Record<string, (string | null)[]>;
 };
 export type Host = Partial<HealthLimits> & {

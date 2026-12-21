@@ -151,23 +151,31 @@ Configure repositories and optional QA report sources under `scorecard` in `~/.c
 
 Sanitized aggregate numbers are cached in `<stateDir>/scorecard-cache.json` (`0600`) with no repo names, commit SHAs, ticket IDs, or file paths. Models with fewer than `minSamples` landed commits keep a neutral `1.0x` multiplier. Above the threshold, a bounded `[0.75, 1.15]` multiplier gently favors higher-quality peers within a balanced tier without overriding tier precedence, hard quota floors, paid-overage brakes, concurrency caps, or explicit `--override` requests. The local Commit Pulse page and Orca panel show the scorecard locally; public snapshots and published hub payloads never include it.
 
-## Controlled A/B Testing (Astra vs Fable)
+## Controlled A/B Testing (Multi-Experiment)
 
-`policy.abTest` (default `enabled: false`) enables balanced 50/50 alternation between `codex/gpt-6.3-astra:max` and `claude/claude-fable-5-2:max` for selected tiers (default `["fable_complex"]`), bypassing only soft ranking preference and the Codex burn-pace damper while enforcing concurrency caps, QA guards (`--origin qa` / `kind=qa` never enter A/B or `fable_complex`), explicit `--override` precedence, `maxCodexWeeklyUsedPct` (`<= 90`), and `minFableWeeklyLeftPct`.
+The catalog includes `claude/claude-opus-5-6` (`high` default), `claude/claude-sonnet-5-6` (`medium` default), and their `cursor/` equivalents (`cursor/claude-opus-5-6`, `cursor/claude-sonnet-5-6`), with `claude/claude-opus-5-5` and `claude/claude-sonnet-5-5` kept immediately behind them as fallbacks.
 
-Optional lane-routing fields on `policy.abTest` (default `lanePrimaryArms: {}`, `abLanes: []`, `defaultArm: null`) let you pin routine lanes to a primary arm while keeping other lanes in 50/50 A/B:
-- `lanePrimaryArms`: map of normalized lowercase lane slugs (e.g. `{ "3d": "codex/gpt-6.3-astra:max" }`) to a catalog arm spec. Matching launches run `mode: "lane_primary"` and prefer that arm first, falling back to the secondary arm only on concurrency cap or quota guard.
-- `abLanes`: array of lane slugs (e.g. `["shader", "architecture", "visual"]`) that always stay in balanced 50/50 alternating A/B. Alternation counts exclude `lane_primary` / `default_primary` launches (and lanes in `lanePrimaryArms`), so primary-lane runs never skew A/B balance.
+`policy.abTest` (default `enabled: false`) remains fully supported for a single experiment, and `policy.abExperiments` (default `[]`) configures multiple isolated experiments simultaneously (for example `opus56-vs-astra-v1`, `sonnet56-vs-helium-v1`, and `fable-vs-astra-v1`). Each experiment supports balanced 50/50 alternation, bypassing only soft ranking preference (`preferHeliumWorkers` and the Codex burn-pace damper) while strictly enforcing concurrency caps, QA guards (`--origin qa` / `kind=qa` never enter A/B or `fable_complex`), explicit `--override` precedence, `--no-ab-test`, `fast_inference` (`$0` DeepSeek Free), and quota floors:
+- `maxCodexWeeklyUsedPct` (`<= 90`): stops assigning Codex arms above this weekly used percent.
+- `minFableWeeklyLeftPct` (`0..100`): stops assigning Fable arms below this weekly remaining percent.
+- `minClaudeWeeklyLeftPct` (`0..100`, default `0`): stops assigning non-Fable `claude/*` arms below this Claude weekly remaining percent.
+- `minGeminiWeeklyLeftPct` (`0..100`, default `0`): stops assigning `antigravity/gemini-*` arms below this Gemini `effectiveLeftPct`.
+- `autoApplyTiers` (default `[]`): tiers (e.g. `["gpt_routine"]`) that automatically alternate for an enabled experiment without `--ab-lane` / `--ab-test`, excluding `excludeOrigins` (default `["qa"]` when `autoApplyTiers` is set). Never overrides QA, `--override`, `--no-ab-test`, `fast_inference`, `script`, or `fable_complex`.
+- `lanePrimaryArms`: map of normalized lowercase lane slugs (e.g. `{ "3d": "codex/gpt-6.3-astra:max" }`) to a catalog arm spec. Matching launches run `mode: "lane_primary"` and prefer that arm first, falling back to the secondary arm only on concurrency cap, unavailability, or quota guard.
+- `abLanes`: array of lane slugs (e.g. `["shader", "architecture", "visual"]`) that match this experiment and stay in balanced 50/50 alternating A/B. Alternation counts are scoped strictly per `experimentId` and exclude `lane_primary` / `default_primary` launches.
 - `defaultArm`: optional catalog arm spec (or `null`) used as primary (`mode: "default_primary"`) for unlabeled `fable_complex` launches without `--ab-lane` or explicit `--ab-test`.
 
+Precedence when multiple experiments are enabled: explicit `--experiment <id>`, then `--ab-lane <lane>` (matching `abLanes` or `lanePrimaryArms`), then explicit `--ab-test` (matching `tiers`), then `fable_complex` (matching `tiers`), then `gpt_routine` (matching `autoApplyTiers` outside `excludeOrigins`).
+
 ```sh
-bin/orca-governor.mjs select --ab-test --ab-lane architecture --ab-pair arch-01 --summary 'Heavy architecture refactor'
+bin/orca-governor.mjs select --ab-lane high-craft --ab-pair hc-01 --summary 'High-craft architecture refactor'
+bin/orca-governor.mjs select --experiment opus56-vs-astra-v1 --summary 'Targeted A/B selection'
 bin/orca-governor.mjs ab status [--experiment ID] [--json]
-bin/orca-governor.mjs ab record --arm codex/gpt-6.3-astra:max --verdict pass --quality 4 --first-pass true --lane 3d --pair viewmodel-01
-bin/orca-governor.mjs ab report [--experiment ID] [--lane SLUG] [--json]
+bin/orca-governor.mjs ab record --dispatch ctx_123 --verdict pass --quality 4 --first-pass true
+bin/orca-governor.mjs ab report [--experiment ID] [--lane SLUG] [--all] [--json]
 ```
 
-Use `--ab-test`, `--ab-lane <slug>`, `--ab-pair <slug>`, or `--no-ab-test` on `select`, `worker`, `retry`, or `agent` (or `abTest`, `abLane`, `abPair`, `noAbTest` in MCP). Executed launches append sanitized `type: "launch"` records (including `mode` and `primaryArm`) to `<stateDir>/ab-experiments.jsonl` (`0600`); dry runs and `select` previews never write to it. The ledger and local `GET /api/ab` endpoint are strictly private and never appear in public snapshots or hosted hub payloads.
+Use `--ab-test`, `--experiment <id>`, `--ab-lane <slug>`, `--ab-pair <slug>`, or `--no-ab-test` on `select`, `worker`, `retry`, or `agent` (or `abTest`, `experiment`, `abLane`, `abPair`, `noAbTest` in MCP). Executed launches append sanitized `type: "launch"` records (including `mode` and `primaryArm`) to `<stateDir>/ab-experiments.jsonl` (`0600`); dry runs and `select` previews never write to it. `ab record` infers `experimentId` from the matching launch record when `--experiment` is omitted. The ledger, experiment configs, and local `GET /api/ab` endpoint are strictly private and never appear in public snapshots or hosted hub payloads.
 
 ## Host health and browser limits
 

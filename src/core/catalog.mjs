@@ -2,7 +2,9 @@
 export const FABLE = 'claude/claude-fable-5-2';
 export const ASTRA = 'codex/gpt-6.3-astra';
 export const OPUS = 'claude/claude-opus-5-5';
+export const OPUS_5_6 = 'claude/claude-opus-5-6';
 export const SONNET = 'claude/claude-sonnet-5-5';
+export const SONNET_5_6 = 'claude/claude-sonnet-5-6';
 export const LUNA = 'codex/gpt-6-luna';
 export const SOL = 'codex/gpt-6.2-sol';
 export const HELIUM = 'antigravity/gemini-helium';
@@ -30,8 +32,9 @@ add(
   'claude',
   'low medium high xhigh max',
   'high',
-  'claude-opus-5-5 claude-sonnet-5-5 claude-haiku-5-5 claude-sonnet-5 claude-opus-5 claude-opus-4-8 claude-opus-4-7 opus sonnet haiku'
+  'claude-opus-5-6 claude-opus-5-5 claude-sonnet-5-5 claude-haiku-5-5 claude-sonnet-5 claude-opus-5 claude-opus-4-8 claude-opus-4-7 opus sonnet haiku'
 );
+add('claude', 'claude', 'low medium high xhigh max', 'medium', 'claude-sonnet-5-6');
 add('claude', 'fable', 'low medium high xhigh max', 'max', 'claude-fable-5-2 fable');
 add('claude', 'fable', 'low medium high xhigh max', 'high', 'claude-fable-5-1 claude-fable-5');
 add('claude', 'claude', '', null, 'claude-haiku-4-5-20251001');
@@ -67,7 +70,7 @@ add(
   'cursor',
   'low medium high xhigh max',
   'high',
-  'claude-opus-5 claude-opus-4-8 gpt-6.2-sol claude-fable-5-2 gpt-6.2-astra claude-fable-5-1 claude-fable-5 claude-sonnet-5-5 claude-sonnet-5 claude-haiku-5-5'
+  'claude-opus-5-6 claude-sonnet-5-6 claude-opus-5 claude-opus-4-8 gpt-6.2-sol claude-fable-5-2 gpt-6.2-astra claude-fable-5-1 claude-fable-5 claude-sonnet-5-5 claude-sonnet-5 claude-haiku-5-5'
 );
 add(
   'cursor',

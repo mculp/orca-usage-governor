@@ -38,6 +38,7 @@ const routing = {
   noAbTest: boolean,
   abLane: string,
   abPair: string,
+  experiment: string,
   on: string,
   repo: string,
   worktree: string,
@@ -83,7 +84,7 @@ export const tools = [
     tier: { type: 'string', enum: [...SCORECARD_TIERS] },
     refresh: boolean
   }),
-  tool('ab_report', 'Read the sanitized Astra vs Fable A/B experiment report.', {
+  tool('ab_report', 'Read the sanitized A/B experiment report.', {
     experimentId: string,
     lane: string
   })

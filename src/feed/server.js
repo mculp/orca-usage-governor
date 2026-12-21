@@ -5,7 +5,7 @@ import { hostname } from 'node:os';
 import { normalizeConfig, runtimePaths } from '../core/config.mjs';
 import { computeScorecard, readScorecardCache, sanitizeScorecardForCache, writeScorecardCache } from '../core/scorecard.mjs';
 import { listStopwatch } from '../core/stopwatch.mjs';
-import { buildAbReport } from '../core/ab-test.mjs';
+import { buildAbReport, buildAllAbReports, enabledAbExperiments } from '../core/ab-test.mjs';
 import { localCredentials } from '../core/privacy.mjs';
 import { resolveCommitProvenance } from '../provenance.js';
 import { isCommitSha } from './git-scanner.js';
@@ -275,7 +275,15 @@ export async function startFeedServer(config = {}, {
     if (!collector && path === route + 'stopwatch') return send(res, 200, { stopwatch: listStopwatch({ limit: 10, stateDir, env }) });
     if (!collector && path === route + 'scorecard') return send(res, 200, { scorecard: localScorecard });
     if (!collector && path === route + 'ab') {
-      return send(res, 200, buildAbReport({ stateDir, env, config, scorecard: localScorecard }));
+      const reqUrl = new URL(req.url, 'http://localhost');
+      const expId = reqUrl.searchParams.get('experiment') || undefined;
+      const lane = reqUrl.searchParams.get('lane') || undefined;
+      if (!expId && enabledAbExperiments(config.policy).length > 1) {
+        return send(res, 200, {
+          experiments: buildAllAbReports({ stateDir, env, config, scorecard: localScorecard, lane })
+        });
+      }
+      return send(res, 200, buildAbReport({ stateDir, env, config, scorecard: localScorecard, experimentId: expId, lane }));
     }
     if (path === route + 'events') {
       const initial = [['connected', { trackingStartedAt: snapshot.trackingStartedAt, revision: snapshot.revision }]];

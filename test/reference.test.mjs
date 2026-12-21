@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { ASTRA, CURSOR_HELIUM, DEEPSEEK_FREE, FABLE, HELIUM, HYDROGEN, NEON, OPUS, SOL, SONNET } from '../src/core/catalog.mjs';
+import { ASTRA, CURSOR_HELIUM, DEEPSEEK_FREE, FABLE, HELIUM, HYDROGEN, NEON, OPUS, OPUS_5_6, SOL, SONNET, SONNET_5_6 } from '../src/core/catalog.mjs';
 import {
   createOrcaReaders,
   evaluateQuotas,
@@ -468,7 +468,7 @@ test('runway follows reset timing and spreads a multi-lane batch across comparab
   const decide = (heavy, count = 1) =>
     select(undefined, { config: noHeliumFirst, readQuotas, fetch: respond('gpt_routine', 1, heavy) }, { count });
   assert.deepEqual((await decide(0.6, 3)).assignments.map(({ id, effort }) => [id, effort]),
-    [[HELIUM, 'high'], [OPUS, 'medium'], [SOL, 'xhigh']]);
+    [[HELIUM, 'high'], [OPUS_5_6, 'medium'], [SOL, 'xhigh']]);
   snapshot.antigravity.buckets.find(({ id }) => id === 'gemini-weekly').resetsAt = bucket(10, 12).resetsAt;
   assert.equal(evaluateQuotas(snapshot, now()).gemini.runwayPctPerDay, 180);
   assert.equal((await decide(0.59)).selected.id, HELIUM);
@@ -489,7 +489,7 @@ test('paid Codex with tight weekly quota yields to peers with at least 30% remai
   assert.equal(evaluateQuotas(snapshot, now()).codex.runwayPctPerDay, 76);
   assert.equal((await decide()).selected.id, HELIUM);
   snapshot.antigravity.buckets.find(({ id }) => id === 'gemini-weekly').resetsAt = bucket(71, 168).resetsAt;
-  assert.equal((await decide()).selected.id, OPUS);
+  assert.equal((await decide()).selected.id, OPUS_5_6);
   snapshot.claude.weekly.usedPercent = 71;
   assert.equal((await decide()).selected.id, SOL);
   snapshot.claude.weekly.usedPercent = 70;
@@ -513,7 +513,7 @@ test('fast inference uses capacity independently of subscriptions and follows or
   const patch = { readQuotas: () => snapshot, fetch: assert.fail, opencodeAvailable: false };
   const fallback = (extra = {}) => governWorkers(request, deps({ ...patch, ...extra })).then(({ decision }) => decision.selected);
   assert.deepEqual(await fallback(), resolveOverride(HELIUM + ':high'));
-  assert.deepEqual(await fallback({ config: { ...config, policy: { ...config.policy, pausedModels: [HELIUM] } } }), resolveOverride(SONNET + ':medium'));
+  assert.deepEqual(await fallback({ config: { ...config, policy: { ...config.policy, pausedModels: [HELIUM] } } }), resolveOverride(SONNET_5_6 + ':medium'));
   snapshot.claude.weekly = bucket(95);
   assert.deepEqual(await fallback({ config: { ...config, policy: { ...config.policy, pausedModels: [HELIUM] } } }), resolveOverride(HYDROGEN + ':high'));
   snapshot.antigravity.buckets.find(({ id }) => id === 'gemini-weekly').usedPercent = 95;
@@ -635,7 +635,7 @@ test('routine waves follow policy fallbacks within shared capacity', async () =>
   const routine = await select(undefined, { readQuotas }, { count: 8 });
   assert.deepEqual(
     routine.assignments.map((entry) => entry.id),
-    [HELIUM, CURSOR_HELIUM, SONNET, SOL]
+    [HELIUM, CURSOR_HELIUM, SONNET_5_6, SOL]
   );
 });
 
