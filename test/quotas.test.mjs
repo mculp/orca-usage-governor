@@ -13,6 +13,7 @@ import {
 import { createOrcaReaders } from '../src/core/fleet.mjs';
 import { governWorkers } from '../src/core/governor.mjs';
 import {
+  classifyTransientPollerDegradation,
   evaluateQuotas,
   hashAccountIdentity,
   MAX_RATE_LIMITED_CACHE_AGE_MS,
@@ -500,4 +501,185 @@ test('local and remote quota readers hash account identity and sanitize usageMet
   assert.equal(remoteText.includes(email), false);
   assert.equal(remoteText.includes('secret-source'), false);
   assert.equal(remoteText.includes('arbitrary-private-string'), false);
+});
+
+const IDLE_NOTICE = 'Claude usage updates the next time Claude runs.';
+
+function idleClaude(now, overrides = {}) {
+  return rateLimitedClaude(now, {
+    error: IDLE_NOTICE,
+    planType: 'max_20x',
+    usageMetadata: { failureKind: 'stale-token', credentialSource: 'legacy-keychain', authProvenance: 'system' },
+    ...overrides
+  });
+}
+
+function networkCursor(now, overrides = {}) {
+  return {
+    status: 'error',
+    error: 'Cursor usage request failed',
+    planType: 'pro',
+    updatedAt: now - 11 * 60_000,
+    usageMetadata: { failureKind: 'network' },
+    monthly: { usedPercent: 11.32, resetsAt: now + 10 * dayMs },
+    ...overrides
+  };
+}
+
+test('idle stale-token Claude and network-errored Cursor degrade with the -5% buffer', () => {
+  const now = Date.parse('2026-12-22T10:00:00Z');
+  const evaluated = evaluateQuotas({ claude: idleClaude(now), cursor: networkCursor(now) }, now);
+  for (const [pool, left, failureKind, state] of [
+    ['claude', 48, 'stale-token', 'pending next Claude run'],
+    ['fable', 83, 'stale-token', 'pending next Claude run'],
+    ['cursor', 100 - 11.32 - 5, 'network', 'network error']
+  ]) {
+    const quota = evaluated[pool];
+    assert.equal(quota.eligible, true, pool);
+    assert.equal(quota.effectiveLeftPct, left, pool);
+    assert.equal(quota.pollerDegraded, true, pool);
+    assert.equal(quota.pollerRateLimited, false, pool);
+    assert.equal(quota.pollerFailureKind, failureKind, pool);
+    assert.ok(quota.safeParallelCapacity > 0, pool);
+    assert.equal(quota.reason, `eligible (cached quota -5% buffer; usage poller ${state})`, pool);
+  }
+  assert.equal(evaluated.claude.cachedQuotaAgeMs, 30 * 60_000);
+});
+
+test('broken or unverifiable poller states stay fail-closed', () => {
+  const now = Date.parse('2026-12-22T10:00:00Z');
+  const refused = [
+    ['stale-token without the idle notice', { error: 'Sign in again to use this account.' }],
+    ['stale-token without error text', { error: undefined }],
+    ['stale-token without planType', { planType: undefined }],
+    ['stale-token without cached windows', { weekly: null, fableWeekly: null }],
+    ['missing-credentials', { usageMetadata: { failureKind: 'missing-credentials' } }],
+    ['signed-out', { usageMetadata: { failureKind: 'signed-out' } }],
+    ['auth-error', { usageMetadata: { failureKind: 'auth-error' } }],
+    ['unauthorized', { usageMetadata: { failureKind: 'unauthorized' } }],
+    ['low headroom', { weekly: { usedPercent: 82, resetsAt: now + dayMs }, fableWeekly: { usedPercent: 82, resetsAt: now + dayMs } }],
+    ['expired windows', { weekly: { usedPercent: 47, resetsAt: now }, fableWeekly: { usedPercent: 12, resetsAt: now } }],
+    ['cache older than 24h', { updatedAt: now - MAX_RATE_LIMITED_CACHE_AGE_MS - 1 }],
+    ['cache of unknown age', { updatedAt: undefined }]
+  ];
+  for (const [label, patch] of refused) {
+    const evaluated = evaluateQuotas({ claude: idleClaude(now, patch) }, now);
+    for (const pool of ['claude', 'fable']) {
+      assert.equal(evaluated[pool].eligible, false, `${pool}: ${label}`);
+      assert.equal(evaluated[pool].pollerDegraded, undefined, `${pool}: ${label}`);
+      assert.equal(evaluated[pool].safeParallelCapacity, 0, `${pool}: ${label}`);
+    }
+  }
+  for (const failureKind of ['rate-limited', 'network', 'stale-token']) {
+    const codex = {
+      status: 'error',
+      error: IDLE_NOTICE,
+      planType: 'pro',
+      updatedAt: now - 60_000,
+      usageMetadata: { failureKind },
+      extraUsage: { enabled: true },
+      weekly: { usedPercent: 20, resetsAt: now + 7 * dayMs }
+    };
+    assert.equal(classifyTransientPollerDegradation('codex', codex), null, failureKind);
+    assert.equal(evaluateQuotas({ codex }, now).codex.eligible, false, failureKind);
+  }
+  const cursor = networkCursor(now, { monthly: { usedPercent: 11.32, resetsAt: now - 1 } });
+  assert.equal(evaluateQuotas({ cursor }, now).cursor.eligible, false);
+});
+
+test('status and select adopt a fresh same-account peer reading for degraded pools only on hash match', async (t) => {
+  const { deps } = fixture(t);
+  const now = deps.now();
+  deps.config = { ...multiAbConfig(), hosts: { local: { maxConcurrent: 4 }, [peer]: { maxConcurrent: 4 } } };
+  const hash = hashAccountIdentity('00000000-0000-4000-8000-000000000001');
+  const other = hashAccountIdentity('00000000-0000-4000-8000-000000000002');
+  const healthy = (accountIdentityHash, extra = {}) => ({
+    status: 'ok',
+    updatedAt: now - 60_000,
+    weekly: { usedPercent: 47, resetsAt: now + 7 * dayMs },
+    fableWeekly: { usedPercent: 12, resetsAt: now + 7 * dayMs },
+    accountIdentityHash,
+    ...extra
+  });
+  const expired = { updatedAt: now - MAX_RATE_LIMITED_CACHE_AGE_MS - hourMs };
+  const read = (local, remote) => {
+    deps.readQuotas = (host) => ({ claude: host === 'local' ? local : remote });
+  };
+  const select = async () =>
+    (
+      await governWorkers(
+        { selectOnly: true, abLane: 'architecture', task: { summary: 'Plan the module split', fileCount: 5 } },
+        deps
+      )
+    ).decision;
+
+  for (const [failureKind, state] of [
+    ['stale-token', 'pending next Claude run'],
+    ['network', 'network error']
+  ]) {
+    const usageMetadata = { failureKind };
+    read(idleClaude(now, { ...expired, usageMetadata, accountIdentityHash: hash }), healthy(hash));
+    const synced = await status(deps);
+    for (const [pool, left] of [['claude', 53], ['fable', 88]]) {
+      const quota = synced.hosts.local.quotas[pool];
+      assert.equal(quota.effectiveLeftPct, left);
+      assert.equal(quota.syncedFromHost, true);
+      assert.equal(quota.pollerDegraded, true);
+      assert.equal(quota.reason, `eligible (synced from paired host; local usage poller ${state})`);
+    }
+    assert.equal(JSON.stringify(synced).includes(hash), false);
+    const picked = await select();
+    assert.equal(picked.selected.id, OPUS_5_6);
+    assert.equal(picked.candidates.find(({ id }) => id === OPUS_5_6).weeklyLeftPct, 53);
+  }
+
+  for (const [label, localHash, remote] of [
+    ['mismatched hash', hash, healthy(other)],
+    ['null local hash', null, healthy(hash)],
+    ['null peer hash', hash, healthy(null)],
+    ['stale peer reading', hash, healthy(hash, expired)]
+  ]) {
+    read(idleClaude(now, { ...expired, accountIdentityHash: localHash }), remote);
+    const refused = await status(deps);
+    assert.equal(refused.hosts.local.quotas.claude.eligible, false, label);
+    assert.equal(refused.hosts.local.quotas.claude.syncedFromHost, undefined, label);
+    assert.notEqual((await select()).selected?.id, OPUS_5_6, label);
+  }
+});
+
+test('remote probe keeps the idle notice and network failure kind without other error text', async (t) => {
+  const { cwd } = fixture(t);
+  const now = Date.parse('2026-12-22T10:00:00Z');
+  const account = {
+    ok: true,
+    result: {
+      claude: { accounts: [], systemDefaultOrganizationUuid: '00000000-0000-4000-8000-000000000010' },
+      rateLimits: {
+        claude: idleClaude(now),
+        cursor: networkCursor(now, { error: 'Cursor usage request failed for owner@example.test' })
+      }
+    }
+  };
+  const orca = join(cwd, 'orca');
+  writeFileSync(orca, `#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify(account))})`);
+  chmodSync(orca, 0o700);
+  let output;
+  const readers = createOrcaReaders({
+    probePollMs: 1,
+    exec: (_, args) => {
+      if (args[0] === 'project')
+        return success({ setups: [{ id: 'demo', path: '/path/to/repo', hostId: 'local', setupState: 'ready' }] });
+      if (args[1] === 'create') {
+        const env = { PATH: [cwd, dirname(process.execPath), process.env.PATH].join(delimiter), HOME: cwd, ORCA_CLI_COMMAND: orca };
+        output = childProcess.execFileSync('/bin/sh', ['-c', args[args.indexOf('--command') + 1]], { encoding: 'utf8', env });
+        return success({ handle: 'probe' });
+      }
+      if (args[1] === 'read') return success({ terminal: { tail: output.trim().split('\n') } });
+      return success({ closed: true });
+    }
+  });
+  const rates = await readers.readQuotas(peer);
+  assert.equal(classifyTransientPollerDegradation('claude', rates.claude), 'idle_token_refresh');
+  assert.equal(classifyTransientPollerDegradation('cursor', rates.cursor), 'network');
+  assert.equal(JSON.stringify(rates).includes('example.test'), false);
 });

@@ -29,7 +29,7 @@ import {
 } from './catalog.mjs';
 import { askJev, NO_JEV, localTier, isUnsafeJevResponse } from './jev.mjs';
 import { healthReason, healthWarning, hostLimits } from './health.mjs';
-import { evaluateQuotas } from './quotas.mjs';
+import { evaluateQuotas, needsPeerQuotaSync, syncCrossHostQuotas } from './quotas.mjs';
 import { chooseAbArm, resolveAbExperiment, sanitizeAbSlug } from './ab-test.mjs';
 import { buildJevQualityHint, lookupScorecardMultiplier, readScorecardCache } from './scorecard.mjs';
 import { resolveLaunchCaller } from '../feed/orca-db.js';
@@ -609,19 +609,44 @@ export async function governWorkers(request = {}, dependencies = {}) {
     autoRetry: false
   });
   const hasOpencode = (name) => opencodeOnHost(name, { ...dependencies, config, env, cwd });
-  const readRates = async (name) => {
-    if (name !== 'local' && dependencies.dryRun) return null;
-    try {
-      const rates = await readQuotas(name);
-      return record(rates) && Object.keys(rates).length ? rates : null;
-    } catch {
-      return null;
+  const rateReads = new Map();
+  const readRates = (name) => {
+    if (!rateReads.has(name)) {
+      rateReads.set(name, (async () => {
+        if (name !== 'local' && dependencies.dryRun) return null;
+        try {
+          const rates = await readQuotas(name);
+          return record(rates) && Object.keys(rates).length ? rates : null;
+        } catch {
+          return null;
+        }
+      })());
     }
+    return rateReads.get(name);
   };
-  const select = (name, rates) => {
-    const evaluatedQuotas = evaluateQuotas(rates ?? {}, now(), {
-      host: name, opencodeAvailable: hasOpencode(name)
-    });
+  const evaluateHost = (name, rates) =>
+    evaluateQuotas(rates ?? {}, now(), { host: name, opencodeAvailable: hasOpencode(name) });
+  // Peers are only read when this host's poller is degraded and the account can be matched.
+  const hostQuotas = async (name, rates) => {
+    const hosts = { [name]: { available: true, quotas: evaluateHost(name, rates) } };
+    if (needsPeerQuotaSync(rates)) {
+      const ratesByHost = { [name]: rates };
+      for (const peer of new Set(['local', ...Object.keys(config.hosts)])) {
+        // Same availability rule as status, so both commands sync from the same peers.
+        const offline =
+          unavailableHosts.includes(canonicalHost(peer)) ||
+          (peer !== 'local' && unavailableHosts.includes('paired-environments'));
+        if (peer === name || offline) continue;
+        const peerRates = await readRates(peer);
+        if (!peerRates) continue;
+        ratesByHost[peer] = peerRates;
+        hosts[peer] = { available: true, quotas: evaluateHost(peer, peerRates) };
+      }
+      syncCrossHostQuotas(hosts, ratesByHost, now());
+    }
+    return hosts[name].quotas;
+  };
+  const select = (name, rates, evaluatedQuotas = evaluateHost(name, rates)) => {
     const maxCount = Math.min(count, slots(name), browserSlots(name));
     const fields = selectModels(evaluatedQuotas, groups, {
       count: maxCount,
@@ -758,7 +783,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
         const rates = await readRates(autoHost);
         const unhealthy = await healthOn(autoHost);
         const warning = await diskWarning();
-        const fields = select(autoHost, rates);
+        const fields = select(autoHost, rates, await hostQuotas(autoHost, rates));
         if (!unhealthy && !warning && fields.assignments.length) {
           Object.assign(base, {
             autoOffloaded: true,
@@ -777,7 +802,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
   const rates = await readRates(host);
   const remoteHealth = request.on ? await healthOn(host) : null;
   if (remoteHealth) return { leases, decision: blocked('health_blocked', remoteHealth) };
-  const fields = select(host, rates);
+  const fields = select(host, rates, await hostQuotas(host, rates));
   const candidate = fields.candidates.find((row) => row.id === primary.id);
   if (fields.deferral && !fields.assignments.length)
     return { leases, decision: blocked('deferred', fields.deferral.reason, fields) };

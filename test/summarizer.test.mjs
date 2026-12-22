@@ -46,7 +46,7 @@ test('mentions a single area once and phrases imperative subjects as gerunds', (
     commit('Fix all rule regressions (CHUNKY-880)', paths),
     commit('Wait for github run-name verification', paths),
     commit('Update tests', paths)
-  ]);
+  ], '2026-12-16T12:00:00Z');
   assert.equal(summary.text, 'Recent changes in tests focused on fixing all rule regressions and waiting for GitHub run-name verification (3 commits).');
   assert.deepEqual(summary.highlights, ['Tests · 3 commits (+36 / -6)']);
 });

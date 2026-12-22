@@ -1020,3 +1020,46 @@ test('sonnet56-vs-helium-v1 auto-applies to coding, beats preferHeliumWorkers, e
   const snapRes = await (await fetch(`${baseUrl}/api/snapshot`)).json();
   assert.equal(snapRes.abExperiments, undefined);
 });
+
+test('select picks Opus for the architecture lane while Claude waits for its next run', async (t) => {
+  const { deps } = fixture(t);
+  const at = deps.now();
+  deps.config = {
+    policy: {
+      jevEnabled: false,
+      abExperiments: [
+        {
+          id: 'opus56-vs-astra-v1',
+          enabled: true,
+          arms: [`${OPUS_5_6}:high`, `${ASTRA}:max`],
+          tiers: ['gpt_routine'],
+          abLanes: ['architecture'],
+          minClaudeWeeklyLeftPct: 20,
+          maxCodexWeeklyUsedPct: 80
+        }
+      ]
+    }
+  };
+  deps.readQuotas = () => ({
+    claude: {
+      status: 'error',
+      error: 'Claude usage updates the next time Claude runs.',
+      planType: 'max_20x',
+      updatedAt: at - 30 * 60_000,
+      usageMetadata: { failureKind: 'stale-token' },
+      weekly: makeBucket(at, 47, 7),
+      fableWeekly: makeBucket(at, 12, 7)
+    },
+    codex: { status: 'ok', weekly: makeBucket(at, 30, 7), extraUsage: { enabled: false } }
+  });
+  for (const dryRun of [false, true]) {
+    const { decision } = await governWorkers(
+      { selectOnly: true, abTest: true, abLane: 'architecture', task: { summary: 'Plan the module split', fileCount: 5 } },
+      { ...deps, dryRun }
+    );
+    assert.equal(decision.launchAllowed, true);
+    assert.equal(decision.abExperiment.fallbackReason, null);
+    assert.equal(decision.selected.id, OPUS_5_6);
+    assert.equal(decision.selected.effort, 'high');
+  }
+});

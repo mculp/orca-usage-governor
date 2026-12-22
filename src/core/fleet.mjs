@@ -462,7 +462,7 @@ export function runOrca(
 }
 
 // This function is serialized and runs on the paired host. Keep its output to quota and health fields.
-function quotaProbe(health, codexAuth, memory) {
+function quotaProbe(health, codexAuth, memory, providerAccountId) {
   const { execFileSync } = require('node:child_process');
   const env = { ...process.env, ORCA_STRUCTURED_SESSION: '1' };
   for (const key of [
@@ -496,35 +496,8 @@ function quotaProbe(health, codexAuth, memory) {
             ...(Number.isFinite(value.updatedAt) ? { updatedAt: value.updatedAt } : {})
           };
     const { createHash } = require('node:crypto');
-    const nonEmpty = (value) => (typeof value === 'string' && value.trim() ? value.trim() : null);
     const identityFor = (provider, rate) => {
-      const section = reply.result?.[provider];
-      const readingId = nonEmpty(rate?.usageMetadata?.readingAccount?.accountId);
-      const activeId =
-        readingId ??
-        nonEmpty(section?.activeAccountIdsByRuntime?.host) ??
-        nonEmpty(section?.activeAccountId) ??
-        (provider === 'antigravity' ? nonEmpty(section?.selectedAccountId) : null);
-      let rawId = null;
-      if (activeId) {
-        const accounts = Array.isArray(section?.accounts) ? section.accounts : [];
-        const matched = accounts.find((entry) => entry?.id === activeId);
-        rawId = matched
-          ? provider === 'claude'
-            ? nonEmpty(matched.organizationUuid)
-            : provider === 'codex'
-              ? nonEmpty(matched.providerAccountId)
-              : (nonEmpty(matched.organizationUuid) ?? nonEmpty(matched.providerAccountId) ?? nonEmpty(matched.subject))
-          : null;
-      } else if (provider === 'claude') {
-        rawId = nonEmpty(section?.systemDefaultOrganizationUuid) ?? nonEmpty(rate?.organizationUuid) ?? nonEmpty(rate?.providerAccountId);
-      } else if (provider === 'codex') {
-        rawId = nonEmpty(section?.systemDefault?.providerAccountId) ?? nonEmpty(rate?.providerAccountId);
-      } else if (provider === 'antigravity') {
-        rawId = nonEmpty(section?.currentAccount?.subject) ?? nonEmpty(rate?.organizationUuid) ?? nonEmpty(rate?.providerAccountId);
-      } else {
-        rawId = nonEmpty(rate?.providerAccountId) ?? nonEmpty(rate?.organizationUuid);
-      }
+      const rawId = providerAccountId(provider, reply.result, rate);
       return rawId ? createHash('sha256').update(rawId).digest('hex') : undefined;
     };
     const statuses = ['ok', 'unavailable', 'error', 'loading', 'stale'];
@@ -535,6 +508,7 @@ function quotaProbe(health, codexAuth, memory) {
       'auth-error',
       'signed-out',
       'cli-unavailable',
+      'network',
       'network-error',
       'timeout',
       'unknown'
@@ -591,6 +565,9 @@ function quotaProbe(health, codexAuth, memory) {
             }
           : {}),
         ...(accountIdentityHash ? { accountIdentityHash } : {}),
+        ...(/next time claude runs/i.test(rate.error || '')
+          ? { error: 'Claude usage updates the next time Claude runs.' }
+          : {}),
         session: window(rate.session),
         weekly: window(rate.weekly),
         fableWeekly: window(rate.fableWeekly),
@@ -621,7 +598,7 @@ function quotaProbe(health, codexAuth, memory) {
   console.log('GOV_QUOTA_' + 'BEGIN\n' + JSON.stringify(result) + '\nGOV_QUOTA_' + 'END');
 }
 
-const probeSource = `(${quotaProbe})(${probeHealth}, ${probeCodexAuth}, ${probeMemory})`;
+const probeSource = `(${quotaProbe})(${probeHealth}, ${probeCodexAuth}, ${probeMemory}, ${extractProviderAccountId})`;
 const probeCommand = "node -e '" + probeSource.replace(/\n\s*/g, ' ').replaceAll("'", "'\\''") + "'";
 
 async function readRemoteQuotas(host, readSetups, readJson, timeoutMs, pollMs, healthByHost) {

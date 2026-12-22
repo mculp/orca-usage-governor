@@ -149,7 +149,7 @@ async function fleetSnapshot(dependencies, includeQuotas) {
       }) } : {})
     };
   }
-  if (includeQuotas) syncCrossHostQuotas(hosts, ratesByHost);
+  if (includeQuotas) syncCrossHostQuotas(hosts, ratesByHost, now());
   return { config, hosts, workers, chats, leases, canonicalHost, rows: recent(logFile), refreshedAt: now() };
 }
 
