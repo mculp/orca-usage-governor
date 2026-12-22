@@ -1,5 +1,124 @@
+import { createHash } from 'node:crypto';
+
+export const RATE_LIMITED_CACHE_BUFFER_PCT = 5;
+export const RATE_LIMITED_MIN_BUFFERED_LEFT_PCT = 15;
+export const MAX_RATE_LIMITED_CACHE_AGE_MS = 24 * 60 * 60 * 1000;
+
+const IDENTITY_HASH = /^[a-f0-9]{64}$/i;
+const POOL_PROVIDER = {
+  codex: 'codex',
+  gemini: 'antigravity',
+  '3p': 'antigravity',
+  claude: 'claude',
+  fable: 'claude',
+  cursor: 'cursor'
+};
+const RATE_LIMITED_REASON = 'eligible (cached quota -5% buffer; usage poller rate-limited)';
+const CROSS_HOST_SYNC_REASON = 'eligible (synced from paired host; local usage poller rate-limited)';
+
+export function hashAccountIdentity(rawId) {
+  if (typeof rawId !== 'string') return null;
+  const trimmed = rawId.trim();
+  if (!trimmed) return null;
+  return createHash('sha256').update(trimmed).digest('hex');
+}
+
+export function extractProviderAccountId(provider, result, rate) {
+  const nonEmpty = (value) => (typeof value === 'string' && value.trim() ? value.trim() : null);
+  const direct = (entry) =>
+    nonEmpty(entry?.organizationUuid) ?? nonEmpty(entry?.providerAccountId) ?? nonEmpty(entry?.subject);
+  const section = result?.[provider];
+  const readingAccountId = nonEmpty(rate?.usageMetadata?.readingAccount?.accountId);
+  const activeAccountId =
+    readingAccountId ??
+    nonEmpty(section?.activeAccountIdsByRuntime?.host) ??
+    nonEmpty(section?.activeAccountId) ??
+    (provider === 'antigravity' ? nonEmpty(section?.selectedAccountId) : null);
+  if (activeAccountId) {
+    const accounts = Array.isArray(section?.accounts) ? section.accounts : [];
+    const matched = accounts.find((entry) => entry?.id === activeAccountId);
+    if (!matched) return null;
+    return provider === 'claude'
+      ? nonEmpty(matched.organizationUuid)
+      : provider === 'codex'
+        ? nonEmpty(matched.providerAccountId)
+        : direct(matched);
+  }
+  if (provider === 'claude') {
+    return nonEmpty(section?.systemDefaultOrganizationUuid) ?? direct(rate);
+  }
+  if (provider === 'codex') {
+    return nonEmpty(section?.systemDefault?.providerAccountId) ?? nonEmpty(rate?.providerAccountId);
+  }
+  if (provider === 'antigravity') {
+    return nonEmpty(section?.currentAccount?.subject) ?? direct(rate);
+  }
+  return nonEmpty(rate?.providerAccountId) ?? nonEmpty(rate?.organizationUuid);
+}
+
+const isMeteredProvider = (provider) =>
+  provider?.metered === true ||
+  /api|pay.as.you.go|metered/i.test(provider?.planType ?? '') ||
+  provider?.authType === 'api_key' ||
+  provider?.apiSpend != null;
+
+const isRateLimitedPollerError = (provider) =>
+  provider?.status === 'error' && provider?.usageMetadata?.failureKind === 'rate-limited';
+
 const percentUsed = (bucket) =>
   Number.isFinite(bucket?.usedPercent) && bucket.usedPercent >= 0 && bucket.usedPercent <= 100;
+
+const validResetWindow = (bucket, now) =>
+  bucket.resetsAt === undefined ||
+  bucket.resetsAt === null ||
+  bucket.resetsAt === 0 ||
+  (Number.isFinite(bucket.resetsAt) && bucket.resetsAt > now);
+
+const validCacheTimestamp = (value) =>
+  value === undefined || value === null || value === 0 || (Number.isFinite(value) && value > 0);
+
+function checkRateLimitedCache(
+  provider,
+  shortBucket,
+  windowBucket,
+  { requireShort, requireWindow, paidUsage },
+  now
+) {
+  if (!isRateLimitedPollerError(provider) || paidUsage) return null;
+  if ((shortBucket != null && !percentUsed(shortBucket)) || (windowBucket != null && !percentUsed(windowBucket))) {
+    return null;
+  }
+  const hasShort = shortBucket != null;
+  const hasWindow = windowBucket != null;
+  if ((requireShort && !hasShort) || (requireWindow && !hasWindow) || (!hasShort && !hasWindow)) {
+    return null;
+  }
+  if (!validCacheTimestamp(provider.updatedAt)) return null;
+  let oldestAgeMs = null;
+  const buckets = [shortBucket, windowBucket].filter(Boolean);
+  for (const bucket of buckets) {
+    if (!percentUsed(bucket)) return null;
+    if (!validResetWindow(bucket, now)) return null;
+    if (!validCacheTimestamp(bucket.updatedAt)) return null;
+    const updatedAt = bucket.updatedAt || provider.updatedAt || null;
+    if (updatedAt) {
+      const ageMs = now - updatedAt;
+      if (ageMs > MAX_RATE_LIMITED_CACHE_AGE_MS) return null;
+      const clampedAge = Math.max(0, ageMs);
+      oldestAgeMs = oldestAgeMs === null ? clampedAge : Math.max(oldestAgeMs, clampedAge);
+    }
+    const rawLeftPct = 100 - bucket.usedPercent;
+    const bufferedLeftPct = Math.max(0, rawLeftPct - RATE_LIMITED_CACHE_BUFFER_PCT);
+    if (bufferedLeftPct < RATE_LIMITED_MIN_BUFFERED_LEFT_PCT) return null;
+  }
+  return {
+    shortLeftPct: hasShort ? Math.max(0, 100 - shortBucket.usedPercent - RATE_LIMITED_CACHE_BUFFER_PCT) : null,
+    windowLeft: hasWindow ? Math.max(0, 100 - windowBucket.usedPercent - RATE_LIMITED_CACHE_BUFFER_PCT) : null,
+    cachedQuotaAgeMs: oldestAgeMs,
+    retryAtMs: Number.isFinite(provider.usageMetadata?.retryAtMs) ? provider.usageMetadata.retryAtMs : null
+  };
+}
+
 function hoursUntil(bucket, now) {
   return Number.isFinite(bucket?.resetsAt) && bucket.resetsAt > 0
     ? Math.max(0.25, (bucket.resetsAt - now) / 3_600_000)
@@ -33,8 +152,22 @@ function evaluatePool(
   },
   now
 ) {
-  const shortLeftPct = percentUsed(shortBucket) ? 100 - shortBucket.usedPercent : null;
-  const windowLeft = percentUsed(windowBucket) ? 100 - windowBucket.usedPercent : null;
+  const metered = isMeteredProvider(provider);
+  const pollerRateLimited = !metered && !paidUsage && isRateLimitedPollerError(provider);
+  const cachedDegradation =
+    !metered && pollerRateLimited
+      ? checkRateLimitedCache(provider, shortBucket, windowBucket, { requireShort, requireWindow, paidUsage }, now)
+      : null;
+  const shortLeftPct = cachedDegradation
+    ? cachedDegradation.shortLeftPct
+    : percentUsed(shortBucket)
+      ? 100 - shortBucket.usedPercent
+      : null;
+  const windowLeft = cachedDegradation
+    ? cachedDegradation.windowLeft
+    : percentUsed(windowBucket)
+      ? 100 - windowBucket.usedPercent
+      : null;
   const capReason =
     shortLeftPct !== null && shortLeftPct <= 10
       ? `5h limit near cap (${shortBucket.usedPercent}% used)`
@@ -42,14 +175,8 @@ function evaluatePool(
         ? `${window} cap reached (${windowBucket.usedPercent}% used)`
         : null;
   let reason = 'eligible';
-  if (
-    provider?.metered === true ||
-    /api|pay.as.you.go|metered/i.test(provider?.planType ?? '') ||
-    provider?.authType === 'api_key' ||
-    provider?.apiSpend != null
-  )
-    reason = 'metered provider';
-  else if (!provider || (provider.status !== undefined && provider.status !== 'ok'))
+  if (metered) reason = 'metered provider';
+  else if (!provider || (provider.status !== undefined && provider.status !== 'ok' && !cachedDegradation))
     reason = 'quota provider unavailable';
   else if ((shortBucket != null && shortLeftPct === null) || (windowBucket != null && windowLeft === null))
     reason = 'invalid quota data';
@@ -62,6 +189,7 @@ function evaluatePool(
     reason = `missing ${requireWindow && windowLeft === null ? window : requireShort ? '5h' : 'live'} quota`;
   const eligible = reason === 'eligible';
   const capped = reason === capReason;
+  if (eligible && cachedDegradation) reason = RATE_LIMITED_REASON;
   const rawDaysUntilReset =
     window !== 'monthly' && Number.isFinite(windowBucket?.resetsAt) && windowBucket.resetsAt > now
       ? (windowBucket.resetsAt - now) / 86_400_000
@@ -117,8 +245,88 @@ function evaluatePool(
     shortReset: resetLabel(shortBucket, now),
     weeklyReset: resetLabel(window === 'monthly' ? null : windowBucket, now),
     monthlyReset: resetLabel(window === 'monthly' ? windowBucket : null, now),
-    safeParallelCapacity: eligible ? Math.max(1, Math.min(shortCap, windowCap)) : 0
+    safeParallelCapacity: eligible ? Math.max(1, Math.min(shortCap, windowCap)) : 0,
+    ...(pollerRateLimited
+      ? {
+          pollerRateLimited: true,
+          retryAtMs: cachedDegradation
+            ? cachedDegradation.retryAtMs
+            : Number.isFinite(provider.usageMetadata?.retryAtMs)
+              ? provider.usageMetadata.retryAtMs
+              : null,
+          ...(cachedDegradation ? { cachedQuotaAgeMs: cachedDegradation.cachedQuotaAgeMs } : {})
+        }
+      : {})
   };
+}
+
+function validIdentityHash(rate) {
+  const value = rate?.accountIdentityHash;
+  return typeof value === 'string' && IDENTITY_HASH.test(value) ? value.toLowerCase() : null;
+}
+
+export function syncCrossHostQuotas(hosts = {}, ratesByHost = {}) {
+  const hostEntries = Object.entries(hosts).filter(([, host]) => host?.quotas);
+  for (const [hostName, host] of hostEntries) {
+    const localRates = ratesByHost[hostName] ?? {};
+    for (const [poolName, pool] of Object.entries(host.quotas)) {
+      const providerName = POOL_PROVIDER[poolName];
+      if (!providerName || !pool || pool.paidUsage === true) continue;
+      const localRate = localRates[providerName];
+      if (!localRate || isMeteredProvider(localRate)) continue;
+      if (localRate.extraUsage?.enabled === true && poolName === 'codex') continue;
+      const rateLimited = pool.pollerRateLimited === true || isRateLimitedPollerError(localRate);
+      if (!rateLimited) continue;
+      const localHash = validIdentityHash(localRate);
+      if (!localHash) continue;
+
+      let best = null;
+      for (const [peerName, peer] of hostEntries) {
+        if (peerName === hostName || peer.available === false) continue;
+        const peerRate = ratesByHost[peerName]?.[providerName];
+        if (!peerRate || peerRate.status !== 'ok' || isMeteredProvider(peerRate)) continue;
+        if (peerRate.extraUsage?.enabled === true && poolName === 'codex') continue;
+        const peerHash = validIdentityHash(peerRate);
+        if (!peerHash || peerHash !== localHash) continue;
+        const peerPool = peer.quotas?.[poolName];
+        if (!peerPool || peerPool.paidUsage === true) continue;
+        if (peerPool.eligible !== true && peerPool.capped !== true) continue;
+        const updatedAt = Number.isFinite(peerRate.updatedAt) ? peerRate.updatedAt : 0;
+        if (!best || updatedAt > best.updatedAt) {
+          best = { peerPool, updatedAt };
+        }
+      }
+      if (!best) continue;
+      const { peerPool } = best;
+      host.quotas[poolName] = {
+        eligible: peerPool.eligible,
+        capped: peerPool.capped,
+        paidUsage: false,
+        reason: peerPool.eligible
+          ? CROSS_HOST_SYNC_REASON
+          : `${peerPool.reason} (synced from paired host; local usage poller rate-limited)`,
+        tier: peerPool.tier,
+        score: peerPool.score,
+        shortLeftPct: peerPool.shortLeftPct,
+        weeklyLeftPct: peerPool.weeklyLeftPct,
+        monthlyLeftPct: peerPool.monthlyLeftPct,
+        effectiveLeftPct: peerPool.effectiveLeftPct,
+        runwayPctPerDay: peerPool.runwayPctPerDay,
+        paceAheadPct: peerPool.paceAheadPct,
+        paceMultiplier: peerPool.paceMultiplier,
+        shortReset: peerPool.shortReset,
+        weeklyReset: peerPool.weeklyReset,
+        monthlyReset: peerPool.monthlyReset,
+        safeParallelCapacity: peerPool.safeParallelCapacity,
+        pollerRateLimited: true,
+        syncedFromHost: true,
+        retryAtMs: Number.isFinite(localRate.usageMetadata?.retryAtMs)
+          ? localRate.usageMetadata.retryAtMs
+          : (pool.retryAtMs ?? null)
+      };
+    }
+  }
+  return hosts;
 }
 
 export function evaluateQuotas(rateLimits = {}, now = Date.now(), { host = 'local', opencodeAvailable } = {}) {

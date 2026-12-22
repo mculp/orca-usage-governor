@@ -77,6 +77,10 @@ export type Quota = {
   runwayPctPerDay: number;
   paceAheadPct?: number | null;
   paceMultiplier?: number;
+  pollerRateLimited?: boolean;
+  syncedFromHost?: boolean;
+  retryAtMs?: number | null;
+  cachedQuotaAgeMs?: number | null;
   eligible: boolean;
   reason: string;
 };

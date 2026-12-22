@@ -15,7 +15,7 @@ import {
 import { healthReason, healthWarning, hostLimits } from './health.mjs';
 import { getAbStatus, getAllAbStatuses } from './ab-test.mjs';
 import { hasCredential, hostRef } from './privacy.mjs';
-import { evaluateQuotas } from './quotas.mjs';
+import { evaluateQuotas, syncCrossHostQuotas } from './quotas.mjs';
 
 const recentDecisionLimit = 40;
 
@@ -102,6 +102,7 @@ async function fleetSnapshot(dependencies, includeQuotas) {
   const missing = [...new Set([...workers.unavailableHosts, ...chats.unavailableHosts].map(canonicalHost))];
   const leases = pruneLeases(readGovernorState(stateFile), workers.rows, now(), chats.rows, missing, canonicalHost);
   const hosts = {};
+  const ratesByHost = {};
   for (const name of new Set(['local', ...Object.keys(config.hosts)])) {
     const host = config.hosts[name];
     const available =
@@ -114,6 +115,7 @@ async function fleetSnapshot(dependencies, includeQuotas) {
         /* Surface a missing quota explicitly. */
       }
     }
+    ratesByHost[name] = rates ?? {};
     let health = null;
     if (available || name === 'local') {
       try {
@@ -147,6 +149,7 @@ async function fleetSnapshot(dependencies, includeQuotas) {
       }) } : {})
     };
   }
+  if (includeQuotas) syncCrossHostQuotas(hosts, ratesByHost);
   return { config, hosts, workers, chats, leases, canonicalHost, rows: recent(logFile), refreshedAt: now() };
 }
 

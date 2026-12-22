@@ -7,6 +7,7 @@ import { record, safeHost, writeAtomicState } from './config.mjs';
 import { FABLE, canonicalModel, MODEL_POLICY } from './catalog.mjs';
 import { probeCodexAuth, probeHealth, probeMemory, readLocalHealth } from './health.mjs';
 import { withoutCredentials } from './privacy.mjs';
+import { extractProviderAccountId, hashAccountIdentity } from './quotas.mjs';
 
 export const DEFAULT_LEASE_TTL_MS = 15 * 60_000;
 export const EXPIRED_RUNNING_GRACE_MS = 2 * 60 * 60_000;
@@ -491,9 +492,53 @@ function quotaProbe(health, codexAuth, memory) {
         ? value
         : {
             usedPercent: Number.isFinite(value.usedPercent) ? value.usedPercent : null,
-            resetsAt: Number.isFinite(value.resetsAt) ? value.resetsAt : null
+            resetsAt: Number.isFinite(value.resetsAt) ? value.resetsAt : null,
+            ...(Number.isFinite(value.updatedAt) ? { updatedAt: value.updatedAt } : {})
           };
+    const { createHash } = require('node:crypto');
+    const nonEmpty = (value) => (typeof value === 'string' && value.trim() ? value.trim() : null);
+    const identityFor = (provider, rate) => {
+      const section = reply.result?.[provider];
+      const readingId = nonEmpty(rate?.usageMetadata?.readingAccount?.accountId);
+      const activeId =
+        readingId ??
+        nonEmpty(section?.activeAccountIdsByRuntime?.host) ??
+        nonEmpty(section?.activeAccountId) ??
+        (provider === 'antigravity' ? nonEmpty(section?.selectedAccountId) : null);
+      let rawId = null;
+      if (activeId) {
+        const accounts = Array.isArray(section?.accounts) ? section.accounts : [];
+        const matched = accounts.find((entry) => entry?.id === activeId);
+        rawId = matched
+          ? provider === 'claude'
+            ? nonEmpty(matched.organizationUuid)
+            : provider === 'codex'
+              ? nonEmpty(matched.providerAccountId)
+              : (nonEmpty(matched.organizationUuid) ?? nonEmpty(matched.providerAccountId) ?? nonEmpty(matched.subject))
+          : null;
+      } else if (provider === 'claude') {
+        rawId = nonEmpty(section?.systemDefaultOrganizationUuid) ?? nonEmpty(rate?.organizationUuid) ?? nonEmpty(rate?.providerAccountId);
+      } else if (provider === 'codex') {
+        rawId = nonEmpty(section?.systemDefault?.providerAccountId) ?? nonEmpty(rate?.providerAccountId);
+      } else if (provider === 'antigravity') {
+        rawId = nonEmpty(section?.currentAccount?.subject) ?? nonEmpty(rate?.organizationUuid) ?? nonEmpty(rate?.providerAccountId);
+      } else {
+        rawId = nonEmpty(rate?.providerAccountId) ?? nonEmpty(rate?.organizationUuid);
+      }
+      return rawId ? createHash('sha256').update(rawId).digest('hex') : undefined;
+    };
     const statuses = ['ok', 'unavailable', 'error', 'loading', 'stale'];
+    const failureKinds = [
+      'rate-limited',
+      'stale-token',
+      'missing-credentials',
+      'auth-error',
+      'signed-out',
+      'cli-unavailable',
+      'network-error',
+      'timeout',
+      'unknown'
+    ];
     const plans = ['free', 'prolite', 'plus', 'pro', 'max', 'max_5x', 'max_20x', 'team', 'business', 'enterprise'];
     const bucketIds = ['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly'];
     const bucketNames = [
@@ -514,6 +559,13 @@ function quotaProbe(health, codexAuth, memory) {
         (codexMode === 'apikey' ||
           Boolean(process.env.CODEX_API_KEY) ||
           (codexMode !== 'chatgpt' && Boolean(process.env.OPENAI_API_KEY)));
+      const meta = rate.usageMetadata && typeof rate.usageMetadata === 'object' ? rate.usageMetadata : null;
+      const failureKind =
+        meta && typeof meta.failureKind === 'string' && failureKinds.includes(meta.failureKind)
+          ? meta.failureKind
+          : undefined;
+      const retryAtMs = meta && Number.isFinite(meta.retryAtMs) ? meta.retryAtMs : undefined;
+      const accountIdentityHash = identityFor(provider, rate);
       result[provider] = {
         metered:
           apiKey ||
@@ -529,6 +581,16 @@ function quotaProbe(health, codexAuth, memory) {
         status: rate.status === undefined ? undefined : statuses.includes(rate.status) ? rate.status : 'error',
         planType:
           typeof rate.planType === 'string' && plans.includes(rate.planType.toLowerCase()) ? rate.planType : undefined,
+        ...(Number.isFinite(rate.updatedAt) ? { updatedAt: rate.updatedAt } : {}),
+        ...(failureKind || retryAtMs !== undefined
+          ? {
+              usageMetadata: {
+                ...(failureKind ? { failureKind } : {}),
+                ...(retryAtMs !== undefined ? { retryAtMs } : {})
+              }
+            }
+          : {}),
+        ...(accountIdentityHash ? { accountIdentityHash } : {}),
         session: window(rate.session),
         weekly: window(rate.weekly),
         fableWeekly: window(rate.fableWeekly),
@@ -759,7 +821,25 @@ export function createOrcaReaders(options = {}) {
   };
   return {
     readQuotas(host = 'local') {
-      if (host === 'local') return readJson(['account', 'list', '--json']).rateLimits;
+      if (host === 'local') {
+        const reply = readJson(['account', 'list', '--json']);
+        const rates = reply.rateLimits;
+        if (!record(rates)) return rates;
+        const enriched = { ...rates };
+        for (const provider of ['codex', 'claude', 'antigravity', 'cursor']) {
+          const rate = rates[provider];
+          if (!record(rate)) continue;
+          const identityHash =
+            (typeof rate.accountIdentityHash === 'string' && HASH.test(rate.accountIdentityHash)
+              ? rate.accountIdentityHash.toLowerCase()
+              : null) ?? hashAccountIdentity(extractProviderAccountId(provider, reply, rate));
+          if (identityHash || 'organizationUuid' in rate || 'providerAccountId' in rate) {
+            const { organizationUuid: _org, providerAccountId: _acct, ...rest } = rate;
+            enriched[provider] = identityHash ? { ...rest, accountIdentityHash: identityHash } : rest;
+          }
+        }
+        return enriched;
+      }
       if (options.dryRun) return undefined;
       healthByHost.delete(host);
       return readRemoteQuotas(
