@@ -33,6 +33,7 @@ import { healthReason, healthWarning, hostLimits } from './health.mjs';
 import { evaluateQuotas, needsPeerQuotaSync, syncCrossHostQuotas } from './quotas.mjs';
 import { chooseAbArm, resolveAbExperiment, sanitizeAbSlug } from './ab-test.mjs';
 import { buildJevQualityHint, lookupScorecardMultiplier, readScorecardCache } from './scorecard.mjs';
+import { isModelDeniedByLock, matchRepoLock, repoLockSummary } from './repo-locks.mjs';
 import { resolveLaunchCaller } from '../feed/orca-db.js';
 import { sanitizeOverrideReason } from '../provenance.js';
 import {
@@ -125,7 +126,7 @@ function preferences(tier, heavyCoding) {
 function selectModels(
   quotas,
   groups,
-  { policy, counts, count, unavailable, scorecard = null, tierGroup = null, allowScorecard = true, allowHeliumFirst = true, allowRetired = false }
+  { policy, counts, count, unavailable, scorecard = null, tierGroup = null, allowScorecard = true, allowHeliumFirst = true, allowRetired = false, ignorePaidPace = false }
 ) {
   const choices = groups.flat();
   const candidates = Object.entries(MODEL_POLICY)
@@ -179,12 +180,14 @@ function selectModels(
     row.eligible &&
     Number.isFinite(row.effectiveLeftPct) &&
     row.effectiveLeftPct >= heliumMinLeftPct;
-  const runway = (row) => (row.runwayPctPerDay * (row.paceMultiplier ?? 1)) / (1 + 0.1 * (used.get(row.pool) ?? 0));
+  const runway = (row) =>
+    (row.runwayPctPerDay * (ignorePaidPace ? 1 : (row.paceMultiplier ?? 1))) / (1 + 0.1 * (used.get(row.pool) ?? 0));
   const poolRank = (row) => runway(row) * qualityFor(row).multiplier;
   for (let lane = 1; lane <= count; lane++) {
     const available = ordered.find((group) => group.some(canRun))?.filter(canRun);
     if (!available) break;
     const protectPaid = (row) =>
+      !ignorePaidPace &&
       row.paidUsage && row.weeklyLeftPct !== null && row.weeklyLeftPct < 20 &&
       available.some((peer) => peer.pool !== row.pool && peer.effectiveLeftPct >= 30);
     const [pick] = available.sort(
@@ -248,7 +251,8 @@ function placementError(request) {
 export class InvalidPlacement extends Error {}
 
 export async function governWorkers(request = {}, dependencies = {}) {
-  const { env = process.env, cwd = process.cwd(), now = Date.now, fetch = globalThis.fetch } = dependencies;
+  const { env = process.env, now = Date.now, fetch = globalThis.fetch } = dependencies;
+  const cwd = request.cwd ?? dependencies.cwd ?? process.cwd();
   const config = dependencies.config ? normalizeConfig(dependencies.config) : readConfig(env);
   const { policy, hosts } = config;
   const autoHost =
@@ -337,6 +341,48 @@ export async function governWorkers(request = {}, dependencies = {}) {
   const override = resolveOverride(request.override, policy.allowlistedOverrides);
   if (overrideUsed && !override) return { decision: blocked('invalid_override', 'override_outside_allowlist') };
   if (override) base.overrideRequested = override;
+  const routedOverride = override ? routeModel(override, policy) : null;
+  let matchedWorkspace = null;
+  let resolvedWorktree = request.worktree;
+  const resolveRepoLock = (extraRepo) =>
+    matchRepoLock(policy, {
+      repo: extraRepo ?? request.repo,
+      repoId:
+        request.repoId ??
+        matchedWorkspace?.repoId ??
+        matchedWorkspace?.projectId ??
+        workspaceRepoId(matchedWorkspace?.worktreeId ?? matchedWorkspace?.id) ??
+        workspaceRepoId(resolvedWorktree ?? request.worktree),
+      repoName:
+        request.repoName ??
+        matchedWorkspace?.repoName ??
+        matchedWorkspace?.projectName ??
+        matchedWorkspace?.name ??
+        matchedWorkspace?.displayName,
+      worktree: resolvedWorktree ?? request.worktree,
+      worktreePath: request.worktreePath ?? matchedWorkspace?.path,
+      cwd,
+      projectPath: request.projectPath ?? matchedWorkspace?.repoPath ?? matchedWorkspace?.projectPath,
+      project: request.project ?? matchedWorkspace?.project
+    });
+  const overrideDeniedDecision = (lock, currentLeases) => {
+    if (!lock || !override) return null;
+    const rawDenied = isModelDeniedByLock(lock, override.id, override.agent);
+    const routedDenied = routedOverride ? isModelDeniedByLock(lock, routedOverride.id, routedOverride.agent) : false;
+    if (!rawDenied && !routedDenied) return null;
+    return {
+      ...(currentLeases !== undefined ? { leases: currentLeases } : {}),
+      decision: blocked('policy_blocked', 'repo_lock_model_denied', {
+        repoLock: repoLockSummary(lock, { blocked: true })
+      })
+    };
+  };
+  let repoLock = resolveRepoLock();
+  if (repoLock) {
+    base.repoLock = repoLockSummary(repoLock);
+    const denied = overrideDeniedDecision(repoLock);
+    if (denied) return denied;
+  }
   if (request.on && !Object.hasOwn(hosts, host))
     return { decision: blocked('invalid_placement', 'unknown_paired_host') };
 
@@ -366,6 +412,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
     try {
       const worktree = await resolveWorkspace(request.worktree, host);
       if (typeof worktree !== 'string' || !worktree) throw new Error('Unknown Orca workspace');
+      resolvedWorktree = worktree;
       identity = taskIdentity({ ...request, worktree }, cwd, summary);
       base.dedupKey = identity.dedupKey;
     } catch {
@@ -383,9 +430,22 @@ export async function governWorkers(request = {}, dependencies = {}) {
   const chats = normalizeInventory(chatRead.value, 'worktrees');
   const { rows: workers } = inventory;
   const { rows: worktrees } = chats;
-  if (!base.repoHash && host === 'local' && (request.worktree ?? 'current') === 'current') {
-    const workspace = worktrees.find((row) => row.path === cwd && canonicalHost(row.host ?? row.hostId ?? 'local') === 'local');
-    base.repoHash = handleHashes(workspace?.repoId ?? workspaceRepoId(workspace?.worktreeId ?? workspace?.id))[0];
+  matchedWorkspace =
+    worktrees.find(
+      (row) =>
+        (resolvedWorktree && (row.worktreeId === resolvedWorktree || row.id === resolvedWorktree || row.path === resolvedWorktree)) ||
+        (host === 'local' && (request.worktree ?? 'current') === 'current' && row.path === cwd && canonicalHost(row.host ?? row.hostId ?? 'local') === 'local')
+    ) ?? null;
+  if (!base.repoHash && matchedWorkspace) {
+    base.repoHash = handleHashes(matchedWorkspace?.repoId ?? matchedWorkspace?.projectId ?? workspaceRepoId(matchedWorkspace?.worktreeId ?? matchedWorkspace?.id))[0];
+  }
+  if (!repoLock) {
+    repoLock = resolveRepoLock();
+    if (repoLock) {
+      base.repoLock = repoLockSummary(repoLock);
+      const denied = overrideDeniedDecision(repoLock, leases);
+      if (denied) return denied;
+    }
   }
   const local = localTier(summary);
   const unavailableHosts = [...new Set([...inventory.unavailableHosts, ...chats.unavailableHosts].map(canonicalHost))];
@@ -497,12 +557,32 @@ export async function governWorkers(request = {}, dependencies = {}) {
   if (capReason(host) && !tryRemote) return { leases, decision: blocked('cap_blocked', capReason(host)) };
   if (localHealth && !tryRemote) return { leases, decision: blocked('health_blocked', localHealth) };
   let repo = request.repo;
+  const hasEnabledRepoLocks = Array.isArray(policy.repoLocks) && policy.repoLocks.some((lock) => lock?.enabled !== false);
   if (!repo && (newTree(request) || tryRemote)) {
     try {
       repo = await currentRepo();
       base.repoHash ??= handleHashes(repo?.replace(/^id:/, ''))[0];
     } catch {
       /* Orca can still infer local placement. */
+    }
+  }
+  if (!repoLock && hasEnabledRepoLocks) {
+    let lockRepo = repo;
+    if (!lockRepo) {
+      try {
+        lockRepo = await currentRepo();
+        base.repoHash ??= handleHashes(lockRepo?.replace(/^id:/, ''))[0];
+      } catch {
+        /* Ignore unresolved current repo during lock probe. */
+      }
+    }
+    if (lockRepo) {
+      repoLock = resolveRepoLock(lockRepo);
+      if (repoLock) {
+        base.repoLock = repoLockSummary(repoLock);
+        const denied = overrideDeniedDecision(repoLock, leases);
+        if (denied) return denied;
+      }
     }
   }
   const remoteRepo = async (name) => {
@@ -531,7 +611,8 @@ export async function governWorkers(request = {}, dependencies = {}) {
           : null)
     : null;
   const jevQualityHint = buildJevQualityHint(scorecard, env);
-  const explicitTier = request.task?.isScriptable === true ? 'script'
+  const bypassScript = Boolean(repoLock?.bypassScriptTier);
+  const explicitTier = !bypassScript && request.task?.isScriptable === true ? 'script'
     : effectiveNeeds3d ? 'fable_complex'
       : request.tier === 'fast_inference' || request.fast === true ||
         request.task?.fast === true || request.task?.isFast === true ? 'fast_inference' : null;
@@ -541,24 +622,27 @@ export async function governWorkers(request = {}, dependencies = {}) {
       ? { ...NO_JEV, fallbackReason: 'jev_disabled' }
       : ((dependencies.decisionSocket ? await askWorker(dependencies.decisionSocket, summary) : null) ??
         (await askJev(summary, { ...dependencies, env, fetch, qualityHint: jevQualityHint })));
-  const tier = override ? null : explicitTier ?? (jev.fallbackReason ? local : jev.jevTier);
+  const rawTier = override ? null : explicitTier ?? (jev.fallbackReason ? local : jev.jevTier);
+  const tier = bypassScript && rawTier === 'script' ? 'gpt_routine' : rawTier;
   Object.assign(base, jev, { tier });
   if (isUnsafeJevResponse(jev.fallbackReason)) return { leases, decision: blocked('jev_rejected', jev.fallbackReason) };
   if (tier === 'script') return { leases, decision: blocked('script', 'prefer_script') };
   const heavy = jev.fallbackReason ? Number(request.task?.fileCount >= 4) : jev.heavyCoding;
   const abExplicit = !isQaLaunch && request.abTest === true;
   const safeAbLane = sanitizeAbSlug(request.abLane, 48, env);
-  const abConfig = resolveAbExperiment(policy, {
-    tier,
-    origin: request.origin,
-    isQaLaunch,
-    abExplicit,
-    abLane: safeAbLane,
-    abExperimentId: request.abExperimentId,
-    override,
-    noAbTest: request.noAbTest === true,
-    env
-  });
+  const abConfig = repoLock?.bypassAbExperiments
+    ? null
+    : resolveAbExperiment(policy, {
+        tier,
+        origin: request.origin,
+        isQaLaunch,
+        abExplicit,
+        abLane: safeAbLane,
+        abExperimentId: request.abExperimentId,
+        override,
+        noAbTest: request.noAbTest === true,
+        env
+      });
   const abArms = abConfig?.arms?.map((spec) => resolveOverride(spec)).filter(Boolean) ?? [];
   const lanePrimarySpec =
     safeAbLane && Object.hasOwn(abConfig?.lanePrimaryArms ?? {}, safeAbLane)
@@ -585,12 +669,67 @@ export async function governWorkers(request = {}, dependencies = {}) {
           : heavy >= 0.6
             ? 'code'
             : 'light';
-  const preferred = override ? [[override]] : abActive ? [effectiveAbArms] : preferences(tier, heavy);
-  // An automatic intensive 3D or A/B selection may only use the configured arms.
-  const choiceFor = (choice) => (tier === 'fable_complex' || abActive) ? choice : routeModel(choice, policy);
-  const groups = preferred.map((group) => group.map(choiceFor));
+  const lockHasAllowed = Boolean(repoLock && repoLock.allowedModels.length > 0);
+  const lockTupleFor = (id) => {
+    if (override && override.id === id) return override;
+    const efforts = MODEL_POLICY[id].efforts;
+    const explicitEffort = typeof request.effort === 'string' && efforts.includes(request.effort.trim().toLowerCase())
+      ? request.effort.trim().toLowerCase()
+      : null;
+    const effort =
+      explicitEffort ??
+      (id === repoLock.defaultModel && repoLock.defaultEffort !== null
+        ? repoLock.defaultEffort
+        : repoLock.defaultModel === null && repoLock.defaultEffort !== null && efforts.includes(repoLock.defaultEffort)
+          ? repoLock.defaultEffort
+          : MODEL_POLICY[id].defaultEffort);
+    return tuple(id, effort);
+  };
+  let preferred;
+  if (lockHasAllowed) {
+    if (override) {
+      preferred = [[override]];
+    } else {
+      const allowedTuples = repoLock.allowedModels
+        .map(lockTupleFor)
+        .filter((choice) => !isModelDeniedByLock(repoLock, choice.id, choice.agent));
+      if (repoLock.defaultModel) {
+        const def = allowedTuples.find((choice) => choice.id === repoLock.defaultModel);
+        const rest = allowedTuples.filter((choice) => choice.id !== repoLock.defaultModel);
+        preferred = def ? (rest.length ? [[def], rest] : [[def]]) : allowedTuples.length ? [allowedTuples] : [];
+      } else {
+        preferred = allowedTuples.length ? [allowedTuples] : [];
+      }
+    }
+  } else {
+    preferred = override ? [[override]] : abActive ? [effectiveAbArms] : preferences(tier, heavy);
+  }
+  // An automatic intensive 3D, A/B, or allowedModels-locked selection may only use the configured arms.
+  const choiceFor = (choice) => (tier === 'fable_complex' || abActive || lockHasAllowed) ? choice : routeModel(choice, policy);
+  const groups = preferred
+    .map((group) =>
+      group
+        .map(choiceFor)
+        .filter((choice) => choice && (!repoLock || !isModelDeniedByLock(repoLock, choice.id, choice.agent)))
+    )
+    .filter((group) => group.length > 0);
+  if (repoLock && !groups.length) {
+    return {
+      leases,
+      decision: blocked('policy_blocked', 'repo_lock_model_unavailable', {
+        repoLock: repoLockSummary(repoLock, { blocked: true }),
+        deferral: {
+          requiredModel: null,
+          requiredModels: [...repoLock.allowedModels],
+          reason: 'repo_lock_model_unavailable',
+          substituteAllowed: false,
+          autoRetry: false
+        }
+      })
+    };
+  }
   const [primary] = groups[0];
-  const strict = tier === 'fable_complex' || abActive || canonicalModel(override?.id) === FABLE;
+  const strict = tier === 'fable_complex' || abActive || lockHasAllowed || canonicalModel(override?.id) === FABLE;
   const redirect = (choice) => policy.modelRedirects[choice.id] ?? policy.modelRedirects[canonicalModel(choice.id)];
   const redirectFields = (choice) => {
     const configuredReason = redirect(choice)?.reason;
@@ -606,11 +745,39 @@ export async function governWorkers(request = {}, dependencies = {}) {
   if (override && primary.redirected) Object.assign(base, redirectFields(override));
   const defer = (reason) => ({
     requiredModel: primary.id,
-    ...((tier === 'fable_complex' || abActive) && { requiredModels: groups[0].map(({ id }) => id) }),
+    ...((tier === 'fable_complex' || abActive || lockHasAllowed) && {
+      requiredModels: lockHasAllowed ? [...repoLock.allowedModels] : groups[0].map(({ id }) => id)
+    }),
     reason,
     substituteAllowed: false,
     autoRetry: false
   });
+  const repoLockDefer = (name, rates, fields) => {
+    const lockIds = lockHasAllowed ? repoLock.allowedModels : [primary.id];
+    const lockCandidates = lockIds
+      .map((id) => fields.candidates.find((row) => row.id === id))
+      .filter(Boolean);
+    const allReasons = new Set(lockCandidates.map((row) => row.reason).filter(Boolean));
+    if (!rates && name !== 'local') {
+      return { action: 'quota_blocked', reason: 'repo_lock_quota_unavailable' };
+    }
+    if (lockCandidates.length && lockCandidates.every((row) => row.reason === 'model_concurrency_cap')) {
+      return { action: 'cap_blocked', reason: 'repo_lock_model_concurrency_cap' };
+    }
+    if (lockCandidates.length && lockCandidates.every((row) => row.reason === 'cross_host_state_unavailable')) {
+      return { action: 'cap_blocked', reason: 'repo_lock_cross_host_state_unavailable' };
+    }
+    if (lockCandidates.length && lockCandidates.every((row) => row.reason === 'model_paused')) {
+      return { action: 'policy_blocked', reason: 'repo_lock_model_paused' };
+    }
+    if (lockCandidates.length && lockCandidates.every((row) => !row.eligible && !row.reason?.startsWith('model_'))) {
+      return { action: 'quota_blocked', reason: 'repo_lock_quota_unavailable' };
+    }
+    if (allReasons.has('model_concurrency_cap')) {
+      return { action: 'cap_blocked', reason: 'repo_lock_model_concurrency_cap' };
+    }
+    return { action: 'deferred', reason: 'repo_lock_model_unavailable' };
+  };
   const hasOpencode = (name) => opencodeOnHost(name, { ...dependencies, config, env, cwd });
   const rateReads = new Map();
   const readRates = (name) => {
@@ -658,9 +825,10 @@ export async function governWorkers(request = {}, dependencies = {}) {
       unavailable: unavailableHosts,
       scorecard,
       tierGroup: targetTierGroup,
-      allowScorecard: !override,
-      allowHeliumFirst: !override,
-      allowRetired: Boolean(override)
+      allowScorecard: !override && !lockHasAllowed,
+      allowHeliumFirst: !override && !repoLock,
+      allowRetired: Boolean(override),
+      ignorePaidPace: Boolean(repoLock)
     });
     if (abActive) {
       const abResult = chooseAbArm({
@@ -711,21 +879,47 @@ export async function governWorkers(request = {}, dependencies = {}) {
       }
       return fields;
     }
+    if (repoLock && !fields.assignments.length && repoLock.deferWhenUnavailable !== false) {
+      const lockDefer = repoLockDefer(name, rates, fields);
+      fields.deferredCount = count;
+      fields.deferral = defer(lockDefer.reason);
+      fields.deferAction = lockDefer.action;
+      fields.repoLock = repoLockSummary(repoLock, { blocked: true });
+      return fields;
+    }
     if (strict && fields.assignments.length < count) {
       const candidate = fields.candidates.find((row) => row.id === primary.id);
       const reason =
-        !rates && name !== 'local'
-          ? 'remote_quota_unavailable'
-          : candidate.reason === 'cross_host_state_unavailable' || candidate.reason.startsWith('model_')
-            ? candidate.reason
-            : 'required_model_quota_unavailable';
+        repoLock
+          ? repoLockDefer(name, rates, fields).reason
+          : !rates && name !== 'local'
+            ? 'remote_quota_unavailable'
+            : candidate.reason === 'cross_host_state_unavailable' || candidate.reason.startsWith('model_')
+              ? candidate.reason
+              : 'required_model_quota_unavailable';
       fields.deferredCount = count - fields.assignments.length;
       fields.deferral = defer(reason);
+      if (repoLock) {
+        fields.deferAction = repoLockDefer(name, rates, fields).action;
+        fields.repoLock = repoLockSummary(repoLock, { blocked: true });
+      }
     }
     return fields;
   };
   const allowed = (target, targetRepo, fields) => {
     const { id, agent, model, effort, heliumPreferred, scorecardAdjustment } = fields.assignments[0];
+    if (repoLock && isModelDeniedByLock(repoLock, id, agent)) {
+      return {
+        leases,
+        decision: blocked('policy_blocked', 'repo_lock_model_denied', {
+          ...fields,
+          selected: null,
+          assignments: [],
+          launchAllowed: false,
+          repoLock: repoLockSummary(repoLock, { blocked: true })
+        })
+      };
+    }
     const picked = preferred.flat().find((choice) => {
       const routed = choiceFor(choice);
       return routed.id === id && routed.effort === effort;
@@ -808,8 +1002,10 @@ export async function governWorkers(request = {}, dependencies = {}) {
   if (remoteHealth) return { leases, decision: blocked('health_blocked', remoteHealth) };
   const fields = select(host, rates, await hostQuotas(host, rates));
   const candidate = fields.candidates.find((row) => row.id === primary.id);
-  if (fields.deferral && !fields.assignments.length)
-    return { leases, decision: blocked('deferred', fields.deferral.reason, fields) };
+  if (fields.deferral && !fields.assignments.length) {
+    const { deferAction, ...cleanFields } = fields;
+    return { leases, decision: blocked(deferAction ?? 'deferred', cleanFields.deferral.reason, cleanFields) };
+  }
   if (!rates && !fields.assignments.length)
     return {
       leases,
@@ -861,6 +1057,8 @@ const commonOptions = {
   name: { type: 'string' },
   on: { type: 'string' },
   repo: { type: 'string' },
+  cwd: { type: 'string' },
+  effort: { type: 'string' },
   item: { type: 'string' },
   'dedup-key': { type: 'string' },
   'state-file': { type: 'string' },
@@ -915,6 +1113,8 @@ export function parseGovernorArgs(argv, extraOptions = {}, { selectOnly = false 
     retryOfDispatchId: values['retry-of'],
     on: values.on,
     repo: values.repo,
+    cwd: values.cwd,
+    effort: values.effort,
     item: values.item,
     selectOnly,
     name: values.name,

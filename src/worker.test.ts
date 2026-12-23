@@ -11,6 +11,17 @@ const event = {
   command: "'claude' '--model' 'claude-fable-5-2' '--dangerously-skip-permissions'"
 };
 
+const lockedRow = {
+  id: '00000000-0000-4000-8000-000000000001::/tmp/example/locked-alpha',
+  kind: 'worktree',
+  name: 'locked-alpha',
+  hostId: 'local',
+  path: '/tmp/example/locked-alpha',
+  branch: 'main',
+  projectId: '00000000-0000-4000-8000-000000000001',
+  project: 'locked-alpha'
+};
+
 async function setup(name: keyof typeof scenarios = 'default') {
   const scenario = scenarios[name];
   const host = mockHost({
@@ -18,7 +29,7 @@ async function setup(name: keyof typeof scenarios = 'default') {
     results: {
       ...scenario.results,
       'workspace.list': {
-        workspaces: [row, { ...row, id: 'other', hostId: 'ssh:remote-node' }],
+        workspaces: [row, lockedRow, { ...row, id: 'other', hostId: 'ssh:remote-node' }],
         truncated: false
       }
     }
@@ -155,6 +166,99 @@ test('edits paired hosts, syncs settings and serves savings', async () => {
     await worker.command('governor.refresh');
     await worker.command('governor.open');
     assert.deepEqual(worker.refusals, []);
+  } finally {
+    await worker.deactivate();
+  }
+});
+
+test('enforces repoLocks on agent.launch.before while allowing locked model and leaving unlocked repos alone', async () => {
+  const worker = await setup('enforcingWithRedirect');
+  try {
+    await worker.request('policy.update', {
+      hookMode: 'enforce',
+      repoLocks: [
+        {
+          id: 'strict-project-lock',
+          enabled: true,
+          matchRepos: ['locked-alpha', '00000000-0000-4000-8000-000000000001'],
+          matchPathPrefixes: ['/tmp/example/locked-alpha'],
+          allowedModels: ['codex/gpt-6.3-astra'],
+          defaultModel: 'codex/gpt-6.3-astra',
+          defaultEffort: 'max',
+          denyProviders: ['claude', 'anthropic'],
+          denyModelPatterns: ['claude/*', '*/claude-*', '*anthropic*'],
+          bypassAbExperiments: true,
+          bypassScriptTier: false,
+          deferWhenUnavailable: true,
+          reason: 'repo_policy_lock'
+        }
+      ]
+    });
+
+    // Denied: bare claude with omitted model
+    const bareClaude = await worker.hooks.fire('agent.launch.before', {
+      agent: 'claude',
+      workspaceKind: 'worktree',
+      workspaceId: lockedRow.id,
+      env: {},
+      command: 'claude'
+    });
+    assert(bareClaude.kind === 'deny');
+    assert.match(bareClaude.reason, /strict-project-lock/);
+    assert.match(bareClaude.reason, /codex\/gpt-6\.3-astra/);
+
+    // Denied: cursor/claude-*
+    const cursorClaude = await worker.hooks.fire('agent.launch.before', {
+      agent: 'cursor',
+      workspaceKind: 'worktree',
+      workspaceId: lockedRow.id,
+      env: {},
+      command: "'cursor-agent' '--model' 'claude-opus-5-6'"
+    });
+    assert(cursorClaude.kind === 'deny');
+    assert.match(cursorClaude.reason, /strict-project-lock/);
+
+    // Denied: non-allowed Antigravity model
+    const helium = await worker.hooks.fire('agent.launch.before', {
+      agent: 'antigravity',
+      workspaceKind: 'worktree',
+      workspaceId: lockedRow.id,
+      env: {},
+      command: "'agy' '--model' 'gemini-helium'"
+    });
+    assert(helium.kind === 'deny');
+
+    // Allowed: codex/gpt-6.3-astra:max
+    const allowedAstra = await worker.hooks.fire('agent.launch.before', {
+      agent: 'codex',
+      workspaceKind: 'worktree',
+      workspaceId: lockedRow.id,
+      env: {},
+      command: "'codex' '--model' 'gpt-6.3-astra' '--effort' 'max'"
+    });
+    assert(allowedAstra.kind === 'continue');
+
+    // Unlocked repo remains governed by normal redirect policy, not blocked by repoLock.
+    const unlocked = await worker.hooks.fire('agent.launch.before', event);
+    assert(unlocked.kind === 'continue');
+    assert.equal(
+      unlocked.event.command,
+      "'claude' '--model' 'claude-opus-5-5' '--dangerously-skip-permissions' --effort 'high'"
+    );
+
+    // Shadow mode logs violation without blocking.
+    await worker.request('policy.update', { hookMode: 'shadow' });
+    const shadow = await worker.hooks.fire('agent.launch.before', {
+      agent: 'claude',
+      workspaceKind: 'worktree',
+      workspaceId: lockedRow.id,
+      env: {},
+      command: 'claude'
+    });
+    assert(shadow.kind === 'continue');
+    const latest = (await worker.request('state.get')).snapshot.decisions[0];
+    assert.equal(latest.action, 'deny');
+    assert.equal(latest.reason, 'repo_lock_model_denied');
   } finally {
     await worker.deactivate();
   }

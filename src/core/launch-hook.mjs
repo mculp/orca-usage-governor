@@ -4,6 +4,7 @@ import { handleHashes, workspaceRepoId } from './fleet.mjs';
 import { isLinkedWorktree, writeLaunchBinding } from './launch-provenance.mjs';
 import { appendTelemetry } from './launcher.mjs';
 import { hasCredential } from './privacy.mjs';
+import { isModelDeniedByLock, matchRepoLock, repoLockSummary } from './repo-locks.mjs';
 import { background } from './runtime.mjs';
 import { generateDecisionId, normalizeSessionId } from '../provenance.js';
 
@@ -117,12 +118,71 @@ function rewrite(command, parsed, target, explicitEffort) {
   return { command, effort: selectedEffort };
 }
 
+function commandExecutableAgent(command) {
+  if (typeof command !== 'string') return null;
+  const trimmed = command.trim();
+  if (!trimmed) return null;
+  const first = /^'([^']+)'|^"([^"]+)"|^(\S+)/.exec(trimmed);
+  const token = first?.[1] ?? first?.[2] ?? first?.[3];
+  const exe = token?.split('/').pop();
+  return exe && Object.hasOwn(executables, exe) ? executables[exe] : null;
+}
+
 export function evaluateLaunchHook({ event, snapshot = {}, policy = {}, workspaceHost }) {
-  if (policy.hookMode === 'off' || !event || workspaceHost === undefined) return pass;
+  if (policy.hookMode === 'off' || !event) return pass;
+  const lockContext = {
+    repo: event.repo,
+    repoId: firstText(event.repoId, workspaceHost?.repoId, workspaceHost?.projectId, workspaceRepoId(event.workspaceId ?? workspaceHost?.id)),
+    repoName: firstText(event.repoName, workspaceHost?.name),
+    project: firstText(event.project, workspaceHost?.project),
+    projectPath: firstText(event.projectPath, workspaceHost?.repoPath),
+    worktree: firstText(event.workspaceId, workspaceHost?.id),
+    worktreePath: firstText(event.worktreePath, event.workspacePath, workspaceHost?.path),
+    cwd: firstText(event.cwd, event.workspacePath, workspaceHost?.path)
+  };
+  const repoLock = matchRepoLock(policy, lockContext);
+  if (workspaceHost === undefined && !repoLock) return pass;
   const host = typeof workspaceHost === 'object' ? workspaceHost?.hostId : workspaceHost;
-  const path = workspaceHost?.path ?? event.workspacePath ?? event.workspaceId ?? '';
+  const path = workspaceHost?.path ?? event.workspacePath ?? event.cwd ?? event.workspaceId ?? '';
   if ((host != null && host !== 'local') || /(?:^|::)[\\/]{2}wsl(?:\$|\.localhost)[\\/]/i.test(path)) return pass;
   const parsed = parseCommand(event.command);
+  if (repoLock) {
+    const rawAgent =
+      parsed?.agent ??
+      (typeof event.agent === 'string' && event.agent.trim()
+        ? (executables[event.agent.trim()] ?? event.agent.trim().toLowerCase())
+        : commandExecutableAgent(event.command));
+    const rawModel = parsed?.model?.text ?? (typeof event.model === 'string' && event.model.trim() ? event.model.trim() : null);
+    const candidateModelId = rawModel
+      ? (rawModel.includes('/') ? rawModel : rawAgent ? `${rawAgent}/${rawModel}` : rawModel)
+      : null;
+    if (isModelDeniedByLock(repoLock, candidateModelId, rawAgent)) {
+      const allowedText = repoLock.allowedModels?.length ? ` (allowed: ${repoLock.allowedModels.join(', ')})` : '';
+      const denyMessage = `Blocked by repo policy lock "${repoLock.id}"${allowedText}`;
+      const selected = {
+        agent: rawAgent,
+        model: rawModel,
+        id: candidateModelId && Object.hasOwn(MODEL_POLICY, candidateModelId) ? candidateModelId : null,
+        effort: parsed?.effort?.text ?? (modelWord(event.effort) ? event.effort : null)
+      };
+      const decision = {
+        action: 'deny',
+        reason: 'repo_lock_model_denied',
+        host: 'local',
+        selected,
+        source: null,
+        repoLock: repoLockSummary(repoLock, { blocked: true })
+      };
+      if (policy.hookMode !== 'enforce') {
+        return {
+          action: 'pass',
+          shadowDecision: decision,
+          launchDecision: { action: 'pass', reason: 'shadow_mode', host: 'local', selected }
+        };
+      }
+      return { action: 'deny', reason: denyMessage, decision };
+    }
+  }
   if (!parsed || (event.agent && parsed.agent !== event.agent && executables[event.agent] !== parsed.agent))
     return pass;
   const source = parsed.agent + '/' + parsed.model?.text;
@@ -151,11 +211,16 @@ export function evaluateLaunchHook({ event, snapshot = {}, policy = {}, workspac
     action = 'deny';
     reason = 'model_concurrency_cap';
   } else if (target?.redirected) {
-    const rule = policy.modelRedirects[source] ?? policy.modelRedirects[canonicalModel(source)];
-    rewritten = rewrite(event.command, parsed, target, rule.effort);
-    if (!rewritten) return pass;
-    action = 'rewrite';
-    reason = 'model_redirected';
+    if (repoLock && isModelDeniedByLock(repoLock, target.id, target.agent)) {
+      action = 'deny';
+      reason = 'repo_lock_model_denied';
+    } else {
+      const rule = policy.modelRedirects[source] ?? policy.modelRedirects[canonicalModel(source)];
+      rewritten = rewrite(event.command, parsed, target, rule.effort);
+      if (!rewritten) return pass;
+      action = 'rewrite';
+      reason = 'model_redirected';
+    }
   }
   const requestedModel = parsed.model?.text ?? (modelWord(event.model) ? event.model : null);
   const requestedId = parsed.agent + '/' + requestedModel;
@@ -171,6 +236,7 @@ export function evaluateLaunchHook({ event, snapshot = {}, policy = {}, workspac
     selected: rewritten ? { ...target, effort: rewritten.effort ?? requested.effort }
       : action === 'pass' ? requested : target || null,
     source: known ? source : null,
+    ...(repoLock ? { repoLock: repoLockSummary(repoLock, { blocked: action === 'deny' && reason === 'repo_lock_model_denied' }) } : {}),
     ...(action === 'rewrite' ? {
       downgradeReason: 'model_redirected',
       redirectFrom: source,
@@ -183,7 +249,13 @@ export function evaluateLaunchHook({ event, snapshot = {}, policy = {}, workspac
     launchDecision: { action: 'pass', reason: 'shadow_mode', host: 'local', selected: requested }
   };
   if (rewritten) return { action, command: rewritten.command, decision };
-  if (action === 'deny') return { action, reason, decision };
+  if (action === 'deny') {
+    const denyMessage =
+      repoLock && reason === 'repo_lock_model_denied'
+        ? `Blocked by repo policy lock "${repoLock.id}"${repoLock.allowedModels?.length ? ` (allowed: ${repoLock.allowedModels.join(', ')})` : ''}`
+        : reason;
+    return { action, reason: denyMessage, decision };
+  }
   return { action, decision };
 }
 

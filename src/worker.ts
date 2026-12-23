@@ -4,6 +4,7 @@ import { OPUS_5_6 } from './core/catalog.mjs';
 import { HEALTH_LIMITS, normalizeConfig, readConfig, saveConfig } from './core/config.mjs';
 import { installBridge } from './core/bridge.mjs';
 import { handleLaunchHook } from './core/launch-hook.mjs';
+import { matchRepoLock } from './core/repo-locks.mjs';
 import { background, hasEnvironmentKey, openPanel } from './core/runtime.mjs';
 import { readScorecardCache } from './core/scorecard.mjs';
 
@@ -51,7 +52,13 @@ export default async function activate(orca: OrcaWorkerApi) {
   let bridge: (() => void) | undefined;
   let refreshing: Promise<PanelState> | undefined;
   let workspaces = new Map<string, {
-    hostId: string | null; path: string; branch: string | null; projectId?: string | null;
+    id?: string;
+    name?: string | null;
+    hostId: string | null;
+    path: string;
+    branch: string | null;
+    project?: string | null;
+    projectId?: string | null;
   }>();
   const [stored, settings, preview, key] = await Promise.all([
     orca.storage.get('config'),
@@ -170,7 +177,29 @@ export default async function activate(orca: OrcaWorkerApi) {
   subscriptions.push(
     orca.hooks.on('agent.launch.before', (event, next) => {
       const workspaceHost = event.workspaceId ? workspaces.get(event.workspaceId) : undefined;
-      if (!workspaceHost) return;
+      const hookEvent = event as typeof event & {
+        repo?: string;
+        repoId?: string;
+        repoName?: string;
+        project?: string;
+        projectPath?: string;
+        workspacePath?: string;
+        worktreePath?: string;
+        cwd?: string;
+      };
+      const matchedLock = !workspaceHost
+        ? matchRepoLock(config.policy, {
+            repo: hookEvent.repo,
+            repoId: hookEvent.repoId,
+            repoName: hookEvent.repoName,
+            project: hookEvent.project,
+            projectPath: hookEvent.projectPath,
+            worktree: hookEvent.workspaceId,
+            worktreePath: hookEvent.worktreePath ?? hookEvent.workspacePath,
+            cwd: hookEvent.cwd ?? hookEvent.workspacePath
+          })
+        : null;
+      if (!workspaceHost && !matchedLock) return;
       const output = handleLaunchHook({ event, snapshot, policy: config.policy, workspaceHost }, { record: !sample });
       if ('row' in output && output.row) {
         snapshot = { ...snapshot, decisions: [output.row, ...snapshot.decisions].slice(0, 40) };

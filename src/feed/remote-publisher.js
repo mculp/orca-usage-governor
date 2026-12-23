@@ -40,7 +40,7 @@ function changes(previous, snapshot) {
 
 export class RemoteFeedPublisher {
   constructor(settings, {
-    getCommitDetail, internalHostNames, primaryHostNames, sensitiveValues, fetchImpl = fetch, now = Date.now,
+    getCommitDetail, internalHostNames, primaryHostNames, privateProjects, sensitiveValues, fetchImpl = fetch, now = Date.now,
     timers = globalThis, visibilityGate, execGh, env
   } = {}) {
     this.url = settings.url.replace(/\/+$/, '') + '/internal/publish';
@@ -52,9 +52,11 @@ export class RemoteFeedPublisher {
     this.ownsGate = verify && !visibilityGate;
     this.visibility = verify ? visibilityGate ?? new PublicVisibilityGate(settings, { execGh, env, fetchImpl, now, timers }) : null;
     this.visibilityVersion = 0;
-    this.filterOptions = { candidateProjects: [...this.projects, ...(this.visibility?.projects ?? [])],
+    this.filterOptions = {
+      candidateProjects: [...this.projects, ...(this.visibility?.projects ?? []), ...(privateProjects ?? [])],
       publicHostLabels: settings.publicHostLabels,
-      internalHostNames, primaryHostNames, sensitiveValues: [settings.key, ...(sensitiveValues ?? [])] };
+      internalHostNames, primaryHostNames, sensitiveValues: [settings.key, ...(sensitiveValues ?? [])]
+    };
     this.heartbeatIntervalMs = settings.heartbeatIntervalMs ?? 30000;
     this.minPushIntervalMs = settings.minPushIntervalMs ?? 1000;
     this.fetch = fetchImpl;
@@ -124,8 +126,8 @@ export class RemoteFeedPublisher {
     try {
       const confirmedPublicProjects = this.projects.filter((key) => this.visibility?.isPublic(key));
       const options = { ...this.filterOptions, publicProjects: confirmedPublicProjects, snapshot: input, now: this.now() };
-      // Light-Pole Stopwatch and Model Outcome Scorecard are local-only, even when public-safe filtering is off.
-      const { stopwatch: _localStopwatch, scorecard: _localScorecard, ...publishable } = input;
+      // Light-Pole Stopwatch, Model Outcome Scorecard and repo policy locks are local-only, even when public-safe filtering is off.
+      const { stopwatch: _localStopwatch, scorecard: _localScorecard, repoLocks: _localRepoLocks, ...publishable } = input;
       const snapshot = this.publicSafe ? sanitizePublicSnapshot(input, options) : publishable;
       const resetDetails = !this.previous || version !== this.publishedVisibilityVersion;
       const urgent = Boolean(this.previous && resetDetails);

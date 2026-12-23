@@ -336,6 +336,9 @@ export async function startFeedServer(config = {}, {
           now,
           internalHostNames: [hostname(), ...Object.keys(config.hosts).filter((id) => id !== 'local'),
             ...Object.entries(feed.hostLabels).filter(([id]) => id !== 'local').flat(), config.policy.defaultPairedHost],
+          privateProjects: (config.policy.repoLocks ?? [])
+            .flatMap((lock) => lock.matchRepos ?? [])
+            .filter((value) => typeof value === 'string' && value.length >= 2 && value !== '/'),
           primaryHostNames: [feed.host, feed.hostLabels.local],
           sensitiveValues: [...localCredentials(env), feed.collectorKey, ...feed.remoteCollectors.map((remote) => remote.key)]
         });

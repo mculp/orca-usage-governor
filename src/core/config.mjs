@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { ASTRA, FABLE, MODEL_POLICY, OPUS_5_6, resolveOverride, routeModel, tuple } from './catalog.mjs';
+import { isModelDeniedByLock } from './repo-locks.mjs';
 
 export const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const safeHost = (name) =>
@@ -122,6 +123,7 @@ export function defaultConfig() {
         defaultArm: null
       },
       abExperiments: [],
+      repoLocks: [],
       allowlistedOverrides: Object.fromEntries(
         Object.entries(MODEL_POLICY).map(([id, spec]) => [id, [...spec.efforts]])
       )
@@ -433,6 +435,118 @@ function normalizeAbTest(abTest, { includeExtras = false } = {}) {
   return normalized;
 }
 
+const REPO_LOCK_KEYS = [
+  'id',
+  'enabled',
+  'matchRepos',
+  'matchPathPrefixes',
+  'allowedModels',
+  'defaultModel',
+  'defaultEffort',
+  'denyProviders',
+  'denyModelPatterns',
+  'bypassAbExperiments',
+  'bypassScriptTier',
+  'deferWhenUnavailable',
+  'reason'
+];
+
+function normalizeRepoLock(entry) {
+  keys(entry, REPO_LOCK_KEYS);
+  check(typeof entry.id === 'string' && /^[a-z\d][a-z\d._-]{0,79}$/i.test(entry.id.trim()));
+  const id = entry.id.trim();
+  const enabled = entry.enabled === undefined ? true : entry.enabled;
+  check(typeof enabled === 'boolean');
+
+  check(Array.isArray(entry.matchRepos) && entry.matchRepos.length > 0);
+  const matchRepos = [...new Set(entry.matchRepos.map((value) => {
+    check(feedText(value));
+    return value.trim();
+  }))];
+
+  const rawPrefixes = entry.matchPathPrefixes ?? [];
+  check(Array.isArray(rawPrefixes));
+  const matchPathPrefixes = [...new Set(rawPrefixes.map((value) => {
+    check(feedText(value));
+    return value.trim();
+  }))];
+
+  const rawAllowed = entry.allowedModels ?? [];
+  check(Array.isArray(rawAllowed));
+  const allowedModels = [...new Set(rawAllowed.map((value) => {
+    check(typeof value === 'string');
+    const trimmed = value.trim();
+    check(model(trimmed));
+    return trimmed;
+  }))];
+
+  const rawDenyProviders = entry.denyProviders ?? [];
+  check(Array.isArray(rawDenyProviders));
+  const denyProviders = [...new Set(rawDenyProviders.map((value) => {
+    check(typeof value === 'string');
+    const lower = value.trim().toLowerCase();
+    check(/^[a-z\d][a-z\d_-]{0,63}$/.test(lower));
+    return lower;
+  }))];
+
+  const rawDenyPatterns = entry.denyModelPatterns ?? [];
+  check(Array.isArray(rawDenyPatterns));
+  const denyModelPatterns = [...new Set(rawDenyPatterns.map((value) => {
+    check(feedText(value));
+    return value.trim();
+  }))];
+
+  check(allowedModels.length > 0 || denyProviders.length > 0 || denyModelPatterns.length > 0);
+
+  let defaultModel = entry.defaultModel ?? null;
+  if (defaultModel !== null) {
+    check(typeof defaultModel === 'string');
+    defaultModel = defaultModel.trim();
+    check(model(defaultModel));
+    if (allowedModels.length > 0) check(allowedModels.includes(defaultModel));
+    check(!isModelDeniedByLock({ enabled: true, denyProviders, denyModelPatterns }, defaultModel));
+  }
+
+  let defaultEffort = entry.defaultEffort ?? null;
+  if (defaultEffort !== null) {
+    check(typeof defaultEffort === 'string');
+    defaultEffort = defaultEffort.trim().toLowerCase();
+    check(/^[a-z]+$/.test(defaultEffort));
+    if (defaultModel !== null) check(MODEL_POLICY[defaultModel].efforts.includes(defaultEffort));
+  }
+
+  const bypassAbExperiments = entry.bypassAbExperiments === undefined
+    ? allowedModels.length > 0
+    : entry.bypassAbExperiments;
+  check(typeof bypassAbExperiments === 'boolean');
+
+  const bypassScriptTier = entry.bypassScriptTier === undefined ? false : entry.bypassScriptTier;
+  check(typeof bypassScriptTier === 'boolean');
+
+  const deferWhenUnavailable = entry.deferWhenUnavailable === undefined ? true : entry.deferWhenUnavailable;
+  check(typeof deferWhenUnavailable === 'boolean');
+
+  let reason = entry.reason === undefined ? 'repo_policy_lock' : entry.reason;
+  check(feedText(reason) && reason.trim().length <= 128);
+  reason = reason.trim();
+
+  return {
+    id,
+    enabled,
+    matchRepos,
+    matchPathPrefixes,
+    allowedModels,
+    defaultModel,
+    defaultEffort,
+    denyProviders,
+    denyModelPatterns,
+    bypassAbExperiments,
+    bypassScriptTier,
+    deferWhenUnavailable,
+    reason
+  };
+}
+
 export function normalizeConfig(config = {}, { migrate = false } = {}) {
   keys(config, ['hosts', 'automations', 'policy', 'feed', 'scorecard']);
   const defaults = defaultConfig();
@@ -468,6 +582,14 @@ export function normalizeConfig(config = {}, { migrate = false } = {}) {
     const normalizedEntry = normalizeAbTest(entry, { includeExtras: true });
     check(!seenAbIds.has(normalizedEntry.id));
     seenAbIds.add(normalizedEntry.id);
+    return normalizedEntry;
+  });
+  check(Array.isArray(policy.repoLocks));
+  const seenRepoLockIds = new Set();
+  policy.repoLocks = policy.repoLocks.map((entry) => {
+    const normalizedEntry = normalizeRepoLock(entry);
+    check(!seenRepoLockIds.has(normalizedEntry.id));
+    seenRepoLockIds.add(normalizedEntry.id);
     return normalizedEntry;
   });
   policy.modelConcurrencyCaps = { ...defaults.policy.modelConcurrencyCaps, ...policy.modelConcurrencyCaps };

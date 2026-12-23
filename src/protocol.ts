@@ -45,6 +45,21 @@ export type AbTestStatusSummary = {
   autoApplyTiers?: string[];
   excludeOrigins?: string[];
 };
+export type RepoLock = {
+  id: string;
+  enabled: boolean;
+  matchRepos: string[];
+  matchPathPrefixes: string[];
+  allowedModels: string[];
+  defaultModel: string | null;
+  defaultEffort: string | null;
+  denyProviders: string[];
+  denyModelPatterns: string[];
+  bypassAbExperiments: boolean;
+  bypassScriptTier: boolean;
+  deferWhenUnavailable: boolean;
+  reason: string;
+};
 export type Policy = HealthLimits & {
   hookMode: 'shadow' | 'enforce' | 'off';
   jevEnabled: boolean;
@@ -59,6 +74,7 @@ export type Policy = HealthLimits & {
   pollIntervalSec: number;
   abTest: AbTestPolicy;
   abExperiments?: AbTestPolicy[];
+  repoLocks?: RepoLock[];
   allowlistedOverrides: Record<string, (string | null)[]>;
 };
 export type Host = Partial<HealthLimits> & {

@@ -41,7 +41,7 @@ bin/orca-governor.mjs agent --new-worktree --name review --no-parent \
   --summary 'Review the parser changes' --prompt-file ./review.txt
 ```
 
-Run from an Orca worktree or pass `--repo`. Use `--origin` for attribution and `--override codex/gpt-6.3-astra:max` to request a validated model and effort. The `config` command prints the effective policy and supported overrides. Explicit requests still obey quotas, pauses, redirects and caps.
+Run from an Orca worktree or pass `--repo`, `--worktree` or `--cwd`. Use `--origin` for attribution and `--override codex/gpt-6.3-astra:max` to request a validated model and effort. The `config` command prints the effective policy and supported overrides. Explicit requests still obey quotas, pauses, redirects, repo policy locks and caps.
 
 | Tier | Work | Primary | Fallback order |
 | --- | --- | --- | --- |
@@ -152,6 +152,36 @@ Configure repositories and optional QA report sources under `scorecard` in `~/.c
 ```
 
 Sanitized aggregate numbers are cached in `<stateDir>/scorecard-cache.json` (`0600`) with no repo names, commit SHAs, ticket IDs, or file paths. Models with fewer than `minSamples` landed commits keep a neutral `1.0x` multiplier. Above the threshold, a bounded `[0.75, 1.15]` multiplier gently favors higher-quality peers within a balanced tier without overriding tier precedence, hard quota floors, paid-overage brakes, concurrency caps, or explicit `--override` requests. The local Commit Pulse page and Orca panel show the scorecard locally; public snapshots and published hub payloads never include it.
+
+## Repo policy locks
+
+Configure optional `policy.repoLocks` rules in `~/.config/orca-governor/config.json` to hard-lock specific local repositories to allowed model(s) and/or block providers and glob patterns across automatic routing, fallback, A/B experiments, explicit `--override` (including redirects), and Orca's `agent.launch.before` hook:
+
+```json
+{
+  "policy": {
+    "repoLocks": [
+      {
+        "id": "strict-project-lock",
+        "enabled": true,
+        "matchRepos": ["locked-alpha", "00000000-0000-4000-8000-000000000001"],
+        "matchPathPrefixes": ["/tmp/example/locked-alpha"],
+        "allowedModels": ["codex/gpt-6.3-astra"],
+        "defaultModel": "codex/gpt-6.3-astra",
+        "defaultEffort": "max",
+        "denyProviders": ["claude", "anthropic"],
+        "denyModelPatterns": ["claude/*", "*/claude-*", "*anthropic*"],
+        "bypassAbExperiments": true,
+        "bypassScriptTier": false,
+        "deferWhenUnavailable": true,
+        "reason": "repo_policy_lock"
+      }
+    ]
+  }
+}
+```
+
+Each rule requires a unique `id`, a non-empty `matchRepos` array (slug, UUID with or without `id:`, or path), and at least one constraint (`allowedModels`, `denyProviders`, or `denyModelPatterns`). Path matching is boundary-safe (`/repos/foo` never matches `/repos/foobar`), and `anthropic`/`claude` provider denies cover `claude/*`, `cursor/claude-*`, `*/claude-*`, `*/fable*`, `*/opus*`, `*/sonnet*`, `*/haiku*`, `claude`/`fable` quota pools, and bare `agent: "claude"` / `"anthropic"` launches with omitted models. Locked repos defer cleanly when no allowed model is eligible rather than falling back to disallowed providers, and `repoLocks` rules are strictly private and never appear in public snapshots or published events.
 
 ## Controlled A/B Testing (Multi-Experiment)
 

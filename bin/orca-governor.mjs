@@ -50,7 +50,7 @@ Routing: --summary TEXT [--file-count N] [--needs-browser] [--needs-3d]
   [--fast | --tier fast_inference]  Use the lightweight inference tier.
   [--override-reason TEXT]  Record a short reason for an explicit override.
   [--ab-test | --no-ab-test] [--experiment ID] [--ab-lane SLUG] [--ab-pair SLUG]  Opt into, target or tag an A/B run.
-  [--repo SELECTOR] [--on HOST] [--prefer-remote] [--no-auto-offload]
+  [--repo SELECTOR] [--worktree SELECTOR] [--cwd DIR] [--on HOST] [--prefer-remote] [--no-auto-offload]
   [--priority express|normal|background] [--express]  Express may use the slot held back
   by hosts.local.expressReserveSlots and stays on a healthy local host.
 Workers: --worktree current|new-child|new-top-level|SELECTOR [--name NAME]

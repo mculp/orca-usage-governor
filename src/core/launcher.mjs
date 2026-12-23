@@ -237,7 +237,8 @@ const telemetryFields = [
   'autoOffloadCandidateHost',
   'autoOffloadSkippedReason',
   'autoOffloadFallback',
-  'autoOffloaded'
+  'autoOffloaded',
+  'repoLock'
 ];
 
 const hookTelemetryFields = [
@@ -248,6 +249,15 @@ export function appendTelemetry(file, result, env = process.env) {
   const hook = result.origin === 'hook' && result.mode === 'hook';
   const fields = hook ? [...telemetryFields, ...hookTelemetryFields] : telemetryFields;
   const row = Object.fromEntries(fields.map((field) => [field, result[field]]));
+  if (row.repoLock && typeof row.repoLock === 'object') {
+    row.repoLock = {
+      id: typeof row.repoLock.id === 'string' ? row.repoLock.id : null,
+      reason: typeof row.repoLock.reason === 'string' ? row.repoLock.reason : null,
+      ...(typeof row.repoLock.enforced === 'boolean' ? { enforced: row.repoLock.enforced } : {}),
+      ...(typeof row.repoLock.matched === 'boolean' ? { matched: row.repoLock.matched } : {}),
+      ...(typeof row.repoLock.blocked === 'boolean' ? { blocked: row.repoLock.blocked } : {})
+    };
+  }
   if (result.overrideUsed === true) {
     row.callerActor = sanitizeCallerActor(result.callerActor, env);
     row.overrideReason = sanitizeOverrideReason(result.overrideReason, env) ?? undefined;
@@ -451,7 +461,8 @@ function omitCopiedPayload(task, values, cwd) {
 
 async function runGovernedLaunch(request, values, dependencies) {
   const { env = process.env, now = Date.now } = dependencies;
-  if (!recursionBlocked(env)) omitCopiedPayload(request.task, values, dependencies.cwd ?? process.cwd());
+  const effectiveCwd = request.cwd ?? dependencies.cwd ?? process.cwd();
+  if (!recursionBlocked(env)) omitCopiedPayload(request.task, values, effectiveCwd);
   if (request.count !== undefined && request.count !== 1) throw new Error('The launcher accepts one agent per call');
   const ttl = Number(values['lease-ttl-ms'] ?? env.ORCA_GOVERNOR_LEASE_TTL_MS ?? DEFAULT_LEASE_TTL_MS);
   if (!Number.isSafeInteger(ttl) || ttl <= 0 || !Number.isSafeInteger(now() + ttl))
@@ -466,7 +477,7 @@ async function runGovernedLaunch(request, values, dependencies) {
   let prompt = hasPrompt && mode === 'dry-run' ? '[redacted]' : values.prompt;
   let remoteInput;
   let bufferedStdin;
-  const readPrompt = () => readFileSync(resolve(dependencies.cwd ?? process.cwd(), values['prompt-file']), 'utf8');
+  const readPrompt = () => readFileSync(resolve(effectiveCwd, values['prompt-file']), 'utf8');
   const prepareRemoteDispatch = () => {
     const remoteFlags = isAgent ? [...CREATE_FLAGS, 'worktree', 'prompt-file'] : ORCA_FLAGS;
     if (remoteFlags.some((key) => containsCredential(values[key]))) {
@@ -477,7 +488,7 @@ async function runGovernedLaunch(request, values, dependencies) {
     if (values.spec !== undefined) remoteInput = values.spec;
     if (values['spec-file']) {
       // Send the exact bytes checked locally and avoid a second file read after validation.
-      const file = values['spec-file'] === '-' ? 0 : resolve(dependencies.cwd ?? process.cwd(), values['spec-file']);
+      const file = values['spec-file'] === '-' ? 0 : resolve(effectiveCwd, values['spec-file']);
       const input = readFileSync(file, 'utf8');
       if (file === 0) bufferedStdin = input;
       if (containsCredential(input)) throw new InvalidPlacement('Remote dispatch spec contains a local credential');

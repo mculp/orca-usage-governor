@@ -42,6 +42,7 @@ const routing = {
   on: string,
   repo: string,
   worktree: string,
+  cwd: string,
   name: string
 };
 function tool(name, description, properties, required = []) {
