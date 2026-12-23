@@ -44,7 +44,7 @@ test('enforces a redirect on the local workspace while preserving flags', async 
 test('shadow passes and records a sanitized decision, off disables evaluation', async () => {
   const worker = await setup();
   try {
-    await worker.request('policy.update', { pausedModels: ['claude/claude-fable-5-2'] });
+    await worker.request('policy.update', { modelRedirects: {}, pausedModels: ['claude/claude-fable-5-2'] });
     assert.equal((await worker.hooks.fire('agent.launch.before', event)).kind, 'continue');
     const result = await worker.request('state.get');
     assert.equal(result.snapshot.decisions[0].action, 'deny');

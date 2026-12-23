@@ -1,6 +1,6 @@
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker';
 import type { Config, PanelState, Policy, Savings, Scorecard, Snapshot } from './protocol';
-import { FABLE } from './core/catalog.mjs';
+import { OPUS_5_6 } from './core/catalog.mjs';
 import { HEALTH_LIMITS, normalizeConfig, readConfig, saveConfig } from './core/config.mjs';
 import { installBridge } from './core/bridge.mjs';
 import { handleLaunchHook } from './core/launch-hook.mjs';
@@ -12,15 +12,15 @@ const keyName = 'openrouterApiKey';
 const settingsFor = (policy: Policy) => ({
   hookMode: policy.hookMode,
   jevEnabled: policy.jevEnabled,
-  maxConcurrentFable: policy.modelConcurrencyCaps[FABLE] ?? 1,
+  maxConcurrentOpus: policy.modelConcurrencyCaps[OPUS_5_6] ?? 3,
   localOffloadThreshold: policy.localOffloadThreshold,
   autoOffloadEnabled: policy.autoOffloadEnabled,
   pollIntervalSec: policy.pollIntervalSec
 });
 
 function applySetting(policy: Policy, key: string, value: JsonValue) {
-  if (key === 'maxConcurrentFable')
-    policy.modelConcurrencyCaps = { ...policy.modelConcurrencyCaps, [FABLE]: Number(value) };
+  if (key === 'maxConcurrentOpus')
+    policy.modelConcurrencyCaps = { ...policy.modelConcurrencyCaps, [OPUS_5_6]: Number(value) };
   else if (Object.hasOwn(settingsFor(policy), key)) Object.assign(policy, { [key]: value });
 }
 

@@ -364,7 +364,7 @@ test('routing covers all tiers, heavy threshold and the legacy xhigh flag', asyn
     ['gpt_routine', 0.59, HELIUM, 'high', true],
     ['gpt_routine', 0.6, HELIUM, 'high', true],
     ['neon_coord', 0, HELIUM, 'high', true],
-    ['fable_complex', 0, ASTRA, 'max', false]
+    ['fable_complex', 0, OPUS_5_6, 'max', false]
   ]) {
     const decision = await select(undefined, { fetch: respond(tier, 1, heavy) });
     assert.equal(decision.selected?.id ?? null, chosen);
@@ -468,7 +468,7 @@ test('runway follows reset timing and spreads a multi-lane batch across comparab
   const decide = (heavy, count = 1) =>
     select(undefined, { config: noHeliumFirst, readQuotas, fetch: respond('gpt_routine', 1, heavy) }, { count });
   assert.deepEqual((await decide(0.6, 3)).assignments.map(({ id, effort }) => [id, effort]),
-    [[HELIUM, 'high'], [OPUS_5_6, 'medium'], [SOL, 'xhigh']]);
+    [[HELIUM, 'high'], [OPUS_5_6, 'high'], [SOL, 'xhigh']]);
   snapshot.antigravity.buckets.find(({ id }) => id === 'gemini-weekly').resetsAt = bucket(10, 12).resetsAt;
   assert.equal(evaluateQuotas(snapshot, now()).gemini.runwayPctPerDay, 180);
   assert.equal((await decide(0.59)).selected.id, HELIUM);
@@ -564,8 +564,12 @@ test('paid Codex uses a 90% weekly cap and fails closed if weekly quota is missi
   assert.match(evaluateQuotas(snapshot, now()).codex.reason, /missing weekly quota/);
 });
 
-test('complex waves use Astra up to its cap when an administrator redirects Fable outside the tier', async () => {
-  const complex = await select(undefined, { fetch: respond('fable_complex') }, { count: 3 });
+const opusWorker = (index) =>
+  fable({ dispatchId: `ctx_live_opus_${index}`, taskId: `task_opus_${index}`, agent: 'claude/claude-opus-5-6' });
+
+test('complex waves use Astra up to its cap when an administrator redirects Opus 5.6 outside the tier', async () => {
+  const redirected = { ...config, policy: { modelRedirects: { [OPUS_5_6]: { target: opus } } } };
+  const complex = await select(undefined, { config: redirected, fetch: respond('fable_complex') }, { count: 3 });
   assert.equal(complex.action, 'worker');
   assert.equal(complex.launchAllowed, true);
   assert.equal(complex.tier, 'fable_complex');
@@ -576,18 +580,18 @@ test('complex waves use Astra up to its cap when an administrator redirects Fabl
     [[ASTRA, 'max']]
   );
   assert.equal(complex.deferredCount, 2);
-  assert.deepEqual(complex.deferral.requiredModels, [FABLE, ASTRA]);
-  const fableCandidate = complex.candidates.find(({ id }) => id === 'claude/claude-fable-5-2');
+  assert.deepEqual(complex.deferral.requiredModels, [OPUS_5_6, ASTRA]);
+  const candidate = complex.candidates.find(({ id }) => id === OPUS_5_6);
   assert.deepEqual(
-    [fableCandidate.eligible, fableCandidate.safeParallelCapacity, fableCandidate.reason],
+    [candidate.eligible, candidate.safeParallelCapacity, candidate.reason],
     [false, 0, 'model_redirected']
   );
   const uncapped = await select(
     undefined,
     {
       config: {
-        ...config,
-        policy: { ...config.policy, modelConcurrencyCaps: { [ASTRA]: 3 } }
+        ...redirected,
+        policy: { ...redirected.policy, modelConcurrencyCaps: { [ASTRA]: 3 } }
       },
       fetch: respond('fable_complex')
     },
@@ -600,29 +604,29 @@ test('complex waves use Astra up to its cap when an administrator redirects Fabl
   assert.equal(uncapped.deferral, undefined);
 });
 
-test('complex waves respect Fable capacity and defer when both intensive models are exhausted', async () => {
+test('complex waves respect Opus 5.6 capacity and defer when both intensive models are exhausted', async () => {
   const snapshot = quotas();
   snapshot.codex.session = bucket(90);
-  const inputs = { task: { needs3d: true }, count: 3 };
+  const inputs = { task: { needs3d: true }, count: 4 };
   const patch = { config: {}, readQuotas: () => snapshot };
   const wave = await select(undefined, patch, inputs);
   assert.deepEqual(
     wave.assignments.map(({ id, effort }) => [id, effort]),
-    [[FABLE, 'max']]
+    Array(3).fill([OPUS_5_6, 'max'])
   );
-  assert.equal(wave.deferredCount, 2);
-  assert.deepEqual(wave.deferral.requiredModels, [FABLE, ASTRA]);
+  assert.equal(wave.deferredCount, 1);
+  assert.deepEqual(wave.deferral.requiredModels, [OPUS_5_6, ASTRA]);
   snapshot.claude.session = bucket(90);
   const unavailable = await select(undefined, patch, inputs);
   assert.equal(unavailable.action, 'deferred');
   assert.deepEqual(unavailable.assignments, []);
   snapshot.claude.session = bucket(5, 3);
   snapshot.codex.session = bucket(5, 3);
-  patch.readWorkers = () => [fable()];
+  patch.readWorkers = () => [1, 2, 3].map(opusWorker);
   assert.equal((await select(undefined, patch, inputs)).selected.id, ASTRA);
   const pinned = await select(undefined, patch, { override: FABLE + ':max' });
   assert.equal(pinned.action, 'deferred');
-  assert.equal(pinned.deferral.requiredModel, FABLE);
+  assert.equal(pinned.deferral.requiredModel, OPUS_5_6);
 });
 
 test('routine waves follow policy fallbacks within shared capacity', async () => {
@@ -1074,11 +1078,11 @@ test('launch issues argv once and records the dispatch, telemetry, and defensive
   assert.doesNotMatch(JSON.stringify(log), /do-not-execute|same-job/);
 });
 
-test('same-tick complex requests reserve one Fable slot and send the other worker to Astra', async (t) => {
+test('same-tick complex requests reserve one Opus 5.6 slot and send the other worker to Astra', async (t) => {
   const files = paths(t);
   const started = [];
   const d = launcherDeps({
-    config: {},
+    config: { policy: { modelConcurrencyCaps: { [OPUS_5_6]: 1 } } },
     readWorkers: async () => {
       await delay(30);
       return [];
@@ -1093,16 +1097,16 @@ test('same-tick complex requests reserve one Fable slot and send the other worke
     runLauncher(launcherArgs(files, '--launch', '--dedup-key', 'job-one'), d),
     runLauncher(launcherArgs(files, '--launch', '--dedup-key', 'job-two'), d)
   ]);
-  assert.deepEqual(started, ['claude-fable-5-2', 'gpt-6.3-astra']);
+  assert.deepEqual(started, ['claude-opus-5-6', 'gpt-6.3-astra']);
   for (const { exitCode, result } of [a, b]) {
     assert.equal(exitCode, 0);
     assert.equal(result.action, 'launched');
-    assert.equal(result.activeFableCount, Number(result.selected.id === ASTRA));
+    assert.equal(result.activeFableCount, 0);
     assert.equal(result.downgradeReason, null);
   }
   assert.deepEqual(
     readGovernorState(files.state).map(({ fable }) => fable),
-    [true, false]
+    [false, false]
   );
 });
 

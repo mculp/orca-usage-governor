@@ -12,7 +12,7 @@ import {
 import { dirname, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { ASTRA, FABLE, MODEL_POLICY, canonicalModel, resolveOverride } from './catalog.mjs';
-import { abTestDefaults, normalizeConfig, readConfig, record, runtimePaths } from './config.mjs';
+import { LEGACY_AB_EXPERIMENT, abTestDefaults, normalizeConfig, readConfig, record, runtimePaths } from './config.mjs';
 import { hasCredential, hostRef, sanitizeShortText } from './privacy.mjs';
 
 export const AB_EXPERIMENTS_FILE = 'ab-experiments.jsonl';
@@ -52,6 +52,9 @@ export function findAbExperimentConfig(policy, experimentId) {
   if (experimentId) {
     const match = allConfiguredExperiments(policy).find((exp) => exp.id === experimentId);
     if (match) return match;
+    if (experimentId === LEGACY_AB_EXPERIMENT.id) {
+      return { ...abTestDefaults, ...LEGACY_AB_EXPERIMENT, arms: [...LEGACY_AB_EXPERIMENT.arms] };
+    }
   }
   return policy?.abTest ?? abTestDefaults;
 }
@@ -483,7 +486,7 @@ function armEligibility(armSpec, { candidates, quotas, abTest }) {
     if (candidate.reason === 'cross_host_state_unavailable') {
       return { eligible: false, reason: 'arm_state_unavailable', deferReason: 'cross_host_state_unavailable' };
     }
-    if (candidate.reason === 'model_paused' || candidate.reason === 'model_redirected') {
+    if (['model_paused', 'model_redirected', 'model_retired'].includes(candidate.reason)) {
       return { eligible: false, reason: 'arm_paused_or_redirected', deferReason: candidate.reason };
     }
     if (
@@ -562,7 +565,7 @@ export function chooseAbArm({
 
   const launches = Array.isArray(existingLaunches)
     ? existingLaunches.filter(
-        (row) => row.type === 'launch' && (row.experimentId ? row.experimentId === experimentId : experimentId === abTestDefaults.id)
+        (row) => row.type === 'launch' && (row.experimentId ? row.experimentId === experimentId : experimentId === LEGACY_AB_EXPERIMENT.id)
       )
     : readAbRecords({ stateDir, env, experimentId }).filter((row) => row.type === 'launch');
 

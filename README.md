@@ -47,14 +47,16 @@ Run from an Orca worktree or pass `--repo`. Use `--origin` for attribution and `
 | --- | --- | --- | --- |
 | `script` | Deterministic CLI, lint, tests or status checks | Run the command directly | — |
 | `fast_inference` | Quick summaries, blurbs, log triage, lookup and extraction | OpenCode DeepSeek V4.1 Flash Free | Helium high, Sonnet medium, Hydrogen high, Luna medium |
-| `gpt_routine` | Light implementation, bugfixes, tests, docs and QA | Helium high (when `gemini` ≥ `heliumMinLeftPct`) | Sonnet medium, Hydrogen high, Cursor Helium high, then code peers, Luna medium, Cursor default |
-| `gpt_routine` | Code writing at a heavy-coding score of 0.6 or above | Helium high (when `gemini` ≥ `heliumMinLeftPct`) | Opus medium, Sol xhigh, Neon high, Cursor Helium high, then Sonnet high, Hydrogen high, Luna high, Cursor default |
-| `neon_coord` | Swarm worker coordination, research, planning or architecture review | Helium high (when `gemini` ≥ `heliumMinLeftPct`) | Neon high, Opus medium, Sol xhigh, Cursor Helium high, then Cursor default |
-| `fable_complex` | Intensive 3D art such as Blender sculpting, hero viewmodels, character rigs, custom shaders or look development | Fable max or Astra max | Defer when both are unable to run |
+| `gpt_routine` | Light implementation, bugfixes, tests, docs and QA | Helium high (when `gemini` ≥ `heliumMinLeftPct`) | Sonnet 5.6 medium, Hydrogen high, Sonnet medium, Cursor Helium high, then code peers, Luna medium, Cursor default |
+| `gpt_routine` | Code writing at a heavy-coding score of 0.6 or above | Helium high (when `gemini` ≥ `heliumMinLeftPct`) | Opus 5.6 high, Sol xhigh, Neon high, Sonnet 5.6 medium, Opus medium, Cursor Helium high, then Sonnet high, Hydrogen high, Luna high, Cursor default |
+| `neon_coord` | Swarm worker coordination, research, planning or architecture review | Helium high (when `gemini` ≥ `heliumMinLeftPct`) | Neon high, Opus 5.6 high, Sol xhigh, Cursor Helium high, then Cursor default |
+| `fable_complex` | Intensive 3D art such as Blender sculpting, hero viewmodels, character rigs, custom shaders or look development | Opus 5.6 max or GPT-6.3 Astra max | Defer when both are unable to run |
+
+**Model tiers.** The heavy tier is Claude Opus 5.6 (`max`) and GPT-6.3 Astra (`max`). Standard and parallel lanes use Claude Sonnet 5.6, Gemini 4 Neon and Helium. Claude Fable 5.2 is retired: it is never selected or used as a fallback, and the default redirect sends `--override claude/claude-fable-5-2:max` to `claude/claude-opus-5-6:max` (`fable_5_2_retired_use_opus_5_6`). A saved `policy.modelRedirects` replaces the default, so add that redirect there if explicit Fable requests should move to Opus 5.6. The catalog keeps the Fable IDs so old logs still parse.
 
 Use `--fast` or `--tier fast_inference` on `select`, `worker`, `agent` or `retry`. MCP `governor_select` and `governor_launch` accept `fast: true`, `isFast: true`, or `tier: "fast_inference"`. OpenCode DeepSeek Free uses a zero-cost, zero-retention pool. The governor checks for the OpenCode binary on local PATH. Set `hosts.<name>.opencodeAvailable` to `true` on a paired host after confirming the CLI and model are installed there.
 
-By default (`policy.preferHeliumWorkers: true`, `policy.heliumMinLeftPct: 15`), Antigravity Helium (`antigravity/gemini-helium:high`) wins `code`, `light`, and `neon_coord` worker slots ahead of peer models whenever Gemini is eligible, not paused/redirected/capped, and its effective remaining quota is at or above `heliumMinLeftPct` (recording `heliumPreferred: true`). Intensive 3D (`fable_complex`) never routes to Helium. When Gemini drops below `heliumMinLeftPct`, is capped or unavailable, or `preferHeliumWorkers` is `false`, models in a balanced group rank by the percentage of quota remaining per day until reset, adjusted for lanes already assigned and bounded scorecard multipliers. The governor favors a peer with at least 30% quota remaining when Codex paid overage is enabled and Codex has less than 20% weekly quota left, and applies a weekly burn-pace damper when a paid-overage weekly pool is burning 20+ percentage points ahead of linear 7-day pace (keeping the pool eligible as fallback up to the hard 90% weekly admission cap). Admission stops at 90% five-hour usage and 95% long-window usage, tightened to 90% weekly for Codex with paid overage enabled. Both Fable and Astra default to a concurrency cap of one session (`claude/claude-fable-5-2: 1`, `codex/gpt-6.3-astra: 1`). QA launches (`--origin qa` or `kind=qa`) ignore `--needs-3d` tier escalation and record `ignoredNeeds3dReason: "qa_origin_ignored_needs_3d"`. Ordinary 3D buildings and props follow routine routing. Antigravity Gemini models are capped at `high` effort because Orca rejects `xhigh` on Antigravity worker launches.
+By default (`policy.preferHeliumWorkers: true`, `policy.heliumMinLeftPct: 15`), Antigravity Helium (`antigravity/gemini-helium:high`) wins `code`, `light`, and `neon_coord` worker slots ahead of peer models whenever Gemini is eligible, not paused/redirected/capped, and its effective remaining quota is at or above `heliumMinLeftPct` (recording `heliumPreferred: true`). Intensive 3D (`fable_complex`) never routes to Helium. When Gemini drops below `heliumMinLeftPct`, is capped or unavailable, or `preferHeliumWorkers` is `false`, models in a balanced group rank by the percentage of quota remaining per day until reset, adjusted for lanes already assigned and bounded scorecard multipliers. The governor favors a peer with at least 30% quota remaining when Codex paid overage is enabled and Codex has less than 20% weekly quota left, and applies a weekly burn-pace damper when a paid-overage weekly pool is burning 20+ percentage points ahead of linear 7-day pace (keeping the pool eligible as fallback up to the hard 90% weekly admission cap). Admission stops at 90% five-hour usage and 95% long-window usage, tightened to 90% weekly for Codex with paid overage enabled. Opus 5.6 defaults to a concurrency cap of three sessions and Astra to one (`claude/claude-opus-5-6: 3`, `codex/gpt-6.3-astra: 1`), counted across active workers and leases. A capped model is also held back while a paired host's sessions cannot be counted. QA launches (`--origin qa` or `kind=qa`) ignore `--needs-3d` tier escalation and record `ignoredNeeds3dReason: "qa_origin_ignored_needs_3d"`. Ordinary 3D buildings and props follow routine routing. Antigravity Gemini models are capped at `high` effort because Orca rejects `xhigh` on Antigravity worker launches.
 
 ## Configure policy and paired hosts
 
@@ -65,10 +67,10 @@ Edit **Policy** or `~/.config/orca-governor/config.json`. The worker synchronize
   "policy": {
     "hookMode": "shadow",
     "modelRedirects": {
-      "claude/claude-fable-5-2": { "target": "claude/claude-opus-5-5", "effort": "high" }
+      "claude/claude-fable-5-2": { "target": "claude/claude-opus-5-6", "effort": "max", "reason": "fable_5_2_retired_use_opus_5_6" }
     },
     "pausedModels": [],
-    "modelConcurrencyCaps": { "claude/claude-fable-5-2": 1, "codex/gpt-6.3-astra": 1 },
+    "modelConcurrencyCaps": { "claude/claude-opus-5-6": 3, "codex/gpt-6.3-astra": 1 },
     "autoOffloadEnabled": true,
     "defaultPairedHost": "paired-host",
     "localOffloadThreshold": 3
@@ -155,7 +157,7 @@ Sanitized aggregate numbers are cached in `<stateDir>/scorecard-cache.json` (`06
 
 The catalog includes `claude/claude-opus-5-6` (`high` default), `claude/claude-sonnet-5-6` (`medium` default), and their `cursor/` equivalents (`cursor/claude-opus-5-6`, `cursor/claude-sonnet-5-6`), with `claude/claude-opus-5-5` and `claude/claude-sonnet-5-5` kept immediately behind them as fallbacks.
 
-`policy.abTest` (default `enabled: false`) remains fully supported for a single experiment, and `policy.abExperiments` (default `[]`) configures multiple isolated experiments simultaneously (for example `opus56-vs-astra-v1`, `sonnet56-vs-helium-v1`, and `fable-vs-astra-v1`). Each experiment supports balanced 50/50 alternation, bypassing only soft ranking preference (`preferHeliumWorkers` and the Codex burn-pace damper) while strictly enforcing concurrency caps, QA guards (`--origin qa` / `kind=qa` never enter A/B or `fable_complex`), explicit `--override` precedence, `--no-ab-test`, `fast_inference` (`$0` DeepSeek Free), and quota floors:
+`policy.abTest` (default `enabled: false`) remains fully supported for a single experiment, and `policy.abExperiments` (default `[]`) configures multiple isolated experiments simultaneously (for example `opus56-vs-astra-v1` and `sonnet56-vs-helium-v1`). The single-experiment default is `opus56-vs-astra-v1` (`claude/claude-opus-5-6:max` vs `codex/gpt-6.3-astra:max`). Older `fable-vs-astra-v1` configs still parse, their Fable arm is skipped, and `ab report --experiment fable-vs-astra-v1` still reads the historical ledger. Each experiment supports balanced 50/50 alternation, bypassing only soft ranking preference (`preferHeliumWorkers` and the Codex burn-pace damper) while strictly enforcing concurrency caps, QA guards (`--origin qa` / `kind=qa` never enter A/B or `fable_complex`), explicit `--override` precedence, `--no-ab-test`, `fast_inference` (`$0` DeepSeek Free), and quota floors:
 - `maxCodexWeeklyUsedPct` (`<= 90`): stops assigning Codex arms above this weekly used percent.
 - `minFableWeeklyLeftPct` (`0..100`): stops assigning Fable arms below this weekly remaining percent.
 - `minClaudeWeeklyLeftPct` (`0..100`, default `0`): stops assigning non-Fable `claude/*` arms below this Claude weekly remaining percent.
@@ -228,7 +230,7 @@ Activation atomically refreshes `~/.orca/usage-governor/mcp-entry.mjs` for the c
 | `governor_status` | Read live quotas, active slots, host policy and recent decisions. |
 | `governor_savings` | Reconcile coverage, Jev overhead and measured usage, optionally by repo and host. |
 | `governor_scorecard` | Compute or read the sanitized retrospective model-outcome scorecard (`days`, `tier`, `refresh`). |
-| `governor_ab_report` | Read the sanitized Astra vs Fable A/B experiment report (`experimentId`, `lane`). |
+| `governor_ab_report` | Read the sanitized A/B experiment report (`experimentId`, `lane`). |
 
 ## Privacy and reporting
 

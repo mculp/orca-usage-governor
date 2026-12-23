@@ -29,8 +29,8 @@ const tab = atom('overview');
 const error = atom('');
 const busy = atom(false);
 const savings = atom<Savings | null>(null);
-const source = atom('claude/claude-fable-5-2');
-const target = atom('claude/claude-opus-5-5');
+const source = atom('claude/claude-opus-5-6');
+const target = atom('claude/claude-sonnet-5-6');
 const cap = atom('1');
 const alias = atom('');
 const slots = atom('3');
@@ -46,7 +46,7 @@ const healthFields = [
 const healthDraft = atom<Partial<Record<(typeof healthFields)[number][0], string>>>({});
 const fable = 'claude/claude-fable-5-2';
 const astra = 'codex/gpt-6.3-astra';
-const opus = 'claude/claude-opus-5-5';
+const opus = 'claude/claude-opus-5-6';
 
 async function perform(operation: () => Promise<PanelState>) {
   set(error, '');
@@ -243,7 +243,7 @@ function overview(data: PanelState) {
             {hostHealth(host)}
             <Separator />
             {quotaRow('Claude', host.quotas.claude)}
-            {quotaRow('Fable', host.quotas.fable)}
+            {quotaRow('Fable (retired)', host.quotas.fable)}
             {quotaRow('Codex', host.quotas.codex)}
             {quotaRow('Gemini', host.quotas.gemini)}
             {quotaRow('Antigravity 3P', host.quotas['3p'])}
@@ -288,6 +288,9 @@ function modelRules(policy: Policy) {
   return (
     <Card title="Model policy">
       <Stack gap="sm">
+        <Text muted size="xs">
+          Heavy: Opus 5.6 max and GPT-6.3 Astra max. Standard and parallel: Sonnet 5.6, Neon and Helium. Fable 5.2 is retired.
+        </Text>
         <Switch
           label="Prefer Helium for workers"
           checked={policy.preferHeliumWorkers}
@@ -308,11 +311,11 @@ function modelRules(policy: Policy) {
           </Badge>
         </Row>
         <Switch
-          label="Redirect Fable → Opus 5.5"
+          label="Redirect Fable → Opus 5.6"
           checked={modelRedirects[fable]?.target === opus}
           onChange={(checked) =>
             checked
-              ? change({ modelRedirects: { ...modelRedirects, [fable]: { target: opus, effort: 'high' } } })
+              ? change({ modelRedirects: { ...modelRedirects, [fable]: { target: opus, effort: 'max', reason: 'fable_5_2_retired_use_opus_5_6' } } })
               : remove(fable)
           }
         />
@@ -362,7 +365,7 @@ function modelRules(policy: Policy) {
               </Button>
               <Button
                 variant="outline"
-                disabled={from === fable || from === astra || modelConcurrencyCaps[from] == null}
+                disabled={from === opus || from === astra || modelConcurrencyCaps[from] == null}
                 onPress={() => saveCap(true)}
               >
                 Clear limit

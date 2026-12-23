@@ -24,6 +24,7 @@ import {
   modelCap,
   paused,
   resolveOverride,
+  retired,
   routeModel,
   tuple
 } from './catalog.mjs';
@@ -72,28 +73,28 @@ const newTree = (request) => ['new-child', 'new-top-level'].includes(request.wor
 function preferences(tier, heavyCoding) {
   const code = [
     tuple(HELIUM, 'high'),
-    tuple(OPUS_5_6, 'medium'),
-    tuple(OPUS, 'medium'),
+    tuple(OPUS_5_6, 'high'),
     tuple(SOL, 'xhigh'),
     tuple(NEON, 'high'),
+    tuple(SONNET_5_6, 'medium'),
+    tuple(OPUS, 'medium'),
     tuple(CURSOR_HELIUM, 'high')
   ];
   const light = [
     tuple(HELIUM, 'high'),
     tuple(SONNET_5_6, 'medium'),
-    tuple(SONNET, 'medium'),
     tuple(HYDROGEN, 'high'),
+    tuple(SONNET, 'medium'),
     tuple(CURSOR_HELIUM, 'high')
   ];
   const cursor = [tuple(CURSOR)];
-  if (tier === 'fable_complex') return [[tuple(FABLE, 'max'), tuple(ASTRA, 'max')]];
+  if (tier === 'fable_complex') return [[tuple(OPUS_5_6, 'max'), tuple(ASTRA, 'max')]];
   if (tier === 'neon_coord') {
     return [
       [
         tuple(HELIUM, 'high'),
         tuple(NEON, 'high'),
-        tuple(OPUS_5_6, 'medium'),
-        tuple(OPUS, 'medium'),
+        tuple(OPUS_5_6, 'high'),
         tuple(SOL, 'xhigh'),
         tuple(CURSOR_HELIUM, 'high')
       ],
@@ -124,7 +125,7 @@ function preferences(tier, heavyCoding) {
 function selectModels(
   quotas,
   groups,
-  { policy, counts, count, unavailable, scorecard = null, tierGroup = null, allowScorecard = true, allowHeliumFirst = true }
+  { policy, counts, count, unavailable, scorecard = null, tierGroup = null, allowScorecard = true, allowHeliumFirst = true, allowRetired = false }
 ) {
   const choices = groups.flat();
   const candidates = Object.entries(MODEL_POLICY)
@@ -138,7 +139,9 @@ function selectModels(
           ? 'model_redirected'
           : paused(id, policy)
             ? 'model_paused'
-            : cap !== undefined && active >= cap
+            : !allowRetired && retired(id)
+              ? 'model_retired'
+              : cap !== undefined && active >= cap
               ? 'model_concurrency_cap'
               : cap !== undefined && unavailable.length
                 ? 'cross_host_state_unavailable'
@@ -656,7 +659,8 @@ export async function governWorkers(request = {}, dependencies = {}) {
       scorecard,
       tierGroup: targetTierGroup,
       allowScorecard: !override,
-      allowHeliumFirst: !override
+      allowHeliumFirst: !override,
+      allowRetired: Boolean(override)
     });
     if (abActive) {
       const abResult = chooseAbArm({

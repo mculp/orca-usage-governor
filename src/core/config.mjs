@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from '
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
-import { ASTRA, FABLE, MODEL_POLICY, resolveOverride, routeModel, tuple } from './catalog.mjs';
+import { ASTRA, FABLE, MODEL_POLICY, OPUS_5_6, resolveOverride, routeModel, tuple } from './catalog.mjs';
 
 export const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const safeHost = (name) =>
@@ -63,10 +63,16 @@ export const KNOWN_AB_TIERS = Object.freeze([
   'fast_inference'
 ]);
 
+// Ledger rows without an experimentId, and reports for the retired experiment, belong to this.
+export const LEGACY_AB_EXPERIMENT = Object.freeze({
+  id: 'fable-vs-astra-v1',
+  arms: Object.freeze([`${ASTRA}:max`, `${FABLE}:max`])
+});
+
 export const abTestDefaults = Object.freeze({
   enabled: false,
-  id: 'fable-vs-astra-v1',
-  arms: Object.freeze([`${ASTRA}:max`, `${FABLE}:max`]),
+  id: 'opus56-vs-astra-v1',
+  arms: Object.freeze([`${OPUS_5_6}:max`, `${ASTRA}:max`]),
   tiers: Object.freeze(['fable_complex']),
   strategy: 'alternate',
   maxCodexWeeklyUsedPct: 80,
@@ -93,9 +99,11 @@ export function defaultConfig() {
       preferHeliumWorkers: true,
       heliumMinLeftPct: 15,
       pollIntervalSec: 30,
-      modelRedirects: {},
+      modelRedirects: {
+        [FABLE]: { target: OPUS_5_6, effort: 'max', reason: 'fable_5_2_retired_use_opus_5_6' }
+      },
       pausedModels: [],
-      modelConcurrencyCaps: { [FABLE]: 1, [ASTRA]: 1 },
+      modelConcurrencyCaps: { [OPUS_5_6]: 3, [ASTRA]: 1 },
       localOffloadThreshold: 3,
       autoOffloadEnabled: false,
       defaultPairedHost: null,

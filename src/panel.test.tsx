@@ -61,7 +61,9 @@ test('edits hook settings, model rules and paired host slots', async () => {
     await view.select({ label: 'Launch hook' }, 'enforce');
     await view.toggle({ label: 'Prefer Helium for workers' });
     await view.select({ label: 'Helium min Gemini quota (%)' }, '25');
-    await view.toggle({ label: 'Redirect Fable → Opus 5.5' });
+    await view.toggle({ label: 'Redirect Fable → Opus 5.6' });
+    // The default redirect starts on, so toggle it back on after turning it off.
+    await view.toggle({ label: 'Redirect Fable → Opus 5.6' });
     await view.toggle({ label: 'Edit model rules' });
     await view.type({ label: 'Concurrent sessions' }, '2', { replace: true });
     await view.press({ text: 'Set limit' });
@@ -71,8 +73,8 @@ test('edits hook settings, model rules and paired host slots', async () => {
     assert.equal(policy.hookMode, 'enforce');
     assert.equal(policy.preferHeliumWorkers, false);
     assert.equal(policy.heliumMinLeftPct, 25);
-    assert.equal(policy.modelRedirects['claude/claude-fable-5-2'].target, 'claude/claude-opus-5-5');
-    assert.equal(policy.modelConcurrencyCaps['claude/claude-fable-5-2'], 2);
+    assert.equal(policy.modelRedirects['claude/claude-fable-5-2'].target, 'claude/claude-opus-5-6');
+    assert.equal(policy.modelConcurrencyCaps['claude/claude-opus-5-6'], 2);
     assert.equal(hosts['paired-host'].maxConcurrent, 3);
     await view.press({ text: 'Remove' });
     assert.deepEqual((await worker.request('state.get')).hosts, {});

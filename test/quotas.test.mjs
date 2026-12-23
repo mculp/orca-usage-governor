@@ -161,7 +161,7 @@ test('other flat-rate pools degrade with -5% buffer when all four gates pass', (
   assert.equal(evaluated.cursor.monthlyLeftPct, 45);
 });
 
-test('A/B experiments select Claude and Fable cleanly during transient usage-poller 429', async (t) => {
+test('A/B experiments select Claude and skip the retired Fable arm during transient usage-poller 429', async (t) => {
   const { deps } = fixture(t);
   const now = deps.now();
   deps.config = multiAbConfig();
@@ -202,8 +202,8 @@ test('A/B experiments select Claude and Fable cleanly during transient usage-pol
   ).decision;
   assert.equal(fable.launchAllowed, true);
   assert.equal(fable.abExperiment.id, 'fable-vs-astra-v1');
-  assert.equal(fable.abExperiment.fallbackReason, null);
-  assert.equal(fable.selected.id, FABLE);
+  assert.equal(fable.abExperiment.fallbackReason, 'arm_paused_or_redirected');
+  assert.equal(fable.selected.id, ASTRA);
 });
 
 test('auth, stale-token, missing-credentials, and unknown failureKinds remain strictly fail-closed', () => {

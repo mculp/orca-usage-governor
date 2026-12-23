@@ -105,12 +105,12 @@
         "default": true
       },
       {
-        "key": "maxConcurrentFable",
-        "title": "Maximum concurrent Fable sessions",
+        "key": "maxConcurrentOpus",
+        "title": "Maximum concurrent Opus 5.6 sessions",
         "type": "integer",
         "minimum": 0,
         "maximum": 10,
-        "default": 1
+        "default": 3
       },
       {
         "key": "autoOffloadEnabled",

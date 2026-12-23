@@ -109,6 +109,10 @@ export function canonicalModel(id) {
   return id;
 }
 
+// Retired models stay in the catalog so historical records keep parsing. Automatic
+// selection never uses them; only an explicit override that survives redirects can.
+export const retired = (id) => canonicalModel(id) === FABLE || id === 'cursor/claude-fable-5-2';
+
 export function tuple(id, effort = MODEL_POLICY[id].defaultEffort) {
   const { agent, model } = MODEL_POLICY[id];
   return { id, agent, model, effort };

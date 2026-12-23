@@ -29,7 +29,7 @@ function makeBucket(at, usedPercent, daysLeft) {
   return { usedPercent, resetsAt: at + daysLeft * dayMs };
 }
 
-function dampedHealthyRates(at, { codexWeeklyUsed = 42, fableWeeklyUsed = 69, geminiWeeklyUsed = 30 } = {}) {
+function dampedHealthyRates(at, { codexWeeklyUsed = 42, claudeWeeklyUsed = 50, fableWeeklyUsed = 69, geminiWeeklyUsed = 30 } = {}) {
   return {
     codex: {
       extraUsage: { enabled: true },
@@ -38,7 +38,7 @@ function dampedHealthyRates(at, { codexWeeklyUsed = 42, fableWeeklyUsed = 69, ge
     },
     claude: {
       session: makeBucket(at, 15, 0.15),
-      weekly: makeBucket(at, 50, 3.3),
+      weekly: makeBucket(at, claudeWeeklyUsed, 3.3),
       fableWeekly: makeBucket(at, fableWeeklyUsed, 3.3)
     },
     antigravity: {
@@ -56,7 +56,7 @@ function abConfig(patch = {}) {
       jevEnabled: false,
       abTest: {
         ...abTestDefaults,
-        arms: [...abTestDefaults.arms],
+        arms: [`${ASTRA}:max`, `${OPUS_5_6}:max`],
         tiers: [...abTestDefaults.tiers],
         enabled: true,
         ...patch
@@ -69,8 +69,8 @@ test('policy.abTest defaults disabled and validates all schema bounds strictly',
   const defaults = defaultConfig();
   assert.deepEqual(defaults.policy.abTest, {
     enabled: false,
-    id: 'fable-vs-astra-v1',
-    arms: [`${ASTRA}:max`, `${FABLE}:max`],
+    id: 'opus56-vs-astra-v1',
+    arms: [`${OPUS_5_6}:max`, `${ASTRA}:max`],
     tiers: ['fable_complex'],
     strategy: 'alternate',
     maxCodexWeeklyUsedPct: 80,
@@ -164,7 +164,7 @@ test('abTest alternates 50/50 on fable_complex and bypasses Codex burn-pace damp
   assert.ok(!raw.includes('Spec 1'));
   assert.ok(!raw.includes('Sculpt hero mesh'));
 
-  // Launch 2: Astra has 1, Fable has 0 -> picks Fable max!
+  // Launch 2: Astra has 1, Opus 5.6 has 0 -> picks Opus 5.6 max!
   deps.now = () => at + 500;
   deps.exec = (_, args) => {
     if (args[0] === 'orchestration') return JSON.stringify({ ok: true, result: { state: 'ready', dispatchId: 'ctx_ab_2', terminal: 'pane' } });
@@ -175,12 +175,12 @@ test('abTest alternates 50/50 on fable_complex and bypasses Codex burn-pace damp
     deps
   );
   assert.equal(second.result.action, 'launched');
-  assert.equal(second.result.selected.id, FABLE);
+  assert.equal(second.result.selected.id, OPUS_5_6);
   assert.equal(second.result.selected.effort, 'max');
-  assert.equal(second.result.abExperiment.arm, `${FABLE}:max`);
+  assert.equal(second.result.abExperiment.arm, `${OPUS_5_6}:max`);
   assert.equal(second.result.abExperiment.fallbackReason, null);
 
-  // Launch 3: after prior Astra/Fable leases expire, tied (1/1) with lastArm=Fable -> alternates back to Astra max!
+  // Launch 3: after prior Astra/Opus 5.6 leases expire, tied (1/1) with lastArm=Opus 5.6 -> alternates back to Astra max!
   const tick = at + 4 * 3_600_000;
   deps.now = () => tick;
   deps.readQuotas = () => dampedHealthyRates(tick);
@@ -195,7 +195,7 @@ test('abTest alternates 50/50 on fable_complex and bypasses Codex burn-pace damp
   assert.equal(third.result.action, 'launched');
   assert.equal(third.result.selected.id, ASTRA);
   assert.equal(third.result.abExperiment.counts[`${ASTRA}:max`], 1);
-  assert.equal(third.result.abExperiment.counts[`${FABLE}:max`], 1);
+  assert.equal(third.result.abExperiment.counts[`${OPUS_5_6}:max`], 1);
 });
 
 test('explicit --ab-test opts architecture tasks in while normal lanes stay 100% on Helium', async (t) => {
@@ -238,17 +238,18 @@ test('explicit --ab-test opts architecture tasks in while normal lanes stay 100%
     await governWorkers({ selectOnly: true, noAbTest: true, task: { summary: 'Sculpt prop', needs3d: true } }, deps)
   ).decision;
   assert.equal(optedOut.abExperiment, undefined);
-  // Without A/B damper bypass, Fable beats damped Codex Astra!
-  assert.equal(optedOut.selected.id, FABLE);
+  // Without A/B damper bypass, Opus 5.6 beats damped Codex Astra!
+  assert.equal(optedOut.selected.id, OPUS_5_6);
 
   // Dry-run / select NEVER wrote to ab-experiments.jsonl.
   assert.equal(existsSync(abExperimentsFile({}, env)), false);
 });
 
-test('hard guardrails are never bypassed by A/B: QA, override, concurrency cap, Codex 80% cap, Fable 5% floor', async (t) => {
+test('hard guardrails are never bypassed by A/B: QA, override, concurrency cap, Codex 80% cap, Claude 5% floor', async (t) => {
   const { deps, env } = fixture(t);
   const at = deps.now();
-  deps.config = abConfig({ enabled: true });
+  deps.config = abConfig({ enabled: true, minClaudeWeeklyLeftPct: 5 });
+  deps.config.policy.modelConcurrencyCaps = { [OPUS_5_6]: 1 };
   deps.readQuotas = () => dampedHealthyRates(at);
 
   // 1. QA origin with --needs-3d AND --ab-test NEVER enters A/B or fable_complex.
@@ -272,48 +273,48 @@ test('hard guardrails are never bypassed by A/B: QA, override, concurrency cap, 
   assert.equal(overridden.reason, 'explicit_override');
   assert.equal(overridden.abExperiment, undefined);
 
-  // 3. Astra concurrency cap 1 blocks second Astra and falls over to Fable.
+  // 3. Astra concurrency cap 1 blocks second Astra and falls over to Opus 5.6.
   deps.readWorkers = () => [
     { dispatchId: 'ctx_astra_busy', taskId: 'task_a', agent: 'codex', model: 'gpt-6.3-astra', state: 'running', workspace: '/other' }
   ];
   const astraCapped = (await governWorkers({ selectOnly: true, task: { needs3d: true } }, deps)).decision;
-  assert.equal(astraCapped.selected.id, FABLE);
-  assert.equal(astraCapped.abExperiment.arm, `${FABLE}:max`);
+  assert.equal(astraCapped.selected.id, OPUS_5_6);
+  assert.equal(astraCapped.abExperiment.arm, `${OPUS_5_6}:max`);
   assert.equal(astraCapped.abExperiment.fallbackReason, 'arm_concurrency_capped');
 
-  // Fable concurrency cap 1 blocks Fable when it is next in line and falls over to Astra.
-  recordAbLaunch({ experimentId: 'fable-vs-astra-v1', arm: `${ASTRA}:max`, decisionId: 'dec_1', dispatchId: 'ctx_1' }, { env, now: deps.now });
+  // Opus 5.6 concurrency cap 1 blocks Opus 5.6 when it is next in line and falls over to Astra.
+  recordAbLaunch({ experimentId: abTestDefaults.id, arm: `${ASTRA}:max`, decisionId: 'dec_1', dispatchId: 'ctx_1' }, { env, now: deps.now });
   deps.readWorkers = () => [
-    { dispatchId: 'ctx_fable_busy', taskId: 'task_f', agent: 'claude', model: 'claude-fable-5-2', state: 'running', workspace: '/other' }
+    { dispatchId: 'ctx_fable_busy', taskId: 'task_f', agent: 'claude', model: 'claude-opus-5-6', state: 'running', workspace: '/other' }
   ];
-  const fableCapped = (await governWorkers({ selectOnly: true, task: { needs3d: true } }, deps)).decision;
-  assert.equal(fableCapped.selected.id, ASTRA);
-  assert.equal(fableCapped.abExperiment.arm, `${ASTRA}:max`);
-  assert.equal(fableCapped.abExperiment.fallbackReason, 'arm_concurrency_capped');
+  const opusCapped = (await governWorkers({ selectOnly: true, task: { needs3d: true } }, deps)).decision;
+  assert.equal(opusCapped.selected.id, ASTRA);
+  assert.equal(opusCapped.abExperiment.arm, `${ASTRA}:max`);
+  assert.equal(opusCapped.abExperiment.fallbackReason, 'arm_concurrency_capped');
 
-  // 4. Codex above maxCodexWeeklyUsedPct (81% used) stops assigning Astra and falls over to Fable.
+  // 4. Codex above maxCodexWeeklyUsedPct (81% used) stops assigning Astra and falls over to Opus 5.6.
   deps.readWorkers = () => [];
-  deps.readQuotas = () => dampedHealthyRates(at, { codexWeeklyUsed: 81, fableWeeklyUsed: 50 });
+  deps.readQuotas = () => dampedHealthyRates(at, { codexWeeklyUsed: 81 });
   const codexGuarded = (
     await governWorkers({ selectOnly: true, task: { needs3d: true } }, { ...deps, abLaunches: [] })
   ).decision;
-  assert.equal(codexGuarded.selected.id, FABLE);
+  assert.equal(codexGuarded.selected.id, OPUS_5_6);
   assert.equal(codexGuarded.abExperiment.fallbackReason, 'arm_quota_guard');
 
-  // 5. Fable below minFableWeeklyLeftPct (4% left = 96% used, or 95.5% used -> 4.5% left) stops assigning Fable and falls over to Astra.
-  deps.readQuotas = () => dampedHealthyRates(at, { codexWeeklyUsed: 40, fableWeeklyUsed: 96 });
-  const fableGuarded = (await governWorkers({ selectOnly: true, task: { needs3d: true } }, deps)).decision;
-  assert.equal(fableGuarded.selected.id, ASTRA);
-  assert.equal(fableGuarded.abExperiment.fallbackReason, 'arm_quota_guard');
+  // 5. Opus 5.6 below minOpus 5.6WeeklyLeftPct (4% left = 96% used, or 95.5% used -> 4.5% left) stops assigning Opus 5.6 and falls over to Astra.
+  deps.readQuotas = () => dampedHealthyRates(at, { codexWeeklyUsed: 40, claudeWeeklyUsed: 96 });
+  const claudeGuarded = (await governWorkers({ selectOnly: true, task: { needs3d: true } }, deps)).decision;
+  assert.equal(claudeGuarded.selected.id, ASTRA);
+  assert.equal(claudeGuarded.abExperiment.fallbackReason, 'arm_quota_guard');
 
   // 6. Both arms blocked -> strictly defers with no substitute.
-  deps.readQuotas = () => dampedHealthyRates(at, { codexWeeklyUsed: 85, fableWeeklyUsed: 96 });
+  deps.readQuotas = () => dampedHealthyRates(at, { codexWeeklyUsed: 85, claudeWeeklyUsed: 96 });
   const bothBlocked = (await governWorkers({ selectOnly: true, task: { needs3d: true } }, deps)).decision;
   assert.equal(bothBlocked.action, 'deferred');
   assert.equal(bothBlocked.selected, null);
   assert.equal(bothBlocked.deferral.substituteAllowed, false);
   assert.equal(bothBlocked.deferral.autoRetry, false);
-  assert.deepEqual(bothBlocked.deferral.requiredModels, [ASTRA, FABLE]);
+  assert.deepEqual(bothBlocked.deferral.requiredModels, [ASTRA, OPUS_5_6]);
 });
 
 test('dry-run and select never write to ab-experiments.jsonl', async (t) => {
@@ -336,7 +337,7 @@ test('dry-run and select never write to ab-experiments.jsonl', async (t) => {
 
 test('ab record, report, provenance join, paired comparisons and recommendations work end to end', async (t) => {
   const { env, config: baseConfig } = fixture(t);
-  const config = { ...baseConfig, ...abConfig({ enabled: true }) };
+  const config = { ...baseConfig, ...abConfig({ enabled: true, id: 'fable-vs-astra-v1', arms: [`${ASTRA}:max`, `${FABLE}:max`] }) };
   const stateDir = env.ORCA_GOVERNOR_STATE_DIR;
   mkdirSync(stateDir, { recursive: true });
 
@@ -373,9 +374,9 @@ test('ab record, report, provenance join, paired comparisons and recommendations
 
   // Backfill remaining outcomes using --arm (no launch record required) to reach 3/3!
   recordAbOutcome({ dispatchId: 'ctx_a2', verdict: 'pass', quality: 5, firstPass: true, wallMs: 110_000, tokensUncachedIn: 4200, tokensOut: 1600, quotaDeltaPct: 1.5 }, { stateDir, env });
-  recordAbOutcome({ arm: `${ASTRA}:max`, verdict: 'pass', quality: 4, firstPass: true, lane: 'shader', pairKey: 'pair-3', wallMs: 100_000, tokensUncachedIn: 3800, tokensOut: 1400, quotaDeltaPct: 1.0 }, { stateDir, env });
-  recordAbOutcome({ arm: `${FABLE}:max`, verdict: 'pass', quality: 4, firstPass: true, lane: 'shader', pairKey: 'pair-2', wallMs: 130_000, tokensUncachedIn: 5200, tokensOut: 1900, quotaDeltaPct: 2.0 }, { stateDir, env });
-  recordAbOutcome({ arm: `${FABLE}:max`, verdict: 'rework', quality: 3, firstPass: false, lane: 'shader', pairKey: 'pair-3', wallMs: 140_000, tokensUncachedIn: 5500, tokensOut: 2000, quotaDeltaPct: 3.0 }, { stateDir, env });
+  recordAbOutcome({ experimentId: 'fable-vs-astra-v1', arm: `${ASTRA}:max`, verdict: 'pass', quality: 4, firstPass: true, lane: 'shader', pairKey: 'pair-3', wallMs: 100_000, tokensUncachedIn: 3800, tokensOut: 1400, quotaDeltaPct: 1.0 }, { stateDir, env });
+  recordAbOutcome({ experimentId: 'fable-vs-astra-v1', arm: `${FABLE}:max`, verdict: 'pass', quality: 4, firstPass: true, lane: 'shader', pairKey: 'pair-2', wallMs: 130_000, tokensUncachedIn: 5200, tokensOut: 1900, quotaDeltaPct: 2.0 }, { stateDir, env });
+  recordAbOutcome({ experimentId: 'fable-vs-astra-v1', arm: `${FABLE}:max`, verdict: 'rework', quality: 3, firstPass: false, lane: 'shader', pairKey: 'pair-3', wallMs: 140_000, tokensUncachedIn: 5500, tokensOut: 2000, quotaDeltaPct: 3.0 }, { stateDir, env });
 
   const report = buildAbReport({ stateDir, env, config });
   assert.equal(report.recommendation, 'astra_holds_up');
@@ -419,7 +420,7 @@ test('ab record, report, provenance join, paired comparisons and recommendations
   assert.equal(statusOut.result.nextArm, `${FABLE}:max`);
   const cliStatus = spawnSync(process.execPath, [bin, 'ab', 'status', '--json'], { env, encoding: 'utf8' });
   assert.equal(cliStatus.status, 0);
-  assert.equal(JSON.parse(cliStatus.stdout).id, 'fable-vs-astra-v1');
+  assert.equal(JSON.parse(cliStatus.stdout).id, abTestDefaults.id);
 
   const mcpReport = await callTool('governor_ab_report', { lane: 'shader' }, { env, config });
   assert.equal(mcpReport.lane, 'shader');
@@ -524,9 +525,9 @@ test('lanePrimaryArms and defaultArm pin 3D asset lanes to Astra-primary while p
 
   // Even after prior Astra launches, --ab-lane 3d consistently selects Astra-primary (bypassing soft burn-pace damper).
   const priorLaunches = [
-    { type: 'launch', timestamp: '2026-01-03T01:00:00Z', experimentId: 'fable-vs-astra-v1', arm: `${ASTRA}:max`, lane: '3d', mode: 'lane_primary' },
-    { type: 'launch', timestamp: '2026-01-03T02:00:00Z', experimentId: 'fable-vs-astra-v1', arm: `${ASTRA}:max`, lane: 'fighter', mode: 'lane_primary' },
-    { type: 'launch', timestamp: '2026-01-03T03:00:00Z', experimentId: 'fable-vs-astra-v1', arm: `${ASTRA}:max`, lane: 'meshy', mode: 'lane_primary' }
+    { type: 'launch', timestamp: '2026-01-03T01:00:00Z', experimentId: abTestDefaults.id, arm: `${ASTRA}:max`, lane: '3d', mode: 'lane_primary' },
+    { type: 'launch', timestamp: '2026-01-03T02:00:00Z', experimentId: abTestDefaults.id, arm: `${ASTRA}:max`, lane: 'fighter', mode: 'lane_primary' },
+    { type: 'launch', timestamp: '2026-01-03T03:00:00Z', experimentId: abTestDefaults.id, arm: `${ASTRA}:max`, lane: 'meshy', mode: 'lane_primary' }
   ];
 
   // 1. --needs-3d --ab-lane 3d selects Astra with mode lane_primary.
@@ -567,7 +568,7 @@ test('lanePrimaryArms and defaultArm pin 3D asset lanes to Astra-primary while p
   assert.equal(written[0].mode, 'lane_primary');
   assert.equal(written[0].primaryArm, `${ASTRA}:max`);
 
-  // 4. Astra concurrency cap 1 blocks second Astra-primary launch and fails over to Fable.
+  // 4. Astra concurrency cap 1 blocks second Astra-primary launch and fails over to Opus 5.6.
   deps.readWorkers = () => [
     { dispatchId: 'ctx_astra_1', taskId: 'task_a1', agent: 'codex', model: 'gpt-6.3-astra', state: 'running', workspace: '/other' }
   ];
@@ -577,29 +578,29 @@ test('lanePrimaryArms and defaultArm pin 3D asset lanes to Astra-primary while p
       { ...deps, abLaunches: priorLaunches }
     )
   ).decision;
-  assert.equal(capped.selected.id, FABLE);
+  assert.equal(capped.selected.id, OPUS_5_6);
   assert.equal(capped.abExperiment.mode, 'lane_primary');
   assert.equal(capped.abExperiment.primaryArm, `${ASTRA}:max`);
   assert.equal(capped.abExperiment.fallbackReason, 'arm_concurrency_capped');
 
-  // 5. Codex at 81% weekly used fails over to Fable with arm_quota_guard.
+  // 5. Codex at 81% weekly used fails over to Opus 5.6 with arm_quota_guard.
   const tick = at + 4 * 3_600_000;
   deps.now = () => tick;
   deps.readWorkers = () => [];
-  deps.readQuotas = () => dampedHealthyRates(tick, { codexWeeklyUsed: 81, fableWeeklyUsed: 50 });
+  deps.readQuotas = () => dampedHealthyRates(tick, { codexWeeklyUsed: 81 });
   const quotaGuarded = (
     await governWorkers(
       { selectOnly: true, abLane: 'fighter', task: { summary: 'Integrate fighter', needs3d: true } },
       { ...deps, abLaunches: priorLaunches }
     )
   ).decision;
-  assert.equal(quotaGuarded.selected.id, FABLE);
+  assert.equal(quotaGuarded.selected.id, OPUS_5_6);
   assert.equal(quotaGuarded.abExperiment.mode, 'lane_primary');
   assert.equal(quotaGuarded.abExperiment.primaryArm, `${ASTRA}:max`);
   assert.equal(quotaGuarded.abExperiment.fallbackReason, 'arm_quota_guard');
 
   // 6. Both arms blocked -> strictly defers with no substitute.
-  deps.readQuotas = () => dampedHealthyRates(tick, { codexWeeklyUsed: 85, fableWeeklyUsed: 96 });
+  deps.readQuotas = () => dampedHealthyRates(tick, { codexWeeklyUsed: 85, claudeWeeklyUsed: 96 });
   const deferred = (
     await governWorkers(
       { selectOnly: true, abLane: '3d', task: { summary: 'Blocked 3d task', needs3d: true } },
@@ -625,16 +626,16 @@ test('abLanes alternate 50/50 unskewed by lane_primary launches while QA and cod
   // Seed 6 Astra-primary launches (including a legacy 3d row without mode) into ab-experiments.jsonl.
   for (let i = 0; i < 4; i++) {
     recordAbLaunch(
-      { timestamp: `2026-01-03T0${i + 1}:00:00Z`, experimentId: 'fable-vs-astra-v1', arm: `${ASTRA}:max`, lane: '3d', mode: 'lane_primary', primaryArm: `${ASTRA}:max` },
+      { timestamp: `2026-01-03T0${i + 1}:00:00Z`, experimentId: abTestDefaults.id, arm: `${ASTRA}:max`, lane: '3d', mode: 'lane_primary', primaryArm: `${ASTRA}:max` },
       { env, now: deps.now }
     );
   }
   recordAbLaunch(
-    { timestamp: '2026-01-03T05:00:00Z', experimentId: 'fable-vs-astra-v1', arm: `${ASTRA}:max`, lane: 'fighter' },
+    { timestamp: '2026-01-03T05:00:00Z', experimentId: abTestDefaults.id, arm: `${ASTRA}:max`, lane: 'fighter' },
     { env, now: deps.now }
   );
   recordAbLaunch(
-    { timestamp: '2026-01-03T06:00:00Z', experimentId: 'fable-vs-astra-v1', arm: `${ASTRA}:max`, lane: null, mode: 'default_primary', primaryArm: `${ASTRA}:max` },
+    { timestamp: '2026-01-03T06:00:00Z', experimentId: abTestDefaults.id, arm: `${ASTRA}:max`, lane: null, mode: 'default_primary', primaryArm: `${ASTRA}:max` },
     { env, now: deps.now }
   );
 
@@ -653,12 +654,12 @@ test('abLanes alternate 50/50 unskewed by lane_primary launches while QA and cod
   assert.match(textStatus.line, /Lane primary arms: 3d=codex\/gpt-6\.3-astra:max, fighter=codex\/gpt-6\.3-astra:max/);
   assert.match(textStatus.line, /A\/B lanes: shader, architecture, visual/);
 
-  // 4 alternating A/B launches across shader and architecture: Astra, Fable, Astra, Fable!
+  // 4 alternating A/B launches across shader and architecture: Astra, Opus 5.6, Astra, Opus 5.6!
   const sequence = [
     { lane: 'shader', explicit: false, expected: ASTRA, mode: 'auto' },
-    { lane: 'architecture', explicit: true, expected: FABLE, mode: 'explicit' },
+    { lane: 'architecture', explicit: true, expected: OPUS_5_6, mode: 'explicit' },
     { lane: 'shader', explicit: false, expected: ASTRA, mode: 'auto' },
-    { lane: 'architecture', explicit: true, expected: FABLE, mode: 'explicit' }
+    { lane: 'architecture', explicit: true, expected: OPUS_5_6, mode: 'explicit' }
   ];
   for (let i = 0; i < sequence.length; i++) {
     const step = sequence[i];
@@ -677,7 +678,7 @@ test('abLanes alternate 50/50 unskewed by lane_primary launches while QA and cod
     recordAbLaunch(
       {
         timestamp: `2026-01-03T0${i + 7}:00:00Z`,
-        experimentId: 'fable-vs-astra-v1',
+        experimentId: abTestDefaults.id,
         arm: decision.abExperiment.arm,
         lane: step.lane,
         mode: step.mode
@@ -969,7 +970,8 @@ test('sonnet56-vs-helium-v1 auto-applies to coding, beats preferHeliumWorkers, e
 
   const laneShader = (await governWorkers({ selectOnly: true, abLane: 'shader', task: { summary: 'Tune shader', needs3d: true } }, deps)).decision;
   assert.equal(laneShader.abExperiment.id, 'fable-vs-astra-v1');
-  assert.equal(laneShader.selected.id, FABLE); // 1 Astra shader launch seeded above!
+  assert.equal(laneShader.selected.id, ASTRA); // Fable is next in line but retired.
+  assert.equal(laneShader.abExperiment.fallbackReason, 'arm_paused_or_redirected');
 
   // Explicit --experiment targets exact experiment regardless of lane.
   const explicitExp = (await governWorkers({ selectOnly: true, abExperimentId: 'opus56-vs-astra-v1', task: { summary: 'Targeted task', fileCount: 2 } }, deps)).decision;
@@ -1062,4 +1064,68 @@ test('select picks Opus for the architecture lane while Claude waits for its nex
     assert.equal(decision.selected.id, OPUS_5_6);
     assert.equal(decision.selected.effort, 'high');
   }
+});
+
+test('opus56-vs-astra-v1 alternates across every heavy lane and fails over to Opus 5.6', async (t) => {
+  const { deps, env } = fixture(t);
+  const at = deps.now();
+  const lanes = ['high-craft', 'architecture', 'visual', 'diorama', '3d', 'shader'];
+  assert.equal(abTestDefaults.id, 'opus56-vs-astra-v1');
+  assert.deepEqual([...abTestDefaults.arms], [`${OPUS_5_6}:max`, `${ASTRA}:max`]);
+  deps.config = {
+    policy: { jevEnabled: false, abTest: { enabled: true, abLanes: lanes } }
+  };
+  deps.readQuotas = () => dampedHealthyRates(at);
+  const pick = async (abLane) =>
+    (await governWorkers({ selectOnly: true, abLane, task: { summary: `Work on ${abLane}`, needs3d: true } }, deps)).decision;
+
+  for (const [index, lane] of lanes.entries()) {
+    const decision = await pick(lane);
+    assert.equal(decision.selected.id, index % 2 ? ASTRA : OPUS_5_6, lane);
+    assert.equal(decision.selected.effort, 'max');
+    recordAbLaunch(
+      { timestamp: `2026-01-03T0${index}:00:00Z`, experimentId: abTestDefaults.id, arm: decision.abExperiment.arm, lane },
+      { env, now: deps.now }
+    );
+  }
+
+  // Seed one more Opus launch so Astra is next in line.
+  recordAbLaunch({ timestamp: '2026-01-03T07:00:00Z', experimentId: abTestDefaults.id, arm: `${OPUS_5_6}:max` }, { env, now: deps.now });
+  deps.readQuotas = () => dampedHealthyRates(at, { codexWeeklyUsed: 81 });
+  const codexGuarded = await pick('shader');
+  assert.equal(codexGuarded.selected.id, OPUS_5_6);
+  assert.equal(codexGuarded.abExperiment.fallbackReason, 'arm_quota_guard');
+
+  deps.readQuotas = () => dampedHealthyRates(at);
+  deps.readWorkers = () => [
+    { dispatchId: 'ctx_astra', taskId: 'task_a', agent: 'codex', model: 'gpt-6.3-astra', state: 'running', workspace: '/other' }
+  ];
+  const capped = await pick('shader');
+  assert.equal(capped.selected.id, OPUS_5_6);
+  assert.equal(capped.abExperiment.fallbackReason, 'arm_concurrency_capped');
+});
+
+test('historical fable-vs-astra-v1 ledger rows report without the experiment being configured', async (t) => {
+  const { env } = fixture(t);
+  const stateDir = env.ORCA_GOVERNOR_STATE_DIR;
+  recordAbLaunch({ experimentId: 'fable-vs-astra-v1', arm: `${FABLE}:max`, dispatchId: 'ctx_old' }, { stateDir, env });
+  recordAbOutcome({ dispatchId: 'ctx_old', verdict: 'pass' }, { stateDir, env });
+  const { exitCode, result } = await runAb(['report', '--experiment', 'fable-vs-astra-v1', '--json'], {
+    env,
+    config: { policy: {} }
+  });
+  assert.equal(exitCode, 0);
+  assert.equal(result.experimentId, 'fable-vs-astra-v1');
+  assert.deepEqual(result.arms.map(({ arm, launches }) => [arm, launches]), [[`${ASTRA}:max`, 0], [`${FABLE}:max`, 1]]);
+  assert.equal(result.totalOutcomes, 1);
+});
+
+test('a retired Fable arm is never auto-assigned even when redirects are cleared', async (t) => {
+  const { deps } = fixture(t);
+  deps.config = abConfig({ id: 'fable-vs-astra-v1', arms: [`${FABLE}:max`, `${ASTRA}:max`] });
+  deps.config.policy.modelRedirects = {};
+  deps.readQuotas = () => dampedHealthyRates(deps.now());
+  const { decision } = await governWorkers({ selectOnly: true, task: { needs3d: true } }, deps);
+  assert.equal(decision.selected.id, ASTRA);
+  assert.equal(decision.abExperiment.fallbackReason, 'arm_paused_or_redirected');
 });
