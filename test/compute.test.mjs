@@ -124,6 +124,44 @@ test('classification honours explicit workloads and infers heavy work conservati
   assert.throws(() => classifyComputeWorkload({ workload: 'mining' }));
 });
 
+test('QA and browser passes are not mistaken for headless render jobs by their summary', () => {
+  const kind = (input) => classifyComputeWorkload(input).workload;
+  const verify = 'Read-only QA verifying Blender Cycles PBR output';
+  for (const qa of [{ origin: 'qa' }, { origin: ' QA ' }, { taskKind: 'Qa' }]) {
+    assert.equal(kind({ ...qa, needsBrowser: true, summary: verify }), 'heavy_browser');
+    for (const summary of ['Verify Blender bake artifacts', 'Check the turntable at 1080p', 'Review the eval harness report']) {
+      const result = classifyComputeWorkload({ ...qa, summary });
+      assert.deepEqual([result.workload, result.isHeavyCompute, result.isBlenderWorkload], ['normal', false, false]);
+      assert.equal(result.ignoredKeywordWorkloadReason, 'qa_origin_keyword_ignored');
+    }
+  }
+  assert.equal(classifyComputeWorkload({ origin: 'qa', summary: 'Check the page' }).ignoredKeywordWorkloadReason, undefined);
+  for (const summary of ['Inspect Blender turntable in browser', 'Compare the baked maps', 'Play the 1080p clip']) {
+    assert.equal(kind({ needsBrowser: true, summary }), 'heavy_browser');
+  }
+  assert.equal(kind({ needsBrowser: true, summary: 'Run the eval harness' }), 'heavy_eval');
+  assert.equal(kind({ summary: 'Bake Cycles PBR textures in Blender' }), 'blender');
+  for (const explicit of [{ workload: 'blender' }, { needsBlender: true }]) {
+    assert.equal(kind({ ...explicit, origin: 'qa', needsBrowser: true, summary: 'Check it in the browser' }), 'blender');
+  }
+});
+
+test('a QA browser pass runs on this host while the paired compute host renders', async (t) => {
+  const { decide } = governed(t, {
+    compute: { [paired]: busy() }, paired: { autoOffload: true }, policy: { autoOffloadEnabled: true }
+  });
+  const request = {
+    origin: 'qa', task: { summary: 'Read-only QA verifying Blender Cycles PBR output', needsBrowser: true }
+  };
+  const decision = await decide(request);
+  assert.deepEqual([decision.launchAllowed, decision.host, decision.compute, decision.autoOffloadFallback],
+    [true, 'local', undefined, 'remote_heavy_compute_active']);
+  assert.equal(decision.ignoredKeywordWorkloadReason, 'qa_origin_keyword_ignored');
+  const pinned = await decide({ ...request, on: paired });
+  assert.deepEqual([pinned.launchAllowed, pinned.action, pinned.reason],
+    [false, 'cap_blocked', 'remote_heavy_compute_active']);
+});
+
 test('three Blender workers under one shell count as three, not one', () => {
   const rows = [
     [100, 1, '/bin/zsh -c ' + blenderApp + ' -b a.blend & ' + blenderApp + ' -b b.blend & wait'],

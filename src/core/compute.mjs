@@ -18,11 +18,25 @@ export const COMPUTE_RETRY_AFTER_SEC = 30;
 const HEAVY = new Set(['blender', 'heavy_render', 'heavy_bake', 'heavy_eval']);
 const BLENDER = new Set(['blender', 'heavy_bake']);
 
-export function classifyComputeWorkload({ workload, needsBlender, needsBrowser, summary } = {}) {
+// Keywords only guess at headless work. A browser pass or a QA pass that names a render tool is checking its output.
+function inferFromSummary(text, blenderText, needsBrowser) {
+  if (!needsBrowser) {
+    if (blenderText) return 'blender';
+    if (/\b(?:bake|baking)\b/i.test(text)) return 'heavy_bake';
+    if (/\b(?:turntable|render\.py|render\.mjs|1080p|ffmpeg)\b/i.test(text)) return 'heavy_render';
+  }
+  if (/\b(?:empirical eval|eval_bench|eval harness|mutation proof|heavy eval|benchmark suite)\b/i.test(text)) {
+    return 'heavy_eval';
+  }
+  return needsBrowser ? 'heavy_browser' : 'normal';
+}
+
+export function classifyComputeWorkload({ workload, needsBlender, needsBrowser, summary, origin, taskKind } = {}) {
   const text = typeof summary === 'string' ? summary : '';
   const blenderText = /\b(?:blender|bpy|cycles)\b/i.test(text);
   let kind = 'normal';
   let source = 'default';
+  let keywordIgnored = false;
   if (workload !== undefined && workload !== null) {
     if (!COMPUTE_WORKLOADS.includes(workload)) throw new Error('Invalid compute workload');
     kind = workload;
@@ -31,12 +45,12 @@ export function classifyComputeWorkload({ workload, needsBlender, needsBrowser, 
     kind = 'blender';
     source = 'explicit';
   } else {
-    if (blenderText) kind = 'blender';
-    else if (/\b(?:bake|baking)\b/i.test(text)) kind = 'heavy_bake';
-    else if (/\b(?:turntable|render\.py|render\.mjs|1080p|ffmpeg)\b/i.test(text)) kind = 'heavy_render';
-    else if (/\b(?:empirical eval|eval_bench|eval harness|mutation proof|heavy eval|benchmark suite)\b/i.test(text)) {
-      kind = 'heavy_eval';
-    } else if (needsBrowser === true) kind = 'heavy_browser';
+    const browser = needsBrowser === true;
+    const qa = [origin, taskKind].some((value) => String(value ?? '').trim().toLowerCase() === 'qa');
+    if (qa) {
+      kind = browser ? 'heavy_browser' : 'normal';
+      keywordIgnored = HEAVY.has(inferFromSummary(text, blenderText, false));
+    } else kind = inferFromSummary(text, blenderText, browser);
     if (kind !== 'normal') source = kind === 'heavy_browser' ? 'explicit' : 'summary';
   }
   return {
@@ -44,7 +58,8 @@ export function classifyComputeWorkload({ workload, needsBlender, needsBrowser, 
     isHeavyCompute: HEAVY.has(kind),
     // Bakes run in Blender unless told otherwise. A render counts only when it says it uses Blender.
     isBlenderWorkload: BLENDER.has(kind) || (kind === 'heavy_render' && (needsBlender === true || blenderText)),
-    source
+    source,
+    ...(keywordIgnored ? { ignoredKeywordWorkloadReason: 'qa_origin_keyword_ignored' } : {})
   };
 }
 
@@ -467,10 +482,10 @@ function hostBlock(row, kind, { requireRepoMapping, bypassCaps }) {
 }
 
 export function selectComputeHost({
-  workload, needsBlender, needsBrowser, summary, priority = 'normal', repo, requireRepoMapping = Boolean(repo),
+  workload, needsBlender, needsBrowser, summary, origin, taskKind, priority = 'normal', repo, requireRepoMapping = Boolean(repo),
   requestedHost, allowOffload = true, config, fleetState = {}, leases = []
 }) {
-  const kind = record(workload) ? workload : classifyComputeWorkload({ workload, needsBlender, needsBrowser, summary });
+  const kind = record(workload) ? workload : classifyComputeWorkload({ workload, needsBlender, needsBrowser, summary, origin, taskKind });
   const { policy, hosts } = config;
   const compute = { ...computePolicyDefaults, ...policy.compute };
   const base = { workload: kind.workload, isHeavyCompute: kind.isHeavyCompute };

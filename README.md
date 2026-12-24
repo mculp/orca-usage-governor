@@ -249,7 +249,7 @@ Blender, render, bake and evaluation jobs can exhaust memory on the machine you 
 | `heavy_browser` | Headless browser work. It uses the browser cap and the exclusion rule below. |
 | `normal` | Everything else. |
 
-Worker, agent and automation launches accept `--workload KIND` and `--needs-blender`. Without them the governor infers the workload from the summary. An explicit `--workload normal` turns inference off.
+Worker, agent and automation launches accept `--workload KIND` and `--needs-blender`. Without them the governor infers the workload from the summary. An explicit `--workload normal` turns inference off. With `--needs-browser`, render, bake and Blender keywords are not used, so checking rendered assets in a browser is `heavy_browser`. QA launches (`--origin qa` or `kind=qa`) never infer heavy compute from the summary: they are `heavy_browser` with `--needs-browser` and `normal` without it.
 
 ```sh
 bin/orca-governor.mjs compute status

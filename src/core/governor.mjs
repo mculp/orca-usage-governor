@@ -316,7 +316,9 @@ export async function governWorkers(request = {}, dependencies = {}) {
     workload: request.workload,
     needsBlender: request.needsBlender,
     needsBrowser: request.task?.needsBrowser,
-    summary
+    summary,
+    origin: request.origin,
+    taskKind: request.task?.kind
   });
   const heavyCompute = policy.compute.enabled && workload.isHeavyCompute;
   let identity = taskIdentity(request, cwd, summary);
@@ -343,6 +345,9 @@ export async function governWorkers(request = {}, dependencies = {}) {
     browser: request.task?.needsBrowser === true || workload.workload === 'heavy_browser',
     ...(ignoredNeeds3d ? { ignoredNeeds3dReason: 'qa_origin_ignored_needs_3d' } : {}),
     ...(ignoredAbTest ? { ignoredAbTestReason: 'qa_origin_ignored_ab_test' } : {}),
+    ...(workload.ignoredKeywordWorkloadReason
+      ? { ignoredKeywordWorkloadReason: workload.ignoredKeywordWorkloadReason }
+      : {}),
     downgradeReason: null,
     heliumPreferred: false,
     selected: null,
