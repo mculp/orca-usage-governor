@@ -40,6 +40,11 @@ test('refreshes quotas and host health and shows recent decisions and measured s
     assert.equal(view.find({ text: 'Low disk space' })?.props.tone, 'warning');
     assert.equal(view.find({ text: 'Blocked · Low disk space' })?.props.tone, 'danger');
     for (const text of ['27 GiB', '34%', '5.5 GiB · 40%', '1 / 2', '8 GiB', '0%']) assert(view.find({ text }));
+    assert(view.find({ text: 'Local · interactive' }));
+    assert(view.find({ text: 'Heavy 1 / 1 · Blender 1 / 1 · Blender 5.2.1' }));
+    assert.equal(view.find({ text: 'Full' })?.props.tone, 'warning');
+    assert(view.find({ text: 'paired-host · compute' }));
+    assert(view.find({ text: 'Heavy 0 / 1 · Blender 0 / 1 · Blender 5.2.1' }));
     assert(view.find({ text: 'Model Outcomes' }));
     assert(view.find({ text: 'claude/claude-opus-5-5:medium' }));
     assert(view.find({ text: 'Clean 90.0% · QA 100.0% · Rework 10.0% · n=10' }));

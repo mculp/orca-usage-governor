@@ -183,6 +183,8 @@ export default async function activate(orca: OrcaWorkerApi) {
         repoName?: string;
         project?: string;
         projectPath?: string;
+        workload?: string;
+        needsBlender?: boolean;
         workspacePath?: string;
         worktreePath?: string;
         cwd?: string;

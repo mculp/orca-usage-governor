@@ -1,5 +1,6 @@
 import { canonicalModel, modelCap, MODEL_POLICY, paused, routeModel, tuple } from './catalog.mjs';
-import { runtimePaths } from './config.mjs';
+import { classifyComputeWorkload } from './compute.mjs';
+import { COMPUTE_WORKLOADS, runtimePaths } from './config.mjs';
 import { handleHashes, workspaceRepoId } from './fleet.mjs';
 import { isLinkedWorktree, writeLaunchBinding } from './launch-provenance.mjs';
 import { appendTelemetry } from './launcher.mjs';
@@ -128,6 +129,20 @@ function commandExecutableAgent(command) {
   return exe && Object.hasOwn(executables, exe) ? executables[exe] : null;
 }
 
+// Only an explicit workload counts here. Summaries and commands are never inspected, so
+// coding sessions and bot chats pass. Launches the governor admitted already hold a lease.
+function heavyComputeCapped(event, local, policy) {
+  const { env } = event;
+  if (policy.compute?.enabled === false || env?.ORCA_GOVERNOR_ACTIVE === '1' || !local.compute) return false;
+  if (env?.ORCA_GOVERNOR_PRIORITY === 'express' && policy.compute?.enforceLaptopCapOnExpress === false) return false;
+  const workload = firstText(event.workload, env?.ORCA_GOVERNOR_WORKLOAD) ?? undefined;
+  if (workload !== undefined && !COMPUTE_WORKLOADS.includes(workload)) return false;
+  const kind = classifyComputeWorkload({ workload, needsBlender: event.needsBlender });
+  const { role, activeBlender, maxConcurrentBlender, activeHeavy, maxConcurrentHeavyCompute } = local.compute;
+  return kind.isHeavyCompute && role === 'interactive' && (activeHeavy >= maxConcurrentHeavyCompute ||
+    (kind.isBlenderWorkload && activeBlender >= maxConcurrentBlender));
+}
+
 export function evaluateLaunchHook({ event, snapshot = {}, policy = {}, workspaceHost }) {
   if (policy.hookMode === 'off' || !event) return pass;
   const lockContext = {
@@ -201,6 +216,9 @@ export function evaluateLaunchHook({ event, snapshot = {}, policy = {}, workspac
   if (local.healthReason) {
     action = 'deny';
     reason = local.healthReason;
+  } else if (heavyComputeCapped(event, local, policy)) {
+    action = 'deny';
+    reason = 'laptop_heavy_compute_cap_reached';
   } else if (hostCap != null && local.active >= normalCap) {
     action = 'deny';
     reason = local.active >= hostCap ? 'local_host_concurrency_cap' : 'local_express_slot_reserved';

@@ -146,7 +146,10 @@ test('MCP handshake and tools are newline delimited with no notification respons
   assert.deepEqual(responses[1].result, {});
   assert.deepEqual(
     responses[2].result.tools.map((tool) => tool.name),
-    ['governor_select', 'governor_launch', 'governor_status', 'governor_savings', 'governor_scorecard', 'governor_ab_report']
+    [
+      'governor_select', 'governor_launch', 'governor_status', 'governor_savings', 'governor_scorecard', 'governor_ab_report',
+      'governor_compute_status', 'governor_compute_place'
+    ]
   );
   assert.equal(responses[3].error.code, -32601);
 });

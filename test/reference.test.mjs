@@ -24,7 +24,7 @@ import {
 } from '../src/core/governor.mjs';
 import { runLauncher } from '../src/core/launcher.mjs';
 import { status } from '../src/core/status.mjs';
-import { fixture } from './fixtures.mjs';
+import { fixture, idleCompute } from './fixtures.mjs';
 
 const remoteHost = 'paired-host';
 const remoteId = 'remote-node';
@@ -92,9 +92,11 @@ const deps = (patch = {}) => ({
   readQuotas: quotas,
   opencodeAvailable: true,
   readHealth: () => null,
+  readCompute: () => idleCompute(),
   readWorkers: () => [],
   readWorktreeChats: () => [],
   leases: [],
+  computeLeases: [],
   ...patch
 });
 const select = async (task = { summary: 'Add a test' }, patch = {}, inputs = {}) =>

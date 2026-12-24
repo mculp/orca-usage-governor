@@ -7,6 +7,7 @@ import { runSavingsReport } from '../src/core/savings.mjs';
 import { runScorecard } from '../src/core/scorecard.mjs';
 import { runStopwatch } from '../src/core/stopwatch.mjs';
 import { runAb } from '../src/core/ab-test.mjs';
+import { runCompute } from '../src/core/compute-cli.mjs';
 import { readConfig } from '../src/core/config.mjs';
 import { capacity, status } from '../src/core/status.mjs';
 import { select, startMcp } from '../src/mcp/server.mjs';
@@ -34,6 +35,14 @@ const help = `Usage: orca-governor COMMAND [options]
                   [--wall-ms N] [--tokens-in N] [--tokens-uncached N] [--tokens-out N]
                   [--quota-delta-pct N] [--experiment ID] [--note TEXT] [--json]
            report [--experiment ID] [--lane SLUG] [--all] [--json]
+  compute  status|place|acquire|release|exec   Govern Blender, render, bake and eval jobs across hosts
+           status  [--json]
+           place   --workload TYPE [--repo SELECTOR] [--priority express|normal|background] [--on HOST] [--json]
+           acquire --workload TYPE [--host auto|local|HOST] [--owner LABEL] [--ttl-ms N] [--wait-ms N] [--json]
+           release --lease ID [--json]
+           exec    --workload TYPE [--host auto|local|HOST] [--local-only | --ssh] [--owner LABEL]
+                   [--ttl-ms N] [--wait-ms N] [--json] -- COMMAND...
+                   Holds a lease while COMMAND runs and exits with its status, or 75 if it was not run.
   status   Show live quotas, fleet slots, policy and recent decisions
   capacity [--dry-run]   Show sanitized fleet capacity and health (alias: health)
   config   Show validated configuration, including allowed override efforts
@@ -46,6 +55,8 @@ Worker, retry, agent and job preview by default. Use --launch to start once.
 Use job --precheck in place of a scheduled launch. See job --help for exits.
 
 Routing: --summary TEXT [--file-count N] [--needs-browser] [--needs-3d]
+  [--workload normal|blender|heavy_render|heavy_bake|heavy_eval|heavy_browser] [--needs-blender]
+  Heavy workloads prefer a paired compute host and never exceed this host's caps, even with --express.
   [--is-coordination] [--is-scriptable] [--override AGENT/MODEL[:EFFORT]]
   [--fast | --tier fast_inference]  Use the lightweight inference tier.
   [--override-reason TEXT]  Record a short reason for an explicit override.
@@ -62,6 +73,9 @@ Global: --config FILE --state-dir DIR. Use a short summary separate from the spe
 async function main([command, ...args]) {
   const env = { ...process.env };
   const argv = [];
+  // Everything after -- belongs to the command that compute exec runs.
+  const separator = command === 'compute' ? args.indexOf('--') : -1;
+  const passthrough = separator < 0 ? [] : args.splice(separator);
   for (let index = 0; index < args.length; index++) {
     const flag = /^(--config|--state-dir)(?:=(.*))?$/.exec(args[index]);
     if (!flag) {
@@ -81,6 +95,13 @@ async function main([command, ...args]) {
   ) {
     console.log(help);
     return 0;
+  }
+  if (command === 'compute') {
+    const { result, exitCode, ran } = await runCompute([...argv, ...passthrough], deps);
+    // The command owns stdout once it has run.
+    if (!ran) print(result);
+    else if (argv.includes('--json')) console.error(JSON.stringify(result));
+    return exitCode;
   }
   if (command === 'mcp') {
     if (argv.length) throw new Error();

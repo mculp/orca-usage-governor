@@ -32,6 +32,7 @@ import {
   writeGovernorState
 } from './governor.mjs';
 import { MODEL_POLICY } from './catalog.mjs';
+import { acquireComputeLease, computeOwner, COMPUTE_RETRY_AFTER_SEC, releaseComputeLease } from './compute.mjs';
 import { formatDecisionReason, generateDecisionId, sanitizeCallerActor, sanitizeOverrideReason } from '../provenance.js';
 import { resolveActorOrigin } from '../feed/orca-db.js';
 import { receiptBinding, writeLaunchBinding } from './launch-provenance.mjs';
@@ -238,7 +239,8 @@ const telemetryFields = [
   'autoOffloadSkippedReason',
   'autoOffloadFallback',
   'autoOffloaded',
-  'repoLock'
+  'repoLock',
+  'compute'
 ];
 
 const hookTelemetryFields = [
@@ -257,6 +259,10 @@ export function appendTelemetry(file, result, env = process.env) {
       ...(typeof row.repoLock.matched === 'boolean' ? { matched: row.repoLock.matched } : {}),
       ...(typeof row.repoLock.blocked === 'boolean' ? { blocked: row.repoLock.blocked } : {})
     };
+  }
+  if (row.compute && typeof row.compute === 'object') {
+    const { workload, placementHost, placementReason } = row.compute;
+    row.compute = { workload, placementHost: hostRef(placementHost), placementReason };
   }
   if (result.overrideUsed === true) {
     row.callerActor = sanitizeCallerActor(result.callerActor, env);
@@ -307,6 +313,20 @@ export function governedChildEnv(env, remote = false, priority = 'normal') {
     }
   }
   return childEnv;
+}
+
+// Reserve heavy compute for a launch. Another bot may have taken the slot since selection.
+export async function reserveCompute(reservation, lease, { now, env }) {
+  if (!reservation) return { release: async () => {} };
+  const { file, workload, ttlMs, place } = reservation;
+  const { acquired, lease: held, placement } = await acquireComputeLease({
+    file, workload, ttlMs, place: await place(), owner: computeOwner(lease.id), now, env
+  });
+  if (!acquired) {
+    const { action, reason } = placement;
+    return { refusal: { action, reason, launchAllowed: false, selected: null, retryAfterSec: COMPUTE_RETRY_AFTER_SEC } };
+  }
+  return { leaseId: held.leaseId, release: () => releaseComputeLease({ file, leaseId: held.leaseId, now }) };
 }
 
 function readOrcaError(raw) {
@@ -585,7 +605,7 @@ async function runGovernedLaunch(request, values, dependencies) {
       await withStateLock(
         stateFile,
         async () => {
-          const { decision, leases, repo } = await governWorkers(request, {
+          const { decision, leases, repo, computeReservation } = await governWorkers(request, {
             ...context,
             leases: readGovernorState(stateFile)
           });
@@ -602,8 +622,20 @@ async function runGovernedLaunch(request, values, dependencies) {
 
           const lease = createLease(decision, now(), ttl);
           if (request.retryOfDispatchId) lease.retryOfDispatchId = request.retryOfDispatchId;
+          const compute = await reserveCompute(computeReservation, lease, { now, env });
+          if (compute.refusal) {
+            writeGovernorState(stateFile, leases);
+            result = { ...resolved, ...compute.refusal };
+            return;
+          }
+          if (compute.leaseId) resolved.computeLeaseId = compute.leaseId;
           // Reserve before calling Orca, so even interruption cannot open a same-tick race.
-          writeGovernorState(stateFile, [...leases, lease]);
+          try {
+            writeGovernorState(stateFile, [...leases, lease]);
+          } catch (error) {
+            await compute.release();
+            throw error;
+          }
           const target = decision.autoOffloaded ? decision.host : values.on;
           const plan = planFor(decision.selected, repo, target);
           const creation = plan.create && tryStart(plan.create, { ...context, stdin: 'ignore' }, Boolean(target), worktreeReceipt);
@@ -627,6 +659,8 @@ async function runGovernedLaunch(request, values, dependencies) {
             };
             try {
               writeGovernorState(stateFile, leases);
+              await compute.release();
+              delete result.computeLeaseId;
             } catch {
               result.stateWriteFailed = true;
             }

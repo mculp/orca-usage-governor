@@ -5,6 +5,7 @@ import { basename, delimiter, dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { record, safeHost, writeAtomicState } from './config.mjs';
 import { FABLE, canonicalModel, MODEL_POLICY } from './catalog.mjs';
+import { parseProcessTable, probeBlender, probeCompute, readLocalCompute, sanitizeComputeTelemetry } from './compute.mjs';
 import { probeCodexAuth, probeHealth, probeMemory, readLocalHealth } from './health.mjs';
 import { withoutCredentials } from './privacy.mjs';
 import { extractProviderAccountId, hashAccountIdentity } from './quotas.mjs';
@@ -461,8 +462,8 @@ export function runOrca(
   });
 }
 
-// This function is serialized and runs on the paired host. Keep its output to quota and health fields.
-function quotaProbe(health, codexAuth, memory, providerAccountId) {
+// This function is serialized and runs on the paired host. Keep its output to quota, health and compute counts.
+function quotaProbe(health, codexAuth, memory, providerAccountId, compute, processes, blender, blenderPath) {
   const { execFileSync } = require('node:child_process');
   const env = { ...process.env, ORCA_STRUCTURED_SESSION: '1' };
   for (const key of [
@@ -593,15 +594,20 @@ function quotaProbe(health, codexAuth, memory, providerAccountId) {
     health: {
       ...health(require('node:fs'), require('node:child_process'), process.platform, os.homedir()),
       ...memory(os)
-    }
+    },
+    compute: compute(require('node:fs'), require('node:child_process'), processes, blender, blenderPath, process.env)
   };
   console.log('GOV_QUOTA_' + 'BEGIN\n' + JSON.stringify(result) + '\nGOV_QUOTA_' + 'END');
 }
 
-const probeSource = `(${quotaProbe})(${probeHealth}, ${probeCodexAuth}, ${probeMemory}, ${extractProviderAccountId})`;
-const probeCommand = "node -e '" + probeSource.replace(/\n\s*/g, ' ').replaceAll("'", "'\\''") + "'";
+const probeSource = [
+  probeHealth, probeCodexAuth, probeMemory, extractProviderAccountId, probeCompute, parseProcessTable, probeBlender
+].join(', ').replace(/\n\s*/g, ' ');
+const probeHead = `(${quotaProbe})`.replace(/\n\s*/g, ' ');
+const probeCommand = (blenderPath = null) =>
+  "node -e '" + `${probeHead}(${probeSource}, ${JSON.stringify(blenderPath)})`.replaceAll("'", "'\\''") + "'";
 
-async function readRemoteQuotas(host, readSetups, readJson, timeoutMs, pollMs, healthByHost) {
+async function readRemoteQuotas(host, readSetups, readJson, timeoutMs, pollMs, { healthByHost, computeByHost, blenderPath }) {
   const setups = readSetups(host).filter(
     (row) =>
       row?.setupState === 'ready' &&
@@ -624,7 +630,7 @@ async function readRemoteQuotas(host, readSetups, readJson, timeoutMs, pollMs, h
           '--title',
           'governor-quota-probe',
           '--command',
-          probeCommand
+          probeCommand(blenderPath)
         ),
         timeoutMs
       );
@@ -654,8 +660,9 @@ async function readRemoteQuotas(host, readSetups, readJson, timeoutMs, pollMs, h
         const begin = lines.lastIndexOf('GOV_QUOTA_BEGIN', end);
         if (begin === -1) throw new Error('Missing quota probe start marker');
         const snapshot = JSON.parse(terminal.tail.slice(begin + 1, end).join(''));
-        const { health, ...rates } = record(snapshot) ? snapshot : {};
+        const { health, compute, ...rates } = record(snapshot) ? snapshot : {};
         if (record(health)) healthByHost.set(host, health);
+        if (record(compute)) computeByHost.set(host, sanitizeComputeTelemetry(compute));
         if (
           !Object.keys(rates).length ||
           !Object.entries(rates).every(
@@ -781,6 +788,7 @@ export function createOrcaReaders(options = {}) {
   };
   const setupsByHost = new Map();
   const healthByHost = new Map();
+  const computeByHost = new Map();
   const readSetups = (host) => {
     if (!setupsByHost.has(host)) {
       const { setups } = readJson(['project', 'setups', '--environment', host, '--json']);
@@ -819,18 +827,25 @@ export function createOrcaReaders(options = {}) {
       }
       if (options.dryRun) return undefined;
       healthByHost.delete(host);
+      computeByHost.delete(host);
       return readRemoteQuotas(
         host,
         readSetups,
         readJson,
         options.probeTimeoutMs ?? 12_000,
         options.probePollMs ?? 200,
-        healthByHost
+        { healthByHost, computeByHost, blenderPath: options.config?.hosts?.[host]?.blenderPath }
       );
     },
     // A paired host reports health with its quota probe, so read its quotas first.
     readHealth(host = 'local') {
       return host === 'local' ? readLocalHealth() : (healthByHost.get(host) ?? null);
+    },
+    // Like health, a paired host's compute counts arrive with its quota probe.
+    readCompute(host = 'local', { ignorePid } = {}) {
+      return host === 'local'
+        ? readLocalCompute({ blenderPath: options.config?.hosts?.local?.blenderPath, env: options.env, ignorePid })
+        : (computeByHost.get(host) ?? null);
     },
     currentRepo() {
       const row = readJson(['worktree', 'current', '--environment', 'local', '--json']).worktree;

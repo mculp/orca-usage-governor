@@ -13,15 +13,23 @@ import {
 } from '../core/scorecard.mjs';
 import { status, savingsSummary } from '../core/status.mjs';
 import { buildAbReport } from '../core/ab-test.mjs';
-import { record, readConfig } from '../core/config.mjs';
+import { COMPUTE_WORKLOADS, record, readConfig } from '../core/config.mjs';
+import { computePlace, computeStatus } from '../core/compute-cli.mjs';
 
 const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
 const string = { type: 'string', minLength: 1 };
 const boolean = { type: 'boolean' };
+const workload = {
+  type: 'string',
+  enum: [...COMPUTE_WORKLOADS],
+  description: 'Compute class. Heavy classes prefer a paired compute host and obey per-host caps.'
+};
 const routing = {
   summary: { ...string, maxLength: 480, description: 'Short, non-sensitive summary. Omit the full prompt.' },
   needsBrowser: boolean,
   needs3d: boolean,
+  workload,
+  needsBlender: boolean,
   isCoordination: boolean,
   isScriptable: boolean,
   fast: boolean,
@@ -88,7 +96,14 @@ export const tools = [
   tool('ab_report', 'Read the sanitized A/B experiment report.', {
     experimentId: string,
     lane: string
-  })
+  }),
+  tool('compute_status', 'Show heavy-compute slots, leases, Blender availability and memory guardrails per host.', {}),
+  tool('compute_place', 'Choose a host for a heavy compute job without reserving it.', {
+    workload,
+    repo: string,
+    priority: routing.priority,
+    on: string
+  }, ['workload'])
 ];
 
 function validate(schema, input) {
@@ -142,6 +157,8 @@ export async function callTool(name, input = {}, dependencies = {}) {
   if (!definition) throw new Error();
   validate(definition.inputSchema, input);
   if (name === 'governor_status') return status(dependencies);
+  if (name === 'governor_compute_status') return computeStatus(dependencies);
+  if (name === 'governor_compute_place') return computePlace(input, dependencies);
   if (name === 'governor_savings') {
     const { result } = await runSavingsReport([...toFlags(input), '--json'], dependencies);
     return savingsSummary(result);

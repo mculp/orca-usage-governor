@@ -27,7 +27,8 @@ export function runtimePaths(options = {}, env = process.env) {
     autoStateFile: resolve(options.autoStateFile ?? resolve(dir, 'automations-state.json')),
     metricsFile: resolve(dir, 'prospective-metrics.jsonl'),
     scorecardCacheFile: resolve(options.scorecardCacheFile ?? resolve(dir, 'scorecard-cache.json')),
-    abFile: resolve(options.abFile ?? resolve(dir, 'ab-experiments.jsonl'))
+    abFile: resolve(options.abFile ?? resolve(dir, 'ab-experiments.jsonl')),
+    computeLeaseFile: resolve(options.computeLeaseFile ?? resolve(dir, 'compute-leases.json'))
   };
 }
 
@@ -55,6 +56,44 @@ export function expressReserveSlots(hosts, name) {
   if (!host || !Number.isSafeInteger(host.maxConcurrent)) return 0;
   if (host.expressReserveSlots !== undefined) return host.expressReserveSlots;
   return name === 'local' && host.maxConcurrent > 1 ? 1 : 0;
+}
+
+export const COMPUTE_WORKLOADS = Object.freeze([
+  'normal', 'blender', 'heavy_render', 'heavy_bake', 'heavy_eval', 'heavy_browser'
+]);
+export const HEAVY_COMPUTE_WORKLOADS = Object.freeze(['blender', 'heavy_render', 'heavy_bake', 'heavy_eval']);
+export const COMPUTE_ROLES = Object.freeze(['interactive', 'compute', 'general']);
+export const MAX_COMPUTE_LEASE_TTL_MS = 24 * 60 * 60_000;
+
+export const computePolicyDefaults = Object.freeze({
+  enabled: true,
+  autoOffloadHeavy: true,
+  defaultLeaseTtlMs: 30 * 60_000,
+  enforceLaptopCapOnExpress: true,
+  detectLiveProcesses: true
+});
+
+// Resolve one host's compute limits. Defaults are applied here rather than saved
+// into the config, because the swap default depends on the RAM a probe reports.
+export function computeHostSettings(name, host = {}, { totalMemoryGib } = {}) {
+  const local = name === 'local';
+  const role = host.role ?? (local ? 'interactive' : 'compute');
+  const largeMemory = Number.isFinite(totalMemoryGib) && totalMemoryGib > 16;
+  return {
+    role,
+    maxConcurrentBlender: host.maxConcurrentBlender ?? 1,
+    maxConcurrentHeavyCompute: host.maxConcurrentHeavyCompute ?? 1,
+    maxConcurrentHeavyEval: host.maxConcurrentHeavyEval ?? 1,
+    capabilities: host.capabilities ?? [],
+    blenderPath: host.blenderPath ?? null,
+    preferOffloadWorkloads: host.preferOffloadWorkloads ?? (role === 'interactive' ? HEAVY_COMPUTE_WORKLOADS : []),
+    exclusiveHeavyWithBrowser: host.exclusiveHeavyWithBrowser ?? role === 'compute',
+    minFreeMemoryPctForHeavy: host.minFreeMemoryPctForHeavy ?? (local ? 15 : 20),
+    maxSwapUsedPctForHeavy: host.maxSwapUsedPctForHeavy ?? (local ? 85 : 82),
+    // Unknown RAM on a paired host gets the 16 GiB limit.
+    maxSwapUsedGibForHeavy: host.maxSwapUsedGibForHeavy ?? (local || largeMemory ? 12 : 3.5),
+    minFreeDiskGibForHeavy: host.minFreeDiskGibForHeavy ?? (local ? 15 : 20)
+  };
 }
 
 export const KNOWN_AB_TIERS = Object.freeze([
@@ -124,6 +163,7 @@ export function defaultConfig() {
       },
       abExperiments: [],
       repoLocks: [],
+      compute: { ...computePolicyDefaults },
       allowlistedOverrides: Object.fromEntries(
         Object.entries(MODEL_POLICY).map(([id, spec]) => [id, [...spec.efforts]])
       )
@@ -270,6 +310,32 @@ export const HEALTH_LIMITS = {
   maxSwapUsedGib: (value) => value === null || gib(value),
   maxConcurrentBrowser: (value) => integer(value)
 };
+
+const flag = (value) => typeof value === 'boolean';
+const computeHostFields = {
+  role: (value) => COMPUTE_ROLES.includes(value),
+  maxConcurrentBlender: (value) => integer(value),
+  maxConcurrentHeavyCompute: (value) => integer(value),
+  maxConcurrentHeavyEval: (value) => integer(value),
+  capabilities: (value) =>
+    Array.isArray(value) && value.every((tag) => typeof tag === 'string' && /^[a-z\d][a-z\d._-]{0,63}$/i.test(tag)),
+  blenderPath: (value) => feedText(value) && value.length <= 1024 && !value.startsWith('-'),
+  preferOffloadWorkloads: (value) =>
+    Array.isArray(value) && value.every((workload) => COMPUTE_WORKLOADS.includes(workload)),
+  exclusiveHeavyWithBrowser: flag,
+  minFreeMemoryPctForHeavy: pct,
+  maxSwapUsedPctForHeavy: pct,
+  maxSwapUsedGibForHeavy: gib,
+  minFreeDiskGibForHeavy: gib
+};
+
+function normalizeComputePolicy(compute) {
+  keys(compute, Object.keys(computePolicyDefaults));
+  const normalized = { ...computePolicyDefaults, ...compute };
+  const { defaultLeaseTtlMs, ...flags } = normalized;
+  check(Object.values(flags).every(flag) && integer(defaultLeaseTtlMs, 1000, MAX_COMPUTE_LEASE_TTL_MS));
+  return normalized;
+}
 
 export const scorecardDefaults = Object.freeze({
   windowDays: 30,
@@ -555,7 +621,8 @@ export function normalizeConfig(config = {}, { migrate = false } = {}) {
   const policy = { ...defaults.policy, ...config.policy };
   check(record(hosts) && record(automations));
   for (const [name, host] of Object.entries(hosts)) {
-    keys(host, ['maxConcurrent', 'autoOffload', 'opencodeAvailable', 'expressReserveSlots', 'repos', 'retiredRepoIds', ...Object.keys(HEALTH_LIMITS)]);
+    keys(host, ['maxConcurrent', 'autoOffload', 'opencodeAvailable', 'expressReserveSlots', 'repos', 'retiredRepoIds', ...Object.keys(HEALTH_LIMITS), ...Object.keys(computeHostFields)]);
+    for (const [key, valid] of Object.entries(computeHostFields)) check(host[key] === undefined || valid(host[key]));
     for (const [key, valid] of Object.entries(HEALTH_LIMITS)) check(host[key] === undefined || valid(host[key]));
     check(safeHost(name) && integer(host.maxConcurrent));
     check(host.expressReserveSlots === undefined || integer(host.expressReserveSlots, 0, Math.max(0, host.maxConcurrent - 1)));
@@ -575,6 +642,7 @@ export function normalizeConfig(config = {}, { migrate = false } = {}) {
   );
   check(Array.isArray(policy.pausedModels) && policy.pausedModels.every(model));
   check(record(policy.modelRedirects) && record(policy.modelConcurrencyCaps) && record(policy.allowlistedOverrides));
+  policy.compute = normalizeComputePolicy(policy.compute);
   policy.abTest = normalizeAbTest(policy.abTest);
   check(Array.isArray(policy.abExperiments));
   const seenAbIds = new Set();

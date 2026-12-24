@@ -23,7 +23,7 @@ import {
   worktreeAgentHashes,
   writeGovernorState
 } from './governor.mjs';
-import { appendTelemetry, callerProvenance, governedChildEnv } from './launcher.mjs';
+import { appendTelemetry, callerProvenance, governedChildEnv, reserveCompute } from './launcher.mjs';
 import { generateDecisionId, normalizeSessionId } from '../provenance.js';
 import { receiptBinding, writeLaunchBinding } from './launch-provenance.mjs';
 
@@ -424,7 +424,8 @@ export async function runAutomationGovernor(argv = process.argv.slice(2), depend
     const {
       decision,
       leases: prunedLeases,
-      repo: resolvedRepo
+      repo: resolvedRepo,
+      computeReservation
     } = await governWorkers(request, {
       ...context,
       leases,
@@ -456,6 +457,8 @@ export async function runAutomationGovernor(argv = process.argv.slice(2), depend
     }
 
     const lease = createLease(decision, now(), DEFAULT_LEASE_TTL_MS);
+    const compute = await reserveCompute(computeReservation, lease, { now, env });
+    if (compute.refusal) return skip(24, compute.refusal.action, compute.refusal.reason, { ...decision, ...compute.refusal });
     const pending = {
       job,
       date,

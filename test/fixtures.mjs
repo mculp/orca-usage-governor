@@ -30,6 +30,16 @@ export const rates = () => ({
   codex: { session: { usedPercent: 10 }, weekly: { usedPercent: 15 } },
   claude: { session: { usedPercent: 17 }, weekly: { usedPercent: 20 }, fableWeekly: { usedPercent: 27 } }
 });
+export const idleCompute = (patch = {}) => ({
+  available: true,
+  activeBlenderProcesses: 0,
+  activeHeavyRenderProcesses: 0,
+  activeHeavyEvalProcesses: 0,
+  activeHeavyBrowserProcesses: 0,
+  activeHeavyJobs: 0,
+  ...patch,
+  blender: { available: true, path: '/opt/example/blender', version: '5.2.1', ...patch.blender }
+});
 export function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'usage-governor-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -54,6 +64,7 @@ export function fixture(t) {
     readWorktreeChats: () => [],
     readQuotas: rates,
     readHealth: () => ({ freeDiskGib: 500, swapUsedPct: 0 }),
+    readCompute: () => idleCompute(),
     readAutomationPrompt: () => 'Saved private prompt',
     exec: (_, args, options) => {
       launches.push({ args, options });

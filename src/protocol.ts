@@ -7,6 +7,40 @@ export type HealthLimits = {
   maxSwapUsedGib: number | null;
   maxConcurrentBrowser: number;
 };
+export type ComputeWorkload = 'normal' | 'blender' | 'heavy_render' | 'heavy_bake' | 'heavy_eval' | 'heavy_browser';
+export type ComputeRole = 'interactive' | 'compute' | 'general';
+export type ComputeHostLimits = {
+  role: ComputeRole;
+  maxConcurrentBlender: number;
+  maxConcurrentHeavyCompute: number;
+  maxConcurrentHeavyEval: number;
+  capabilities: string[];
+  blenderPath: string;
+  preferOffloadWorkloads: ComputeWorkload[];
+  exclusiveHeavyWithBrowser: boolean;
+  minFreeMemoryPctForHeavy: number;
+  maxSwapUsedPctForHeavy: number;
+  maxSwapUsedGibForHeavy: number;
+  minFreeDiskGibForHeavy: number;
+};
+export type ComputePolicy = {
+  enabled: boolean;
+  autoOffloadHeavy: boolean;
+  defaultLeaseTtlMs: number;
+  enforceLaptopCapOnExpress: boolean;
+  detectLiveProcesses: boolean;
+};
+export type HostCompute = {
+  role: ComputeRole;
+  activeBlender: number;
+  maxConcurrentBlender: number;
+  activeHeavy: number;
+  maxConcurrentHeavyCompute: number;
+  activeComputeLeases: number;
+  blender: { available: boolean; version: string | null };
+  heavyHealthOk: boolean;
+  heavyHealthReason: string | null;
+};
 export type AbTestPolicy = {
   enabled: boolean;
   id: string;
@@ -75,9 +109,10 @@ export type Policy = HealthLimits & {
   abTest: AbTestPolicy;
   abExperiments?: AbTestPolicy[];
   repoLocks?: RepoLock[];
+  compute?: ComputePolicy;
   allowlistedOverrides: Record<string, (string | null)[]>;
 };
-export type Host = Partial<HealthLimits> & {
+export type Host = Partial<HealthLimits> & Partial<ComputeHostLimits> & {
   maxConcurrent: number;
   autoOffload?: boolean;
   opencodeAvailable?: boolean;
@@ -121,6 +156,7 @@ export type HostStatus = {
     swapUsedGib: number | null;
     memoryFreePct: number | null;
   } | null;
+  compute?: HostCompute;
   quotas: Record<string, Quota>;
 };
 export type Decision = {

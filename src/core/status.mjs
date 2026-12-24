@@ -12,6 +12,7 @@ import {
   pruneLeases,
   readGovernorState
 } from './fleet.mjs';
+import { evaluateHostCompute, readComputeLeases, summarizeHostCompute } from './compute.mjs';
 import { healthReason, healthWarning, hostLimits } from './health.mjs';
 import { getAbStatus, getAllAbStatuses } from './ab-test.mjs';
 import { hasCredential, hostRef } from './privacy.mjs';
@@ -88,8 +89,8 @@ function offloadCounts(rows) {
 async function fleetSnapshot(dependencies, includeQuotas) {
   const { env = process.env, now = Date.now } = dependencies;
   const config = dependencies.config ? normalizeConfig(dependencies.config) : readConfig(env);
-  const { stateFile, logFile } = runtimePaths({}, env);
-  const { readWorkers, readWorktreeChats, readQuotas, readHealth, canonicalHost } = {
+  const { stateFile, logFile, computeLeaseFile } = runtimePaths({}, env);
+  const { readWorkers, readWorktreeChats, readQuotas, readHealth, readCompute, canonicalHost } = {
     ...createOrcaReaders({ ...dependencies, config }),
     ...dependencies
   };
@@ -101,6 +102,7 @@ async function fleetSnapshot(dependencies, includeQuotas) {
   const chats = normalizeInventory(chatRead.value, 'worktrees');
   const missing = [...new Set([...workers.unavailableHosts, ...chats.unavailableHosts].map(canonicalHost))];
   const leases = pruneLeases(readGovernorState(stateFile), workers.rows, now(), chats.rows, missing, canonicalHost);
+  const computeLeases = includeQuotas ? readComputeLeases(computeLeaseFile, { now }) : [];
   const hosts = {};
   const ratesByHost = {};
   for (const name of new Set(['local', ...Object.keys(config.hosts)])) {
@@ -128,6 +130,15 @@ async function fleetSnapshot(dependencies, includeQuotas) {
     const reason = healthReason(health, limits);
     const active = activeHostCount(name, workers.rows, chats.rows, leases, canonicalHost);
     const reserve = expressReserveSlots(config.hosts, name);
+    const activeBrowser = activeBrowserCount(name, leases, canonicalHost);
+    let compute = null;
+    if (includeQuotas) {
+      try {
+        compute = available || name === 'local' ? ((await readCompute(name)) ?? null) : null;
+      } catch {
+        /* Unknown compute telemetry stays null. */
+      }
+    }
     hosts[name] = {
       active,
       activeBotChats: activeBotChatCount(name, chats.rows, canonicalHost),
@@ -136,13 +147,16 @@ async function fleetSnapshot(dependencies, includeQuotas) {
         reserve > 0 && host?.maxConcurrent != null ? Math.min(reserve, Math.max(0, host.maxConcurrent - active)) : 0,
       activeLeases: leases.filter((lease) => canonicalHost(lease.host ?? 'local') === canonicalHost(name)).length,
       maxConcurrent: host?.maxConcurrent ?? null,
-      activeBrowser: activeBrowserCount(name, leases, canonicalHost),
+      activeBrowser,
       ...limits,
       health,
       healthReason: reason,
       healthWarning: healthWarning(health, limits),
       available,
       autoOffload: host?.autoOffload ?? false,
+      ...(includeQuotas ? { compute: summarizeHostCompute(evaluateHostCompute(
+        name, host, { available, health, compute, activeBrowser }, computeLeases, config.policy
+      )) } : {}),
       ...(includeQuotas ? { quotas: evaluateQuotas(rates ?? {}, now(), {
         host: name,
         opencodeAvailable: available && opencodeOnHost(name, { ...dependencies, config, env })

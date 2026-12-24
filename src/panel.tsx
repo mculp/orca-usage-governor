@@ -204,6 +204,45 @@ function modelOutcomes(scorecard: Scorecard | null | undefined) {
   );
 }
 
+const computeReasons: Record<string, string> = {
+  heavy_low_memory: 'Low free memory',
+  heavy_high_swap_pct: 'High swap usage',
+  heavy_high_swap_gib: 'High swap usage',
+  heavy_low_disk: 'Low disk space',
+  heavy_health_unknown: 'Health unknown'
+};
+
+function computeSection(hosts: Record<string, HostStatus>) {
+  const rows = Object.entries(hosts).flatMap(([name, { available, compute }]) =>
+    compute ? [{ name, available, compute }] : []
+  );
+  if (!rows.length) return null;
+  return (
+    <Card title="Compute">
+      <Stack gap="sm">
+        {rows.map(({ name, available, compute }) => {
+          const full = compute.activeHeavy >= compute.maxConcurrentHeavyCompute;
+          const status = !available ? 'Offline'
+            : !compute.heavyHealthOk ? (computeReasons[compute.heavyHealthReason ?? ''] ?? 'Unavailable')
+              : full ? 'Full' : 'Ready';
+          return (
+            <Stack key={name} gap="xs">
+              <Row justify="between" wrap>
+                <Text weight="medium">{(name === 'local' ? 'Local' : name) + ' · ' + compute.role}</Text>
+                <Badge tone={status === 'Ready' ? 'accent' : 'warning'}>{status}</Badge>
+              </Row>
+              <Text size="xs" muted>
+                {`Heavy ${compute.activeHeavy} / ${compute.maxConcurrentHeavyCompute} · Blender ${compute.activeBlender} / ${compute.maxConcurrentBlender} · ` +
+                  (compute.blender.available ? 'Blender ' + (compute.blender.version ?? 'installed') : 'No Blender found')}
+              </Text>
+            </Stack>
+          );
+        })}
+      </Stack>
+    </Card>
+  );
+}
+
 function overview(data: PanelState) {
   const { hosts, refreshedAt, activeLeases, recentOffloads, scorecard } = data.snapshot;
   return (
@@ -257,6 +296,7 @@ function overview(data: PanelState) {
           </Stack>
         </Card>
       ))}
+      {computeSection(hosts)}
       {modelOutcomes(scorecard)}
       <Text muted size="xs">
         {data.policy.hookMode === 'shadow'

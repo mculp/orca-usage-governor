@@ -237,6 +237,83 @@ Run `bin/orca-governor.mjs capacity` or `bin/orca-governor.mjs health` for JSON 
 
 A paired Codex host signed in with an API key is treated as metered and never used for offload. A host signed in with ChatGPT stays eligible even if `OPENAI_API_KEY` is set there; `CODEX_API_KEY` always counts as metered.
 
+## Heavy compute placement
+
+Blender, render, bake and evaluation jobs can exhaust memory on the machine you are working on. The governor limits them separately from worker slots, prefers a healthy paired compute host, and by default never plans more than one heavy job at a time on the interactive machine. Normal coding launches ignore these limits.
+
+| Workload | Meaning |
+| --- | --- |
+| `blender`, `heavy_bake` | Blender jobs. They need a host with Blender. |
+| `heavy_render` | Video encodes and render scripts. Add `--needs-blender` if it also needs Blender. |
+| `heavy_eval` | Evaluation harnesses, mutation proofs and benchmarks. |
+| `heavy_browser` | Headless browser work. It uses the browser cap and the exclusion rule below. |
+| `normal` | Everything else. |
+
+Worker, agent and automation launches accept `--workload KIND` and `--needs-blender`. Without them the governor infers the workload from the summary. An explicit `--workload normal` turns inference off.
+
+```sh
+bin/orca-governor.mjs compute status
+bin/orca-governor.mjs compute place --workload blender --repo example-repo
+bin/orca-governor.mjs compute exec --workload blender --wait-ms 600000 -- blender -b scene.blend -a
+bin/orca-governor.mjs compute acquire --workload heavy_eval --owner bot-a --ttl-ms 1800000
+bin/orca-governor.mjs compute release --lease LEASE_ID
+```
+
+`compute exec` is the safest way to run a job: it takes a lease, renews it while the command runs, forwards signals, releases the lease at the end and returns the command's exit code. Exit 75 means the command did not run. If the job is placed on a paired host, `exec` prints the placement and exits 75 unless you choose one of these options:
+
+- `--ssh` runs the command there over SSH. The host's ID in your config must also be a name SSH can resolve, and files are not copied. Interrupting the local command may leave the remote process running.
+- `--local-only` uses the local slot if it is free.
+
+`compute acquire` is for callers that manage their own process. It prints a `leaseId` and does not renew it, so choose a `--ttl-ms` longer than the job.
+
+**How load is counted.** Each host's load is the larger of its live processes and its active leases. Live processes come from the process table: one Blender process is one job, and a render script with its encoder children is one job. Leases live in `compute-leases.json` in the state directory with mode 0600. They are taken under a file lock, so two bots cannot claim the same slot. Expired leases and leases of dead processes are dropped. Bots must share a state directory to see each other's leases. A launched worker holds a lease until it finishes or `defaultLeaseTtlMs` passes. It can run its own job with `compute exec` under that lease, which keeps the slot for as long as the job runs.
+
+**Placement.** Heavy work goes to a paired compute host even when the local machine is idle. This does not need `policy.autoOffloadEnabled`. Set `autoOffload: false` on a host to leave it out. With a repo, the host must have that repo mapped. A paired host is skipped if it is full, unhealthy, lacks Blender for a Blender job, or cannot report its load. The job then uses the local slot if it is free. Otherwise it is deferred with `compute_cap_blocked`, `retryAfterSec` and one of these reasons:
+
+| Reason | Meaning |
+| --- | --- |
+| `laptop_heavy_compute_cap_reached` | The interactive machine already runs its limit. `--express` does not bypass this. |
+| `compute_hosts_busy` | Every suitable host is at a limit. |
+| `compute_oom_guardrail_blocked` | Memory, swap or disk is outside the limits for heavy work. |
+| `compute_host_unavailable` | The chosen host is offline, unknown, unmapped, lacks Blender or cannot report its load. |
+
+Set these optional fields under `hosts.<name>`:
+
+| Field | `local` default | Paired default |
+| --- | --- | --- |
+| `role` | `interactive` | `compute` |
+| `maxConcurrentBlender`, `maxConcurrentHeavyCompute`, `maxConcurrentHeavyEval` | 1 each | 1 each |
+| `minFreeMemoryPctForHeavy` | 15 | 20 |
+| `maxSwapUsedPctForHeavy` | 85 | 82 |
+| `maxSwapUsedGibForHeavy` | 12 | 3.5 with 16 GiB of memory or less, otherwise 12 |
+| `minFreeDiskGibForHeavy` | 15 | 20 |
+| `exclusiveHeavyWithBrowser` | `false` | `true` |
+| `preferOffloadWorkloads` | All four heavy workloads | Not used |
+| `capabilities` | Detected | Detected. List `blender` to skip detection. |
+| `blenderPath` | Detected | Detected. The configured path is tried first, then the macOS app, then `PATH`. |
+
+With `exclusiveHeavyWithBrowser`, Blender, render and bake jobs wait while browser work is active on the host, and `--needs-browser` launches avoid the host while heavy work runs there. macOS grows swap on demand, so its swap percentage can be high while little is used. Raise `maxSwapUsedPctForHeavy` if that blocks a healthy host.
+
+```json
+{
+  "policy": {
+    "compute": {
+      "enabled": true,
+      "autoOffloadHeavy": true,
+      "defaultLeaseTtlMs": 1800000,
+      "enforceLaptopCapOnExpress": true,
+      "detectLiveProcesses": true
+    }
+  },
+  "hosts": {
+    "local": { "maxConcurrent": 5, "maxConcurrentBlender": 1 },
+    "paired-compute": { "maxConcurrent": 3, "role": "compute", "capabilities": ["blender"], "maxSwapUsedGibForHeavy": 3.5 }
+  }
+}
+```
+
+The `policy.compute` values shown are the defaults. The `agent.launch.before` hook applies the cap only when a launch states its workload, for example with `ORCA_GOVERNOR_WORKLOAD=blender`. Jobs started without the governor are counted while they run, but cannot be stopped from starting.
+
 ## Scheduled automation
 
 Use `bin/orca-governor.mjs job --job audit --dry-run` to preview the saved automation. In the scheduler, run `bin/orca-governor.mjs job --job audit --precheck` in place of launching its prompt directly. **Precheck can start a chat.** It reads the saved prompt, checks the configured time zone and grace window, and prevents same-day repeats and active jobs in the same overlap group. Completed chats release their slots.
@@ -261,6 +338,10 @@ Activation atomically refreshes `~/.orca/usage-governor/mcp-entry.mjs` for the c
 | `governor_savings` | Reconcile coverage, Jev overhead and measured usage, optionally by repo and host. |
 | `governor_scorecard` | Compute or read the sanitized retrospective model-outcome scorecard (`days`, `tier`, `refresh`). |
 | `governor_ab_report` | Read the sanitized A/B experiment report (`experimentId`, `lane`). |
+| `governor_compute_status` | Read heavy-compute load, limits, Blender readiness and leases per host. |
+| `governor_compute_place` | Recommend a host for a `workload` without starting work or taking a lease. |
+
+`governor_select` and `governor_launch` also accept `workload` and `needsBlender`.
 
 ## Privacy and reporting
 
@@ -269,6 +350,7 @@ Activation atomically refreshes `~/.orca/usage-governor/mcp-entry.mjs` for the c
 - Remote specs and prompts are scanned locally for credentials. Remote worker specs travel through stdin. Orca takes ad hoc agent and automation prompts through `--prompt`, which may be visible in local process listings. Keep secrets out of these inputs.
 - The governor creates private directories and files (0700 and 0600). Leases, scheduled runs, sanitized decision metadata and optional prospective metrics live under `~/.cache/orca-governor/`. Use `ORCA_GOVERNOR_CONFIG` or `--config` for another config file and `ORCA_GOVERNOR_STATE_DIR` or `--state-dir` for another state directory. Launchers must share state to coordinate reservations.
 - Decision rows include `action`, `host`, `origin`, `repoRef`, `model` and `reason` alongside `finalAction`, `repoHash` and `selected`. Remote host references and repo references are hashes. A missing repo or model is recorded as `null`.
+- Compute leases, process details and per-host compute load are local only. Public snapshots, events and hub payloads never include them.
 - **Savings** measures governed production coverage, completed work, Jev calls, latency and cost. Run `bin/orca-governor.mjs savings --json` for the full report. It joins `decisions.jsonl` with read-only Orca SQLite history and local Claude and Codex logs. Filter with `--repo`, `--host`, `--since`, `--until` and `--cutover-at`. Missing observations remain gaps. Optional price estimates are not evidence of avoided spend. See `savings --help` for database locations and pricing inputs.
 
 ## Hosted Commit Pulse

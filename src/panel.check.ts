@@ -16,6 +16,17 @@ const local = {
   health: { platform: 'darwin', freeDiskGib: 27, swapUsedPct: 40, swapUsedGib: 5.5, memoryFreePct: 34 },
   healthReason: null,
   healthWarning: 'host_low_disk',
+  compute: {
+    role: 'interactive',
+    activeBlender: 1,
+    maxConcurrentBlender: 1,
+    activeHeavy: 1,
+    maxConcurrentHeavyCompute: 1,
+    activeComputeLeases: 1,
+    blender: { available: true, version: '5.2.1' },
+    heavyHealthOk: true,
+    heavyHealthReason: null
+  },
   quotas: {
     claude: quota(71, 52),
     fable: quota(71, 28),
@@ -97,7 +108,16 @@ export default defineCheck({
               maxConcurrentBrowser: 1,
               health: { platform: 'linux', freeDiskGib: 8, swapUsedPct: 0, swapUsedGib: null, memoryFreePct: null },
               healthReason: 'host_low_disk',
-              healthWarning: null
+              healthWarning: null,
+              compute: {
+                ...local.compute,
+                role: 'compute',
+                activeBlender: 0,
+                activeHeavy: 0,
+                activeComputeLeases: 0,
+                heavyHealthOk: false,
+                heavyHealthReason: 'heavy_low_disk'
+              }
             }
           },
           scorecard: {

@@ -1,6 +1,16 @@
 import { sanitizePublicCommitDetail, sanitizePublicEvent, sanitizePublicSnapshot } from './public-filter.js';
 import { PublicVisibilityGate } from './public-visibility.js';
 
+// Compute placement is local-only in every mode. The public-safe filter is an allowlist and
+// never copies these fields; this covers a hub that publishes unfiltered rows.
+const computeFields = new Set(['compute', 'computeLeases', 'computeStatus', 'hostEvaluations', 'processes']);
+export function withoutCompute(value) {
+  if (Array.isArray(value)) return value.map(withoutCompute);
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !computeFields.has(key))
+    .map(([key, entry]) => [key, withoutCompute(entry)]));
+}
+
 const retryDelays = [2000, 5000, 15000, 30000];
 const keyOf = (commit) => JSON.stringify([commit.projectKey, commit.sha]);
 const equal = (left, right) => JSON.stringify(left) === JSON.stringify(right);
@@ -128,7 +138,7 @@ export class RemoteFeedPublisher {
       const options = { ...this.filterOptions, publicProjects: confirmedPublicProjects, snapshot: input, now: this.now() };
       // Light-Pole Stopwatch, Model Outcome Scorecard and repo policy locks are local-only, even when public-safe filtering is off.
       const { stopwatch: _localStopwatch, scorecard: _localScorecard, repoLocks: _localRepoLocks, ...publishable } = input;
-      const snapshot = this.publicSafe ? sanitizePublicSnapshot(input, options) : publishable;
+      const snapshot = this.publicSafe ? sanitizePublicSnapshot(input, options) : withoutCompute(publishable);
       const resetDetails = !this.previous || version !== this.publishedVisibilityVersion;
       const urgent = Boolean(this.previous && resetDetails);
       const events = resetDetails ? [{ type: 'snapshot', data: snapshot }] : changes(this.previous, snapshot);
@@ -145,7 +155,7 @@ export class RemoteFeedPublisher {
           try {
             const raw = await this.details(item.projectKey, item.sha);
             if (raw?.projectKey !== item.projectKey || raw?.sha !== item.sha) return null;
-            const detail = this.publicSafe ? sanitizePublicCommitDetail(raw, options) : raw;
+            const detail = this.publicSafe ? sanitizePublicCommitDetail(raw, options) : withoutCompute(raw);
             if (detail) versions.set(keyOf(item), item);
             return detail;
           } catch {

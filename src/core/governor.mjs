@@ -2,7 +2,7 @@ import { askWorker } from './bridge.mjs';
 import { existsSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { parseArgs } from 'node:util';
-import { expressReserveSlots, normalizeConfig, readConfig, runtimePaths, record, safeHost } from './config.mjs';
+import { COMPUTE_WORKLOADS, computeHostSettings, expressReserveSlots, normalizeConfig, readConfig, runtimePaths, record, safeHost } from './config.mjs';
 import { localCredentials, sanitizeTaskSummary, hasCredential } from './privacy.mjs';
 import {
   FABLE,
@@ -29,6 +29,15 @@ import {
   tuple
 } from './catalog.mjs';
 import { askJev, NO_JEV, localTier, isUnsafeJevResponse } from './jev.mjs';
+import {
+  browserBlockedByCompute,
+  classifyComputeWorkload,
+  COMPUTE_RETRY_AFTER_SEC,
+  endedReservations,
+  evaluateHostCompute,
+  readComputeLeases,
+  selectComputeHost
+} from './compute.mjs';
 import { healthReason, healthWarning, hostLimits } from './health.mjs';
 import { evaluateQuotas, needsPeerQuotaSync, syncCrossHostQuotas } from './quotas.mjs';
 import { chooseAbArm, resolveAbExperiment, sanitizeAbSlug } from './ab-test.mjs';
@@ -255,7 +264,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
   const cwd = request.cwd ?? dependencies.cwd ?? process.cwd();
   const config = dependencies.config ? normalizeConfig(dependencies.config) : readConfig(env);
   const { policy, hosts } = config;
-  const autoHost =
+  let autoHost =
     !request.on &&
     !request.noAutoOffload &&
     !request.retryOfDispatchId &&
@@ -271,7 +280,8 @@ export async function governWorkers(request = {}, dependencies = {}) {
     resolveRemoteRepo,
     currentRepo,
     canonicalHost,
-    readHealth
+    readHealth,
+    readCompute
   } = {
     ...createOrcaReaders({ ...dependencies, config, env, cwd }),
     ...dependencies
@@ -281,7 +291,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
   const express = priority === 'express';
   const credentials = localCredentials(env);
   const containsCredential = (value) => hasCredential(value, env);
-  const { stateFile } = runtimePaths(request, env);
+  const { stateFile, computeLeaseFile } = runtimePaths(request, env);
   const isQaLaunch =
     String(request.origin || '').trim().toLowerCase() === 'qa' ||
     String(request.task?.kind || '').trim().toLowerCase() === 'qa';
@@ -302,6 +312,13 @@ export async function governWorkers(request = {}, dependencies = {}) {
     .reduce((value, credential) => value.replaceAll(credential, ''), cleaned)
     .replace(/\s+/g, ' ')
     .trim();
+  const workload = classifyComputeWorkload({
+    workload: request.workload,
+    needsBlender: request.needsBlender,
+    needsBrowser: request.task?.needsBrowser,
+    summary
+  });
+  const heavyCompute = policy.compute.enabled && workload.isHeavyCompute;
   let identity = taskIdentity(request, cwd, summary);
   const count = positiveInteger(request.count) ? request.count : 1;
   const overrideUsed = request.override !== undefined;
@@ -323,7 +340,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
       callerActor: await resolveLaunchCaller({ env, origin: request.origin, workspaceBots: dependencies.workspaceBots }),
       overrideReason: sanitizeOverrideReason(request.overrideReason, env)
     }),
-    browser: request.task?.needsBrowser === true,
+    browser: request.task?.needsBrowser === true || workload.workload === 'heavy_browser',
     ...(ignoredNeeds3d ? { ignoredNeeds3dReason: 'qa_origin_ignored_needs_3d' } : {}),
     ...(ignoredAbTest ? { ignoredAbTestReason: 'qa_origin_ignored_ab_test' } : {}),
     downgradeReason: null,
@@ -421,6 +438,14 @@ export async function governWorkers(request = {}, dependencies = {}) {
     }
   }
 
+  let computeLeases = [];
+  if (policy.compute.enabled) {
+    try {
+      computeLeases = dependencies.computeLeases ?? readComputeLeases(computeLeaseFile, { now });
+    } catch {
+      return { decision: blocked('state_unavailable', 'invalid_or_unreadable_compute_lease_state') };
+    }
+  }
   const inventoryTarget = request.on ?? (autoHost || undefined);
   const [workerRead, chatRead] = await Promise.allSettled([
     Promise.resolve().then(() => readWorkers(inventoryTarget)),
@@ -548,12 +573,148 @@ export async function governWorkers(request = {}, dependencies = {}) {
     };
 
   const localHealth = request.on ? null : await healthOn('local');
+  const rateReads = new Map();
+  const readRates = (name) => {
+    if (!rateReads.has(name)) {
+      rateReads.set(name, (async () => {
+        if (name !== 'local' && dependencies.dryRun) return null;
+        try {
+          const rates = await readQuotas(name);
+          return record(rates) && Object.keys(rates).length ? rates : null;
+        } catch {
+          return null;
+        }
+      })());
+    }
+    return rateReads.get(name);
+  };
+  // With a separate --state-file the ledger can hold reservations this command cannot see.
+  const ended = new Set(dirname(stateFile) === dirname(computeLeaseFile)
+    ? endedReservations(computeLeases, leases, now()).map(({ leaseId }) => leaseId) : []);
+  computeLeases = computeLeases.filter(({ leaseId }) => !ended.has(leaseId));
+  const computeState = async (name) => {
+    // Quotas come first: a paired host sends health and compute counts with them.
+    if (name !== 'local') await readRates(name);
+    const read = async (reader) => {
+      try {
+        return (await reader?.(name)) ?? null;
+      } catch {
+        return null;
+      }
+    };
+    return {
+      available: true,
+      health: await read(readHealth),
+      compute: await read(readCompute),
+      activeBrowser: activeBrowserCount(name, leases, canonicalHost)
+    };
+  };
+  const evaluateCompute = async (name) =>
+    evaluateHostCompute(name, hosts[name], await computeState(name), computeLeases, policy);
+  // Browser and heavy GPU work never share a host that asks for exclusivity.
+  const browserComputeReason = async (name) =>
+    base.browser && !heavyCompute && policy.compute.enabled &&
+    computeHostSettings(name, hosts[name]).exclusiveHeavyWithBrowser && browserBlockedByCompute(await evaluateCompute(name))
+      ? (name === 'local' ? 'local' : 'remote') + '_heavy_compute_active'
+      : null;
+  const remoteRepoFor = async (selector, name) => {
+    if (!selector || containsCredential(selector)) return null;
+    try {
+      return await resolveRemoteRepo(selector, name);
+    } catch {
+      return null;
+    }
+  };
+  let computeSelection = null;
+  let computeRepo = request.repo;
+  if (heavyCompute) {
+    if (!computeRepo && !request.on && (newTree(request) || request.selectOnly)) {
+      try {
+        computeRepo = await currentRepo();
+      } catch {
+        /* Placement continues without a repo. */
+      }
+    }
+    const movable = !request.on && !request.noAutoOffload && !request.retryOfDispatchId && !request.item &&
+      (newTree(request) || request.selectOnly);
+    const fleetState = {};
+    if (!request.on) fleetState.local = await computeState('local');
+    const targets = request.on ? [host] : movable ? Object.keys(hosts).filter((name) => name !== 'local') : [];
+    const requireRepoMapping = !request.on && (Boolean(computeRepo) || !request.selectOnly);
+    let unprobed = null;
+    for (const name of targets) {
+      const offline = [canonicalHost(name), 'paired-environments'].some((entry) => unavailableHosts.includes(entry));
+      const blockedReason = offline ? 'host_unavailable' : request.on ? null
+        : capReason(name) ? 'worker_slots_full' : containsCredential(name) ? 'credentials_detected' : null;
+      const repoMapped = !blockedReason && requireRepoMapping && Boolean(await remoteRepoFor(computeRepo, name));
+      if (blockedReason || (requireRepoMapping && !repoMapped)) {
+        fleetState[name] = { available: true, blockedReason, repoMapped };
+        continue;
+      }
+      if (dependencies.dryRun) {
+        if (hosts[name].autoOffload !== false || request.on) unprobed ??= name;
+        fleetState[name] = { available: false };
+        continue;
+      }
+      const state = await computeState(name);
+      fleetState[name] = { ...state, repoMapped, blockedReason: healthReason(state.health, hostLimits(config, name)) };
+    }
+    const place = (reservations, state = fleetState, requestedHost = request.on) => selectComputeHost({
+      workload, priority, repo: computeRepo, requireRepoMapping, requestedHost, allowOffload: movable,
+      config, fleetState: state, leases: reservations
+    });
+    const placement = place(computeLeases);
+    const rows = placement.hostEvaluations;
+    const localRow = fleetState.local &&
+      evaluateHostCompute('local', hosts.local, fleetState.local, computeLeases, policy);
+    const remoteRow = rows.find((row) => row.host === placement.host && row.host !== 'local') ??
+      rows.find((row) => row.host !== 'local');
+    base.compute = {
+      workload: workload.workload,
+      isHeavyCompute: true,
+      placementHost: placement.host,
+      placementReason: placement.reason,
+      localActiveBlender: localRow?.effectiveBlender ?? null,
+      localActiveHeavy: localRow?.effectiveHeavy ?? null,
+      remoteActiveHeavy: remoteRow?.activeHeavy ?? null,
+      remoteBlenderReady: remoteRow?.blenderReady ?? null
+    };
+    if (unprobed) {
+      // A preview never opens a probe terminal, so it can only name the host a launch would check.
+      Object.assign(base.compute, { placementReason: 'paired_host_not_probed_in_dry_run', remoteActiveHeavy: null, remoteBlenderReady: null });
+      base.autoOffloadEligible = !request.on || undefined;
+      if (!request.on) base.autoOffloadCandidateHost = unprobed;
+    }
+    if (!placement.allowed && !(unprobed && request.on)) {
+      return { leases, decision: blocked(placement.action, placement.reason, { retryAfterSec: COMPUTE_RETRY_AFTER_SEC }) };
+    }
+    computeSelection = { place, fleetState };
+    autoHost = placement.host && placement.host !== 'local' && !request.on ? placement.host : null;
+  }
+  const computeSlots = (name) => {
+    if (!computeSelection?.fleetState[name]?.available) return Infinity;
+    const row = evaluateHostCompute(name, hosts[name], computeSelection.fleetState[name], computeLeases, policy);
+    const heavySlots = row.maxConcurrentHeavyCompute - row.effectiveHeavy;
+    const kindSlots = workload.isBlenderWorkload ? row.maxConcurrentBlender - row.effectiveBlender
+      : workload.workload === 'heavy_eval' ? row.maxConcurrentHeavyEval - row.effectiveHeavyEval : Infinity;
+    return Math.max(1, Math.min(heavySlots, kindSlots));
+  };
+  // A heavy job that cannot use its paired host may only return to this one when it has compute room.
+  const localComputeBlock = () => {
+    if (!computeSelection || request.on || base.compute.placementHost === 'local') return null;
+    const local = computeSelection.place(computeLeases, computeSelection.fleetState, 'local');
+    if (!local.allowed) return local.reason;
+    Object.assign(base.compute, { placementHost: 'local', placementReason: 'local_fallback' });
+    return null;
+  };
   // Express work stays on a healthy local host unless it is full or placement is explicit.
-  const tryRemote =
+  const tryRemote = computeSelection ? Boolean(autoHost) :
     autoHost &&
     (express
       ? localHealth || request.preferRemote || slots('local') < 1 || browserSlots('local') < 1
       : base.browser || localHealth || request.preferRemote || countOnHost('local') >= policy.localOffloadThreshold);
+  const localBrowserBlock = request.on || tryRemote ? null : await browserComputeReason('local');
+  if (localBrowserBlock) return { leases, decision: blocked('cap_blocked', localBrowserBlock) };
   if (capReason(host) && !tryRemote) return { leases, decision: blocked('cap_blocked', capReason(host)) };
   if (localHealth && !tryRemote) return { leases, decision: blocked('health_blocked', localHealth) };
   let repo = request.repo;
@@ -585,14 +746,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
       }
     }
   }
-  const remoteRepo = async (name) => {
-    if (!repo || containsCredential(repo)) return null;
-    try {
-      return await resolveRemoteRepo(repo, name);
-    } catch {
-      return null;
-    }
-  };
+  const remoteRepo = (name) => remoteRepoFor(repo, name);
   if (request.on && (newTree(request) || (request.selectOnly && repo))) {
     repo = await remoteRepo(host);
     if (!repo || containsCredential(repo))
@@ -779,21 +933,6 @@ export async function governWorkers(request = {}, dependencies = {}) {
     return { action: 'deferred', reason: 'repo_lock_model_unavailable' };
   };
   const hasOpencode = (name) => opencodeOnHost(name, { ...dependencies, config, env, cwd });
-  const rateReads = new Map();
-  const readRates = (name) => {
-    if (!rateReads.has(name)) {
-      rateReads.set(name, (async () => {
-        if (name !== 'local' && dependencies.dryRun) return null;
-        try {
-          const rates = await readQuotas(name);
-          return record(rates) && Object.keys(rates).length ? rates : null;
-        } catch {
-          return null;
-        }
-      })());
-    }
-    return rateReads.get(name);
-  };
   const evaluateHost = (name, rates) =>
     evaluateQuotas(rates ?? {}, now(), { host: name, opencodeAvailable: hasOpencode(name) });
   // Peers are only read when this host's poller is degraded and the account can be matched.
@@ -817,7 +956,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
     return hosts[name].quotas;
   };
   const select = (name, rates, evaluatedQuotas = evaluateHost(name, rates)) => {
-    const maxCount = Math.min(count, slots(name), browserSlots(name));
+    const maxCount = Math.min(count, slots(name), browserSlots(name), computeSlots(name));
     const fields = selectModels(evaluatedQuotas, groups, {
       count: maxCount,
       policy,
@@ -930,6 +1069,21 @@ export async function governWorkers(request = {}, dependencies = {}) {
     return {
       leases,
       repo: targetRepo,
+      ...(computeSelection ? { computeReservation: {
+        file: computeLeaseFile,
+        // The lease records Blender use, so an explicit Blender render also fills a Blender slot.
+        workload: workload.isBlenderWorkload && workload.workload === 'heavy_render' ? 'blender' : workload.workload,
+        ttlMs: policy.compute.defaultLeaseTtlMs,
+        // Runs again under the ledger lock, because another bot may have taken the slot since.
+        place: async () => {
+          const state = target === 'local' ? await computeState('local') : computeSelection.fleetState[target];
+          return (current) => computeSelection.place(
+            current.filter(({ leaseId }) => !ended.has(leaseId)),
+            { ...computeSelection.fleetState, [target]: state },
+            target
+          );
+        }
+      } } : {}),
       decision: {
         ...base,
         ...fields,
@@ -951,8 +1105,9 @@ export async function governWorkers(request = {}, dependencies = {}) {
   if (tryRemote) {
     base.autoOffloadEligible = true;
     // A paired host under its disk warning keeps optional offload off so QA keeps its headroom.
+    // Heavy compute has its own disk floor.
     const diskWarning = async () => {
-      if (express) return null;
+      if (express || computeSelection) return null;
       try {
         return healthWarning(await readHealth(autoHost), hostLimits(config, autoHost))
           ? 'remote_disk_warning_protect_qa'
@@ -975,18 +1130,20 @@ export async function governWorkers(request = {}, dependencies = {}) {
     } else {
       fallback ||= dependencies.prepareRemote?.();
       const targetRepo = !fallback && (await remoteRepo(autoHost));
-      if (!targetRepo) fallback ||= 'remote_unavailable';
-      else if (containsCredential(targetRepo)) fallback = 'remote_credentials_detected';
+      // A standalone recommendation has no repo to map.
+      const repoFree = computeSelection && request.selectOnly && !repo;
+      if (!targetRepo && !repoFree) fallback ||= 'remote_unavailable';
+      else if (targetRepo && containsCredential(targetRepo)) fallback = 'remote_credentials_detected';
       if (!fallback) {
         const rates = await readRates(autoHost);
         const unhealthy = await healthOn(autoHost);
-        const warning = await diskWarning();
+        const warning = (await diskWarning()) ?? (await browserComputeReason(autoHost));
         const fields = select(autoHost, rates, await hostQuotas(autoHost, rates));
         if (!unhealthy && !warning && fields.assignments.length) {
           Object.assign(base, {
             autoOffloaded: true,
             activeRemoteCount: countOnHost(autoHost),
-            repoHash: handleHashes(targetRepo.replace(/^id:/, ''))[0]
+            ...(targetRepo ? { repoHash: handleHashes(targetRepo.replace(/^id:/, ''))[0] } : {})
           });
           return allowed(autoHost, targetRepo, fields);
         }
@@ -994,12 +1151,20 @@ export async function governWorkers(request = {}, dependencies = {}) {
       }
       base.autoOffloadFallback = fallback;
     }
+    const computeBlock = localComputeBlock();
+    if (computeBlock) {
+      return { leases, decision: blocked('compute_cap_blocked', computeBlock, { retryAfterSec: COMPUTE_RETRY_AFTER_SEC }) };
+    }
+    const browserBlock = await browserComputeReason('local');
+    if (browserBlock) return { leases, decision: blocked('cap_blocked', browserBlock) };
   }
   if (capReason(host)) return { leases, decision: blocked('cap_blocked', capReason(host)) };
   if (localHealth) return { leases, decision: blocked('health_blocked', localHealth) };
   const rates = await readRates(host);
   const remoteHealth = request.on ? await healthOn(host) : null;
   if (remoteHealth) return { leases, decision: blocked('health_blocked', remoteHealth) };
+  const remoteBrowserBlock = request.on ? await browserComputeReason(host) : null;
+  if (remoteBrowserBlock) return { leases, decision: blocked('cap_blocked', remoteBrowserBlock) };
   const fields = select(host, rates, await hostQuotas(host, rates));
   const candidate = fields.candidates.find((row) => row.id === primary.id);
   if (fields.deferral && !fields.assignments.length) {
@@ -1035,6 +1200,8 @@ const summaryOptions = {
   area: { type: 'string', multiple: true },
   'needs-3d': { type: 'boolean' },
   'needs-browser': { type: 'boolean' },
+  'needs-blender': { type: 'boolean' },
+  workload: { type: 'string' },
   'is-coordination': { type: 'boolean' },
   'is-fast': { type: 'boolean' },
   'is-scriptable': { type: 'boolean' }
@@ -1094,6 +1261,8 @@ export function parseGovernorArgs(argv, extraOptions = {}, { selectOnly = false 
   if (values.express && values.priority !== undefined && values.priority !== 'express')
     throw new Error('--express conflicts with --priority');
   if (values.tier !== undefined && values.tier !== 'fast_inference') throw new Error('--tier expects fast_inference');
+  if (values.workload !== undefined && !COMPUTE_WORKLOADS.includes(values.workload))
+    throw new Error('--workload expects ' + COMPUTE_WORKLOADS.join(', '));
   const worktree =
     values.worktree ?? (values['new-worktree'] ? (values['no-parent'] ? 'new-top-level' : 'new-child') : undefined);
   const request = {
@@ -1117,6 +1286,8 @@ export function parseGovernorArgs(argv, extraOptions = {}, { selectOnly = false 
     effort: values.effort,
     item: values.item,
     selectOnly,
+    workload: values.workload,
+    needsBlender: values['needs-blender'],
     name: values.name,
     stateFile: values['state-file'],
     dedupKey: values['dedup-key'],
