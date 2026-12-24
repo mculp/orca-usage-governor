@@ -9,6 +9,7 @@ import { runStopwatch } from '../src/core/stopwatch.mjs';
 import { runAb } from '../src/core/ab-test.mjs';
 import { runCompute } from '../src/core/compute-cli.mjs';
 import { readConfig } from '../src/core/config.mjs';
+import { runCooldown } from '../src/core/cooldowns.mjs';
 import { capacity, status } from '../src/core/status.mjs';
 import { select, startMcp } from '../src/mcp/server.mjs';
 
@@ -43,6 +44,10 @@ const help = `Usage: orca-governor COMMAND [options]
            exec    --workload TYPE [--host auto|local|HOST] [--local-only | --ssh] [--owner LABEL]
                    [--ttl-ms N] [--wait-ms N] [--json] -- COMMAND...
                    Holds a lease while COMMAND runs and exits with its status, or 75 if it was not run.
+  cooldown status|set|clear   Rest an exhausted pool or model until a deadline
+           status [--json]
+           set    (--pool NAME | --model ID) [--hours N] [--reason TEXT] [--source TEXT] [--json]
+           clear  (--pool NAME | --model ID | --all) [--json]
   status   Show live quotas, fleet slots, policy and recent decisions
   capacity [--dry-run]   Show sanitized fleet capacity and health (alias: health)
   config   Show validated configuration, including allowed override efforts
@@ -102,6 +107,10 @@ async function main([command, ...args]) {
     if (!ran) print(result);
     else if (argv.includes('--json')) console.error(JSON.stringify(result));
     return exitCode;
+  }
+  if (command === 'cooldown') {
+    print(runCooldown(argv, deps));
+    return 0;
   }
   if (command === 'mcp') {
     if (argv.length) throw new Error();

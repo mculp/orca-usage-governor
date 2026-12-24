@@ -12,6 +12,7 @@ import {
   writeScorecardCache
 } from '../core/scorecard.mjs';
 import { status, savingsSummary } from '../core/status.mjs';
+import { cooldownAction } from '../core/cooldowns.mjs';
 import { buildAbReport } from '../core/ab-test.mjs';
 import { COMPUTE_WORKLOADS, record, readConfig } from '../core/config.mjs';
 import { computePlace, computeStatus } from '../core/compute-cli.mjs';
@@ -81,6 +82,20 @@ export const tools = [
     }
   ),
   tool('status', 'Show live subscription quotas, fleet capacity, policy and recent decisions.', {}),
+  tool(
+    'cooldown',
+    'Show, set or clear time-bounded pool and model cooldowns. set takes one of pool or model; hours defaults to 12.',
+    {
+      action: { type: 'string', enum: ['status', 'set', 'clear'] },
+      pool: string,
+      model: string,
+      hours: { type: 'number' },
+      reason: string,
+      source: string,
+      all: boolean
+    },
+    ['action']
+  ),
   tool('savings', 'Reconcile local telemetry, read-only orchestration history and token measurements.', {
     repo: string,
     host: string,
@@ -157,6 +172,7 @@ export async function callTool(name, input = {}, dependencies = {}) {
   if (!definition) throw new Error();
   validate(definition.inputSchema, input);
   if (name === 'governor_status') return status(dependencies);
+  if (name === 'governor_cooldown') return cooldownAction(input, dependencies);
   if (name === 'governor_compute_status') return computeStatus(dependencies);
   if (name === 'governor_compute_place') return computePlace(input, dependencies);
   if (name === 'governor_savings') {

@@ -3,6 +3,7 @@ import type { Config, PanelState, Policy, Savings, Scorecard, Snapshot } from '.
 import { OPUS_5_6 } from './core/catalog.mjs';
 import { HEALTH_LIMITS, normalizeConfig, readConfig, saveConfig } from './core/config.mjs';
 import { installBridge } from './core/bridge.mjs';
+import { recordQuotaSignal } from './core/cooldowns.mjs';
 import { handleLaunchHook } from './core/launch-hook.mjs';
 import { matchRepoLock } from './core/repo-locks.mjs';
 import { background, hasEnvironmentKey, openPanel } from './core/runtime.mjs';
@@ -174,6 +175,18 @@ export default async function activate(orca: OrcaWorkerApi) {
   for (const event of ['agent.status.changed', 'workspace.created', 'workspace.removed'] as const) {
     subscriptions.push(orca.events.on(event, queueRefresh));
   }
+  subscriptions.push(
+    orca.events.on('agent.status.changed', (event) => {
+      if (sample) return;
+      setTimeout(() => {
+        try {
+          if (recordQuotaSignal(event)) queueRefresh();
+        } catch {
+          orca.log('Cooldown not recorded');
+        }
+      }, 0);
+    })
+  );
   subscriptions.push(
     orca.hooks.on('agent.launch.before', (event, next) => {
       const workspaceHost = event.workspaceId ? workspaces.get(event.workspaceId) : undefined;

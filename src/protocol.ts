@@ -206,12 +206,22 @@ export type Scorecard = {
   byModel: ScorecardModelRow[];
   models?: (ScorecardMetrics & { modelId: string })[];
 };
+export type Cooldown = {
+  id: string;
+  kind: 'pool' | 'model';
+  target: string;
+  reason: string;
+  source: string;
+  setAt: number;
+  expiresAt: number;
+};
 export type Snapshot = {
   refreshedAt: number | null;
   hosts: Record<string, HostStatus>;
   decisions: Decision[];
   modelCounts: Record<string, number>;
   activeLeases?: number;
+  cooldowns?: Cooldown[];
   recentOffloads?: { local: number; remote: number; autoOffloaded: number };
   scorecard?: Scorecard | null;
 };

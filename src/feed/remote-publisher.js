@@ -136,8 +136,8 @@ export class RemoteFeedPublisher {
     try {
       const confirmedPublicProjects = this.projects.filter((key) => this.visibility?.isPublic(key));
       const options = { ...this.filterOptions, publicProjects: confirmedPublicProjects, snapshot: input, now: this.now() };
-      // Light-Pole Stopwatch, Model Outcome Scorecard and repo policy locks are local-only, even when public-safe filtering is off.
-      const { stopwatch: _localStopwatch, scorecard: _localScorecard, repoLocks: _localRepoLocks, ...publishable } = input;
+      // Light-Pole Stopwatch, Model Outcome Scorecard and repo policy locks and cooldowns are local-only, even when public-safe filtering is off.
+      const { stopwatch: _localStopwatch, scorecard: _localScorecard, repoLocks: _localRepoLocks, cooldowns: _localCooldowns, ...publishable } = input;
       const snapshot = this.publicSafe ? sanitizePublicSnapshot(input, options) : withoutCompute(publishable);
       const resetDetails = !this.previous || version !== this.publishedVisibilityVersion;
       const urgent = Boolean(this.previous && resetDetails);

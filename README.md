@@ -153,6 +153,21 @@ Configure repositories and optional QA report sources under `scorecard` in `~/.c
 
 Sanitized aggregate numbers are cached in `<stateDir>/scorecard-cache.json` (`0600`) with no repo names, commit SHAs, ticket IDs, or file paths. Models with fewer than `minSamples` landed commits keep a neutral `1.0x` multiplier. Above the threshold, a bounded `[0.75, 1.15]` multiplier gently favors higher-quality peers within a balanced tier without overriding tier precedence, hard quota floors, paid-overage brakes, concurrency caps, or explicit `--override` requests. The local Commit Pulse page and Orca panel show the scorecard locally; public snapshots and published hub payloads never include it.
 
+## Pool and model cooldowns
+
+Some free pools report no quota, so the poller cannot see them run out. Rest one until a deadline:
+
+```sh
+orca-governor cooldown set --pool opencode_free --reason free_usage_limit_reached   # 12h by default
+orca-governor cooldown set --model opencode/deepseek-v4.1-flash-free --hours 4
+orca-governor cooldown status
+orca-governor cooldown clear --pool opencode_free    # or --model ID, or --all
+```
+
+A cooling pool or model is ineligible until it expires, then returns by itself. `--fast` falls back to Gemini Helium, then Claude Sonnet 5.6, while `opencode_free` rests. The plugin starts a 12h cooldown when an agent status event carries OpenCode's free-usage limit message. Entries are stored in `~/.cache/orca-governor/pool-cooldowns.json` (mode `0600`), appear in `status`, and are never published to the hosted feed.
+
+QA launches (`--origin qa` or `--kind qa`) and browser launches (`--needs-browser`) are never classified into the lightweight tier automatically. Pass `--fast` or `--tier fast_inference` to use it.
+
 ## Repo policy locks
 
 Configure optional `policy.repoLocks` rules in `~/.config/orca-governor/config.json` to hard-lock specific local repositories to allowed model(s) and/or block providers and glob patterns across automatic routing, fallback, A/B experiments, explicit `--override` (including redirects), and Orca's `agent.launch.before` hook:
@@ -335,6 +350,7 @@ Activation atomically refreshes `~/.orca/usage-governor/mcp-entry.mjs` for the c
 | `governor_select` | Send a short `summary` for a recommendation with host, model, candidates and reason. |
 | `governor_launch` | Preview a `worker`, `retry` or `agent` using `kind`. Only `launch: true` can start work. `dryRun: true` takes precedence. |
 | `governor_status` | Read live quotas, active slots, host policy and recent decisions. |
+| `governor_cooldown` | `status`, `set` or `clear` a pool or model cooldown (`pool` or `model`, `hours`, `reason`, `source`, `all`). |
 | `governor_savings` | Reconcile coverage, Jev overhead and measured usage, optionally by repo and host. |
 | `governor_scorecard` | Compute or read the sanitized retrospective model-outcome scorecard (`days`, `tier`, `refresh`). |
 | `governor_ab_report` | Read the sanitized A/B experiment report (`experimentId`, `lane`). |

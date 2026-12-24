@@ -28,6 +28,7 @@ import {
   routeModel,
   tuple
 } from './catalog.mjs';
+import { cooldownReason, readCooldowns } from './cooldowns.mjs';
 import { askJev, NO_JEV, localTier, isUnsafeJevResponse } from './jev.mjs';
 import {
   browserBlockedByCompute,
@@ -135,7 +136,7 @@ function preferences(tier, heavyCoding) {
 function selectModels(
   quotas,
   groups,
-  { policy, counts, count, unavailable, scorecard = null, tierGroup = null, allowScorecard = true, allowHeliumFirst = true, allowRetired = false, ignorePaidPace = false }
+  { policy, counts, count, unavailable, scorecard = null, tierGroup = null, allowScorecard = true, allowHeliumFirst = true, allowRetired = false, ignorePaidPace = false, cooldowns = [] }
 ) {
   const choices = groups.flat();
   const candidates = Object.entries(MODEL_POLICY)
@@ -144,6 +145,7 @@ function selectModels(
       const candidate = { ...pick, ...quotas[pool], pool };
       const cap = modelCap(id, policy);
       const active = counts[canonicalModel(id)] ?? 0;
+      const cooling = cooldowns.find((row) => row.kind === 'model' && row.target === canonicalModel(id));
       const reason =
         policy.modelRedirects[id] || policy.modelRedirects[canonicalModel(id)]
           ? 'model_redirected'
@@ -151,7 +153,9 @@ function selectModels(
             ? 'model_paused'
             : !allowRetired && retired(id)
               ? 'model_retired'
-              : cap !== undefined && active >= cap
+              : cooling
+                ? cooldownReason('model', cooling)
+                : cap !== undefined && active >= cap
               ? 'model_concurrency_cap'
               : cap !== undefined && unavailable.length
                 ? 'cross_host_state_unavailable'
@@ -762,6 +766,8 @@ export async function governWorkers(request = {}, dependencies = {}) {
   const scorecardDir = request.stateDir ?? (request.stateFile ? dirname(stateFile) : undefined);
   const abStateDir = scorecardDir ?? runtimePaths(request, env).dir;
   const hasRealStateScope = Boolean(scorecardDir || env.ORCA_GOVERNOR_STATE_DIR || env.HOME || env.USERPROFILE);
+  const cooldowns = dependencies.cooldowns ??
+    (hasRealStateScope ? readCooldowns({ stateDir: abStateDir, env, now }) : []);
   const scorecard = scorecardEnabled
     ? (dependencies.scorecard !== undefined
         ? dependencies.scorecard
@@ -771,10 +777,11 @@ export async function governWorkers(request = {}, dependencies = {}) {
     : null;
   const jevQualityHint = buildJevQualityHint(scorecard, env);
   const bypassScript = Boolean(repoLock?.bypassScriptTier);
+  const explicitFast = request.tier === 'fast_inference' || request.fast === true ||
+    request.task?.fast === true || request.task?.isFast === true;
   const explicitTier = !bypassScript && request.task?.isScriptable === true ? 'script'
     : effectiveNeeds3d ? 'fable_complex'
-      : request.tier === 'fast_inference' || request.fast === true ||
-        request.task?.fast === true || request.task?.isFast === true ? 'fast_inference' : null;
+      : explicitFast ? 'fast_inference' : null;
   const jev = override || explicitTier === 'fast_inference'
     ? NO_JEV
     : !policy.jevEnabled
@@ -782,8 +789,10 @@ export async function governWorkers(request = {}, dependencies = {}) {
       : ((dependencies.decisionSocket ? await askWorker(dependencies.decisionSocket, summary) : null) ??
         (await askJev(summary, { ...dependencies, env, fetch, qualityHint: jevQualityHint })));
   const rawTier = override ? null : explicitTier ?? (jev.fallbackReason ? local : jev.jevTier);
-  const tier = bypassScript && rawTier === 'script' ? 'gpt_routine' : rawTier;
-  Object.assign(base, jev, { tier });
+  // Multi-step browser and QA passes never drop to the lightweight tier unless the caller asked for it.
+  const promoted = rawTier === 'fast_inference' && !explicitFast && (isQaLaunch || base.browser);
+  const tier = promoted || (bypassScript && rawTier === 'script') ? 'gpt_routine' : rawTier;
+  Object.assign(base, jev, { tier }, promoted && { tierPromotionReason: 'qa_browser_promoted_from_fast_inference' });
   if (isUnsafeJevResponse(jev.fallbackReason)) return { leases, decision: blocked('jev_rejected', jev.fallbackReason) };
   if (tier === 'script') return { leases, decision: blocked('script', 'prefer_script') };
   const heavy = jev.fallbackReason ? Number(request.task?.fileCount >= 4) : jev.heavyCoding;
@@ -939,7 +948,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
   };
   const hasOpencode = (name) => opencodeOnHost(name, { ...dependencies, config, env, cwd });
   const evaluateHost = (name, rates) =>
-    evaluateQuotas(rates ?? {}, now(), { host: name, opencodeAvailable: hasOpencode(name) });
+    evaluateQuotas(rates ?? {}, now(), { host: name, opencodeAvailable: hasOpencode(name), cooldowns });
   // Peers are only read when this host's poller is degraded and the account can be matched.
   const hostQuotas = async (name, rates) => {
     const hosts = { [name]: { available: true, quotas: evaluateHost(name, rates) } };
@@ -972,7 +981,8 @@ export async function governWorkers(request = {}, dependencies = {}) {
       allowScorecard: !override && !lockHasAllowed,
       allowHeliumFirst: !override && !repoLock,
       allowRetired: Boolean(override),
-      ignorePaidPace: Boolean(repoLock)
+      ignorePaidPace: Boolean(repoLock),
+      cooldowns
     });
     if (abActive) {
       const abResult = chooseAbArm({
@@ -1039,7 +1049,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
           : !rates && name !== 'local'
             ? 'remote_quota_unavailable'
             : candidate.reason === 'cross_host_state_unavailable' || candidate.reason.startsWith('model_')
-              ? candidate.reason
+              ? candidate.reason.split(':')[0]
               : 'required_model_quota_unavailable';
       fields.deferredCount = count - fields.assignments.length;
       fields.deferral = defer(reason);
@@ -1188,7 +1198,7 @@ export async function governWorkers(request = {}, dependencies = {}) {
         'quota_blocked',
         override
           ? candidate.reason === 'cross_host_state_unavailable' || candidate.reason.startsWith('model_')
-            ? candidate.reason
+            ? candidate.reason.split(':')[0]
             : 'override_quota_ineligible'
           : 'no_eligible_quota',
         fields

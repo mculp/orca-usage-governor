@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { applyPoolCooldowns } from './cooldowns.mjs';
 
 export const RATE_LIMITED_CACHE_BUFFER_PCT = 5;
 export const RATE_LIMITED_MIN_BUFFERED_LEFT_PCT = 15;
@@ -290,7 +291,7 @@ export function syncCrossHostQuotas(hosts = {}, ratesByHost = {}, now = Date.now
     const localRates = ratesByHost[hostName] ?? {};
     for (const [poolName, pool] of Object.entries(host.quotas)) {
       const providerName = POOL_PROVIDER[poolName];
-      if (!providerName || !pool || pool.paidUsage === true) continue;
+      if (!providerName || !pool || pool.paidUsage === true || pool.cooldownUntil) continue;
       const localRate = localRates[providerName];
       if (!localRate || isMeteredProvider(localRate)) continue;
       if (localRate.extraUsage?.enabled === true && poolName === 'codex') continue;
@@ -350,7 +351,7 @@ export function syncCrossHostQuotas(hosts = {}, ratesByHost = {}, now = Date.now
   return hosts;
 }
 
-export function evaluateQuotas(rateLimits = {}, now = Date.now(), { host = 'local', opencodeAvailable } = {}) {
+export function evaluateQuotas(rateLimits = {}, now = Date.now(), { host = 'local', opencodeAvailable, cooldowns = [] } = {}) {
   const { antigravity, codex, claude, cursor } = rateLimits;
   const bucket = (provider, field, value) =>
     Array.isArray(provider?.buckets) ? provider.buckets.find((entry) => entry?.[field] === value) : undefined;
@@ -394,7 +395,7 @@ export function evaluateQuotas(rateLimits = {}, now = Date.now(), { host = 'loca
     }
   };
   const eligible = host === 'local' ? opencodeAvailable !== false : opencodeAvailable === true;
-  return {
+  return applyPoolCooldowns({
     ...Object.fromEntries(Object.entries(specs).map(([pool, spec]) => [pool, evaluatePool({ ...spec, providerName: POOL_PROVIDER[pool] }, now)])),
     opencode_free: {
       eligible,
@@ -415,5 +416,5 @@ export function evaluateQuotas(rateLimits = {}, now = Date.now(), { host = 'loca
       safeParallelCapacity: eligible ? 4 : 0,
       reason: eligible ? 'eligible (free zero-retention pool)' : 'opencode unavailable on host'
     }
-  };
+  }, cooldowns, now);
 }

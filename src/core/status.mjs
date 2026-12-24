@@ -12,6 +12,7 @@ import {
   pruneLeases,
   readGovernorState
 } from './fleet.mjs';
+import { readCooldowns } from './cooldowns.mjs';
 import { evaluateHostCompute, readComputeLeases, summarizeHostCompute } from './compute.mjs';
 import { healthReason, healthWarning, hostLimits } from './health.mjs';
 import { getAbStatus, getAllAbStatuses } from './ab-test.mjs';
@@ -89,7 +90,8 @@ function offloadCounts(rows) {
 async function fleetSnapshot(dependencies, includeQuotas) {
   const { env = process.env, now = Date.now } = dependencies;
   const config = dependencies.config ? normalizeConfig(dependencies.config) : readConfig(env);
-  const { stateFile, logFile, computeLeaseFile } = runtimePaths({}, env);
+  const { dir, stateFile, logFile, computeLeaseFile } = runtimePaths({}, env);
+  const cooldowns = dependencies.cooldowns ?? (includeQuotas ? readCooldowns({ stateDir: dir, env, now }) : []);
   const { readWorkers, readWorktreeChats, readQuotas, readHealth, readCompute, canonicalHost } = {
     ...createOrcaReaders({ ...dependencies, config }),
     ...dependencies
@@ -159,16 +161,17 @@ async function fleetSnapshot(dependencies, includeQuotas) {
       )) } : {}),
       ...(includeQuotas ? { quotas: evaluateQuotas(rates ?? {}, now(), {
         host: name,
+        cooldowns,
         opencodeAvailable: available && opencodeOnHost(name, { ...dependencies, config, env })
       }) } : {})
     };
   }
   if (includeQuotas) syncCrossHostQuotas(hosts, ratesByHost, now());
-  return { config, hosts, workers, chats, leases, canonicalHost, rows: recent(logFile), refreshedAt: now() };
+  return { config, hosts, workers, chats, leases, canonicalHost, cooldowns, rows: recent(logFile), refreshedAt: now() };
 }
 
 export async function status(dependencies = {}) {
-  const { config, hosts, workers, chats, leases, canonicalHost, rows, refreshedAt } =
+  const { config, hosts, workers, chats, leases, canonicalHost, cooldowns, rows, refreshedAt } =
     await fleetSnapshot(dependencies, true);
   const {
     modelRedirects,
@@ -191,6 +194,7 @@ export async function status(dependencies = {}) {
     refreshedAt,
     hosts,
     activeLeases: leases.length,
+    cooldowns,
     recentOffloads: offloadCounts(rows),
     modelCounts: modelCounts(workers.rows, chats.rows, leases, canonicalHost),
     abTest: {
