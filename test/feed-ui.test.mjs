@@ -117,7 +117,7 @@ class TestElement {
   get textContent() { return this.children.map((node) => node instanceof TestElement ? node.textContent : node).join(' '); }
 }
 
-function browser(fetch, now = Date.now, { search = '', pathname = '/' } = {}) {
+function browser(fetch, now = Date.now, { search = '', pathname = '/', setTimeout: schedule = setTimeout } = {}) {
   const fields = new Proxy({}, { get: (target, key) => target[key] ??= new TestElement('div') });
   const location = { pathname, search, hash: '' };
   const historyCalls = [];
@@ -144,7 +144,7 @@ function browser(fetch, now = Date.now, { search = '', pathname = '/' } = {}) {
       addEventListener(name, handler) { this.listeners.set(name, handler); }
       close() { this.readyState = 2; }
     },
-    clearTimeout, requestAnimationFrame: () => {}, console, fetch
+    setTimeout: schedule, clearTimeout, requestAnimationFrame: () => {}, console, fetch
   };
   const script = js.slice(0, js.lastIndexOf("  if (document.readyState === 'loading')")) + `
     $ = fields;
@@ -153,7 +153,7 @@ function browser(fetch, now = Date.now, { search = '', pathname = '/' } = {}) {
     globalThis.ui = { S, buildCommit, matches, matchesRange, matchesType, toggleDrawer, upsertCommit, connect, keyOf,
       applySnapshot, tick, readUrlState, syncUrl, setRange, setCustomRange, setProject, focusProject, setAuthor,
       setType, setModel, setStatus, toggleSet, clearFilters, renderKpis, renderFilters, renderFocus, parseLocalDate,
-      computeStatsFor, onCommit,
+      computeStatsFor, onCommit, pauseWhenHidden, resumeWhenVisible, scheduleReconnect,
       projectCard: (p) => {
         const card = S.pcards.get(p.key) || buildProjectCard(p);
         fillProjectCard(card, p, {});
@@ -162,7 +162,7 @@ function browser(fetch, now = Date.now, { search = '', pathname = '/' } = {}) {
       } };
   })();`;
   new Script(script).runInNewContext(context);
-  return { ...context.ui, fields, location, historyCalls };
+  return { ...context.ui, fields, location, historyCalls, document: context.document };
 }
 
 test('live PR updates render all contributor badges and reasons, keep the drawer open, and enable secondary filters', async () => {
@@ -268,6 +268,58 @@ test('hosted SSE reconnect loads the current snapshot and keeps the feed visible
   assert.equal(S.commits.get(keyOf(hostedCommit)).subject, 'Missed during rotation');
   assert.equal(fields.live.dataset.state, 'live');
   assert.equal(fields.stream.querySelector('.err-panel'), undefined);
+});
+
+test('a hosted tab closes its stream after a minute in the background and catches up on return', async () => {
+  const requests = [];
+  const timers = [];
+  const { S, applySnapshot, connect, document, fields, pauseWhenHidden, resumeWhenVisible, scheduleReconnect } = browser(
+    async (url) => { requests.push(url); return Response.json({ ...hostedSnapshot, revision: 2 }); }, Date.now,
+    { setTimeout: (callback, delay) => { timers.push({ callback, delay }); return timers.length; } });
+  applySnapshot(hostedSnapshot);
+  connect();
+  const first = S.es;
+  document.hidden = true;
+  pauseWhenHidden();
+  pauseWhenHidden();
+  assert.deepEqual(timers.map(({ delay }) => delay), [60000]);
+
+  // A quick glance away keeps the stream.
+  document.hidden = false;
+  resumeWhenVisible();
+  timers.shift().callback();
+  assert.equal(S.es, first);
+
+  // Reconnect attempts in the background don't push the pause back.
+  document.hidden = true;
+  pauseWhenHidden();
+  scheduleReconnect();
+  connect();
+  const background = S.es;
+  assert.equal(timers.filter(({ delay }) => delay === 60000).length, 1);
+  timers.find(({ delay }) => delay === 60000).callback();
+  assert.equal(background.readyState, 2);
+  assert.equal(S.es, null);
+  assert.equal(fields.live.dataset.state, 'paused');
+  connect();
+  assert.equal(S.es, null);
+
+  document.hidden = false;
+  resumeWhenVisible();
+  S.es.onopen();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(fields.live.dataset.state, 'live');
+  assert.deepEqual(requests, ['/api/snapshot']);
+});
+
+test('a local feed keeps streaming in the background', () => {
+  const { S, applySnapshot, connect, document, pauseWhenHidden } = browser(async () => Response.json({}), Date.now,
+    { setTimeout: () => assert.fail('local feed scheduled a pause') });
+  applySnapshot({ revision: 1, commits: [], hosts: [] });
+  connect();
+  document.hidden = true;
+  pauseWhenHidden();
+  assert.ok(S.es);
 });
 
 test('a live snapshot clears the removed project selection, cards, and open or pending drawers', async () => {

@@ -24,6 +24,7 @@
   const SCROLL_PILL_AT = 280;
   const PAGE = 120;
   const STAGGER_CAP = 14;
+  const HIDDEN_PAUSE_MS = 60000;
   const NSVG = 'http://www.w3.org/2000/svg';
 
   const STATUSES = ['manual', 'ungoverned_agent', 'not_recorded'];
@@ -111,6 +112,8 @@
     es: null,
     backoff: 1000,
     retryTimer: 0,
+    pauseTimer: 0,
+    paused: false,
     lastBeat: 0,
     connectedOnce: false,
     groupSig: '',
@@ -494,7 +497,7 @@
   }
 
   // ── Header: live beacon & hosts ────────────────────────────────────────────
-  const LIVE_LABEL = { connecting: 'Connecting', live: 'Live', reconnecting: 'Reconnecting', offline: 'Offline' };
+  const LIVE_LABEL = { connecting: 'Connecting', live: 'Live', reconnecting: 'Reconnecting', offline: 'Offline', paused: 'Paused' };
   function setLive(state, tip) {
     $.live.dataset.state = state;
     $.liveLabel.textContent = LIVE_LABEL[state];
@@ -503,6 +506,7 @@
       live: 'Streaming commits in real time',
       reconnecting: 'Stream interrupted. Reconnecting…',
       offline: 'Feed server unreachable. Retrying with backoff.',
+      paused: 'Paused while this tab is in the background.',
     })[state];
   }
 
@@ -2075,6 +2079,8 @@
 
   // ── Live events ────────────────────────────────────────────────────────────
   function connect() {
+    if (S.paused) return;
+    pauseWhenHidden();
     clearTimeout(S.retryTimer);
     if (S.es) { try { S.es.close(); } catch { /* ignore */ } }
     if (typeof EventSource !== 'function') { setLive('offline', 'This browser cannot open a live stream.'); return; }
@@ -2149,6 +2155,27 @@
         renderFilters();
       }
     });
+  }
+
+  // A hosted tab left in the background holds a stream open and reloads the snapshot on every
+  // rotation. Close it after a minute out of sight; returning to the tab catches up.
+  function pauseWhenHidden() {
+    if (!S.hosted || !document.hidden || S.pauseTimer) return;
+    S.pauseTimer = setTimeout(() => {
+      S.pauseTimer = 0;
+      if (!document.hidden) return;
+      S.paused = true;
+      clearTimeout(S.retryTimer);
+      if (S.es) { S.es.close(); S.es = null; }
+      setLive('paused');
+    }, HIDDEN_PAUSE_MS);
+  }
+  function resumeWhenVisible() {
+    clearTimeout(S.pauseTimer);
+    S.pauseTimer = 0;
+    if (!S.paused) return;
+    S.paused = false;
+    connect();
   }
 
   function scheduleReconnect() {
@@ -2306,10 +2333,14 @@
     window.addEventListener('scroll', () => { if (window.scrollY <= SCROLL_PILL_AT && S.unseen) clearUnseen(); }, { passive: true });
 
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) { S.hiddenArrivals = 0; document.title = 'Commit Pulse · Usage Governor'; tick(); }
+      if (document.hidden) { pauseWhenHidden(); return; }
+      S.hiddenArrivals = 0;
+      document.title = 'Commit Pulse · Usage Governor';
+      resumeWhenVisible();
+      tick();
     });
     window.addEventListener('online', () => connect());
-    window.addEventListener('offline', () => setLive('offline', 'This device is offline.'));
+    window.addEventListener('offline', () => { if (!S.paused) setLive('offline', 'This device is offline.'); });
 
     const setHeader = () => root.style.setProperty('--header-h', `${$.cmdbar.offsetHeight}px`);
     setHeader();

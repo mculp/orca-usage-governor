@@ -1,9 +1,26 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
+  "routes": [
+    {
+      "src": "^/api/(snapshot|events|refresh|commits/[A-Fa-f0-9]{7,64}|projects/[^/]+)$",
+      "dest": "${SWARM_HUB_URL}/api/$1",
+      "env": ["SWARM_HUB_URL"],
+      "headers": { "Referrer-Policy": "no-referrer" },
+      "transforms": [
+        {
+          "type": "request.headers",
+          "op": "set",
+          "target": { "key": "x-swarm-read-key" },
+          "args": "$SWARM_READ_KEY",
+          "env": ["SWARM_READ_KEY"]
+        },
+        { "type": "request.headers", "op": "delete", "target": { "key": "cookie" } }
+      ]
+    }
+  ],
   "rewrites": [
-    { "source": "/favicon.ico", "destination": "/favicon.svg" },
-    { "source": "/api/:path*", "destination": "/api/proxy?path=:path*" }
+    { "source": "/favicon.ico", "destination": "/favicon.svg" }
   ],
   "headers": [
     {
