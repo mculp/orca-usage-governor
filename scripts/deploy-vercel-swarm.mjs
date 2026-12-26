@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { copyFile, lstat, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +13,7 @@ const options = Object.fromEntries([
 ]);
 const files = [
   ...['index.html', 'styles.css', 'app.js'].map((file) => ['src/feed/ui/' + file, file]),
-  ...['vercel.json', 'package.json', 'favicon.svg', 'api/proxy.js'].map((file) => ['deploy/vercel-swarm/' + file, file])
+  ...['vercel.json', 'package.json', 'favicon.svg'].map((file) => ['deploy/vercel-swarm/' + file, file])
 ];
 
 async function main() {
@@ -35,7 +35,6 @@ async function main() {
   try {
     const git = spawnSync('git', ['rev-parse', '--git-dir'], { cwd: stage, env, stdio: 'ignore' });
     if (git.status === 0) throw new Error('The staging directory must be outside every Git checkout.');
-    await mkdir(join(stage, 'api'));
     for (const [source, target] of files) {
       const path = join(checkout, source);
       if (!(await lstat(path)).isFile() || await realpath(path) !== path) {

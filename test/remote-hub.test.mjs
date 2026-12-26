@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { authorizeHubRequest, createFeedHub, createSqliteStore, keyMatches } from '../deploy/cloudflare-hub/src/hub-core.mjs';
-import { handleProxyRequest } from '../deploy/vercel-swarm/api/proxy.js';
 import { normalizeConfig } from '../src/core/config.mjs';
 import { hostRef } from '../src/core/privacy.mjs';
 import { fullFeed, sanitizePublicCommit, sanitizePublicCommitDetail, sanitizePublicEvent, sanitizePublicSnapshot, scrubPublicText } from '../src/feed/public-filter.js';
@@ -485,6 +484,28 @@ const write = (snapshot, events = [], commitDetails = []) => request('/internal/
   method: 'POST', headers: { 'x-swarm-publish-key': env.SWARM_PUBLISH_KEY },
   body: JSON.stringify({ snapshot, events, commitDetails, publishedAt: date })
 });
+
+const siteConfig = JSON.parse(readFileSync(new URL('../deploy/vercel-swarm/vercel.json', import.meta.url), 'utf8'));
+const siteEnv = { SWARM_HUB_URL: hubUrl, SWARM_READ_KEY: env.SWARM_READ_KEY };
+// Applies the site's vercel.json routes the way the Vercel CDN documents them and returns the request the hub receives.
+function edgeRequest(pathname, { method = 'GET', headers = {}, vars = siteEnv } = {}) {
+  const expand = (text, allowed = []) => text.replace(/\$\{(\w+)\}|\$([A-Za-z_]\w*)/g, (match, a, b) =>
+    allowed.includes(a ?? b) && vars[a ?? b] !== undefined ? vars[a ?? b] : match);
+  for (const route of siteConfig.routes) {
+    const match = new RegExp(route.src).exec(pathname);
+    if (!match || (route.methods && !route.methods.includes(method))) continue;
+    const forwarded = new Headers(headers);
+    for (const { type, op, target, args, env: allowed } of route.transforms) {
+      assert.equal(type, 'request.headers');
+      if (op === 'delete') forwarded.delete(target.key);
+      else forwarded.set(target.key, expand(args, allowed));
+    }
+    const url = expand(route.dest, route.env).replace(/\$(\d)/g, (_, i) => match[i] ?? '');
+    return new Request(url, { method, headers: forwarded });
+  }
+  return null;
+}
+
 const routeThrough = (hub, request, keys = env) => authorizeHubRequest(request, keys, (r, route) => hub.fetch(r, route));
 
 test('a new private commit updates only aggregate activity over live hub SSE and persists to API responses', async () => {
@@ -698,58 +719,46 @@ test('hub commit routes fail closed for stale exact and prefix detail rows under
   assert.equal((await valid.json()).sha, retained.commits[0].sha);
 });
 
-test('Vercel proxy forwards only read routes, streams without buffering and keeps the read key server-side', async () => {
-  const proxyEnv = { SWARM_HUB_URL: hubUrl, SWARM_READ_KEY: env.SWARM_READ_KEY };
-  const makeRequest = (path, method = 'GET') => new Request('https://pulse.example.test/api/proxy?' +
-    new URLSearchParams({ path }), { method, headers: { 'x-swarm-read-key': 'untrusted', 'x-swarm-publish-key': 'untrusted' } });
-  const requested = [];
-  let controller;
-  const res = await handleProxyRequest(makeRequest('events'), proxyEnv, async (url, params) => {
-    requested.push(new URL(url).pathname);
-    assert.deepEqual(params.headers, { 'x-swarm-read-key': env.SWARM_READ_KEY });
-    assert.equal(typeof url, 'string');
-    assert.equal(params.redirect, 'manual');
-    return new Response(new ReadableStream({ start(value) { controller = value; } }), { headers: {
-      'content-type': 'text/event-stream', 'x-swarm-read-key': env.SWARM_READ_KEY
-    } });
-  });
-  assert.equal(res.headers.get('x-swarm-read-key'), null);
-  assert.equal(res.headers.get('cache-control'), 'no-cache, no-store, no-transform');
-  const reader = res.body.getReader();
-  controller.enqueue(new TextEncoder().encode('event: heartbeat\n\n'));
-  assert.match(new TextDecoder().decode((await reader.read()).value), /heartbeat/);
-  await reader.cancel();
-  for (const status of [302, 307]) {
-    const redirected = await handleProxyRequest(makeRequest('snapshot'), proxyEnv,
-      async () => new Response(null, { status, headers: { location: 'https://other.example/' } }));
-    assert.equal(redirected.status, 502);
+test('the hosted site runs no Vercel Functions, so an open stream holds no function memory', () => {
+  assert.equal(existsSync(new URL('../deploy/vercel-swarm/api', import.meta.url)), false);
+  assert.equal(siteConfig.functions, undefined);
+  const destinations = [...siteConfig.routes.map((route) => route.dest), ...siteConfig.rewrites.map((rewrite) => rewrite.destination)];
+  assert.deepEqual(destinations, ['${SWARM_HUB_URL}/api/$1', '/favicon.svg']);
+});
+
+test('Vercel routes forward only read routes and set the read key on the hub request alone', async () => {
+  for (const [path, method] of [['/api/events', 'GET'], ['/api/snapshot', 'GET'], ['/api/commits/' + shaFor(1), 'GET'],
+    ['/api/projects/' + encodeURIComponent(projectKey), 'GET'], ['/api/refresh', 'POST']]) {
+    const forwarded = edgeRequest(path, { method, headers: { 'x-swarm-read-key': 'untrusted', cookie: 'session=fixture' } });
+    assert.equal(forwarded.url, hubUrl + path);
+    assert.equal(forwarded.headers.get('x-swarm-read-key'), env.SWARM_READ_KEY);
+    assert.equal(forwarded.headers.get('cookie'), null);
+    assert.equal((await authorizeHubRequest(forwarded, env, () => new Response('ok'))).status, 200);
   }
-  for (const [path, method] of [['snapshot', 'GET'], ['commits/' + shaFor(1), 'GET'],
-    ['projects/' + encodeURIComponent(projectKey), 'GET'], ['refresh', 'POST']]) {
-    const response = await handleProxyRequest(makeRequest(path, method), proxyEnv, async (url, params) => {
-      requested.push(new URL(url).pathname);
-      assert.equal(params.method, method);
-      return Response.json({ ok: true });
-    });
-    assert.equal(response.status, 200);
+  for (const path of ['/internal/publish', '/api/internal/publish', '/api/../internal/publish', '/api/commits/123456',
+    '/api/commits/' + shaFor(1) + '/extra', '/api/projects/', '/api/unknown', '/api/snapshot/extra', '/api/proxy']) {
+    assert.equal(edgeRequest(path), null, `forwarded unknown route: ${path}`);
   }
-  assert.deepEqual(requested, ['/api/events', '/api/snapshot', '/api/commits/' + shaFor(1),
-    '/api/projects/' + encodeURIComponent(projectKey), '/api/refresh']);
-  for (const path of ['internal/publish', '../snapshot', 'projects/..', 'projects/%2e%2e%2finternal',
-    'projects/github%3Aowner%2F..', 'commits/123456', 'unknown']) {
-    assert.equal((await handleProxyRequest(makeRequest(path), proxyEnv, () => assert.fail('forwarded unknown route'))).status, 404);
+  for (const path of ['/api/projects/..', '/api/projects/%2e%2e', '/api/projects/%2e%2e%2f%2e%2e%2finternal%2fpublish']) {
+    const res = await authorizeHubRequest(edgeRequest(path), env, () => assert.fail('traversal reached storage'));
+    assert.equal(res.status, 404);
   }
-  assert.equal((await handleProxyRequest(makeRequest('refresh'), proxyEnv)).status, 405);
-  assert.equal((await handleProxyRequest(makeRequest('snapshot'), {})).status, 503);
+  assert.equal((await authorizeHubRequest(edgeRequest('/api/refresh'), env)).status, 405);
+  // An unset variable stays a literal, which the hub rejects.
+  const unset = edgeRequest('/api/snapshot', { vars: { SWARM_HUB_URL: hubUrl } });
+  assert.equal((await authorizeHubRequest(unset, env, () => assert.fail('unauthorized request reached storage'))).status, 401);
+  // The key belongs in the request transform only, never in a response header or a served file.
+  for (const route of siteConfig.routes) assert.doesNotMatch(JSON.stringify(route.headers), /SWARM_/);
+  for (const file of ['index.html', 'app.js', 'styles.css']) {
+    assert.doesNotMatch(readFileSync(new URL('../src/feed/ui/' + file, import.meta.url), 'utf8'), /SWARM_|x-swarm/i);
+  }
 });
 
 test('Vercel dry-run stages only generic deploy assets', () => {
-  const config = JSON.parse(readFileSync(new URL('../deploy/vercel-swarm/vercel.json', import.meta.url)));
-  assert.ok(config.rewrites.some(({ source, destination }) => source.startsWith('/api/') && destination.startsWith('/api/proxy?')));
   const result = spawnSync(process.execPath, ['scripts/deploy-vercel-swarm.mjs', '--project', 'example',
     '--scope', 'example', '--mode', 'private', '--prod', '--dry-run'], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Staged 7 files for a private production deployment/);
+  assert.match(result.stdout, /Staged 6 files for a private production deployment/);
 });
 
 test('Vercel deployment checks protection before upload and removes its staging tree on success or rejection',
@@ -764,7 +773,7 @@ fs.appendFileSync(process.env.TEST_VERCEL_REPORT, JSON.stringify({ args, cwd: pr
 if (args[0] === 'project') {
   console.log(JSON.stringify({ projectId: 'fixture-project', ssoProtection: JSON.parse(process.env.TEST_VERCEL_SSO) }));
 } else if (args[0] === 'deploy') {
-  if (!fs.existsSync('api/proxy.js') || !fs.existsSync('index.html') || fs.existsSync('.git')) process.exit(1);
+  if (fs.existsSync('api') || !fs.existsSync('vercel.json') || !fs.existsSync('index.html') || fs.existsSync('.git')) process.exit(1);
   console.log('https://deployment.example.test');
 } else process.exit(1);
 `, { mode: 0o700 });
@@ -834,9 +843,7 @@ test('the local feed serves both repositories while the publisher and hosted pro
     const local = await (await fetch(`http://${feed.address.address}:${feed.address.port}/api/snapshot`)).json();
     assert.equal(local.commits.length, 2);
     assert.equal(local.hosts[0].freeDiskGib, 40);
-    const proxy = (path) => handleProxyRequest(new Request('https://pulse.example.test/api/proxy?' +
-      new URLSearchParams({ path })), { SWARM_HUB_URL: hubUrl, SWARM_READ_KEY: env.SWARM_READ_KEY },
-    (url, options) => routeThrough(hub, new Request(url, options)));
+    const proxy = (path) => routeThrough(hub, edgeRequest('/api/' + path));
     const hosted = await (await proxy('snapshot')).json();
     assert.deepEqual(hosted.projects.map((item) => item.key), [projectKey]);
     assert.equal(hosted.commits.length, 1);
